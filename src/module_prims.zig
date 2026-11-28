@@ -1,4 +1,5 @@
-//! Module, environment, reflection, and source-transport primitives.
+//! The primitives for modules, imports, reflection, and loading source
+//! files.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -15,16 +16,16 @@ const Value = value.Value;
 const Header = machine.Header;
 const Fiber = machine.Fiber;
 const MachineError = machine.MachineError;
-/// Removal is one directory edit; the retired generation's images release
-/// through the superseded directory's own bounded retirement.
+/// Installs the definition, module, reflection, and loading primitives into
+/// core.
 pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
     try definition_prims.install(core);
     const definitions = comptime [_]env.BuiltinWord{
         .{ .name = "@defm", .primitive = defmWord, .effect = "body module-name --", .doc = "Construct a module image and register it under `module-name`. The body is run in a new unit." },
         .{ .name = "*file*", .primitive = fileWord, .effect = "-- string", .doc = "Return the source name attached to the currently executing reader-authored occurrence." },
         .{ .name = "*module*", .primitive = moduleNameWord, .effect = "-- module-name", .doc = "Return the name of the module whose code is running." },
-        .{ .name = "import", .primitive = importAs(.public), .effect = "module-name bindings --", .doc = "For each value in `bindings`, create a public alias in the current scope from <value> to <module-name>.<value>." },
-        .{ .name = "importp", .primitive = importAs(.private), .effect = "module-name q --", .doc = "For each value in `bindings`, create a private alias in the current scope from <value> to <module-name>.<value>." },
+        .{ .name = "import", .primitive = importAs(.public), .effect = "module-name bindings --", .doc = "For each value in `bindings`, create a public alias in the current namespace from <value> to <module-name>.<value>." },
+        .{ .name = "importp", .primitive = importAs(.private), .effect = "module-name q --", .doc = "For each value in `bindings`, create a private alias in the current namespace from <value> to <module-name>.<value>." },
         .{ .name = "qualify", .primitive = qualify, .effect = "module-name binding-name -- qualified-word", .doc = "Create a symbol value containing the qualified name `module-name`.`binding-name`." },
         .{ .name = "words", .primitive = words, .effect = "--", .doc = "Print all visible words in sorted order." },
         .{ .name = "exports", .primitive = exportsWord, .effect = "module-name -- names", .doc = "Return the public words of a module as a list of symbols in codepoint order." },
@@ -33,16 +34,18 @@ pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
     };
     try core.installBuiltins(&definitions);
 }
-/// Whether `primitive` changes definitions or takes more than its declared
-/// inputs, so a stack summary cannot rest on its effect.
+/// Whether `primitive` changes definitions or takes more values than its
+/// declared inputs. If it does, a stack summary cannot rely on its effect.
 pub fn reshapesWords(primitive: env.PrimitiveImpl) bool {
     return definition_prims.binds(primitive) or primitive == &defmWord or primitive == &load or
         primitive == importAs(.public) or primitive == importAs(.private);
 }
 
-/// The one module constructor. The name is validated before the body runs, so
-/// a name that could never be published costs no evaluation and no effect.
-/// Only a registry change during construction can still refuse publication.
+/// Implements `@defm`, the only module constructor. The name is validated
+/// before the body runs. Therefore a name that could never be registered
+/// fails before any evaluation and before any effect. After validation, only
+/// a change to the registry during construction can still make registration
+/// fail.
 fn defmWord(fiber: *Fiber) MachineError!void {
     try fiber.require(2);
     const name = try fiber.popSymbol();
@@ -50,9 +53,10 @@ fn defmWord(fiber: *Fiber) MachineError!void {
     try startDefm(fiber, name, body.take().list);
 }
 
-/// The value beneath the operands documents the module only when it is exactly
-/// `(: "text")`. Anything else is the caller's data and stays where it is: a
-/// module declares no stack effect, so nothing else could be its annotation.
+/// Starts the `@defm` driver. The value below the operands is the module's
+/// documentation only if it is exactly `(: "text")`. Any other value is the
+/// caller's data and stays on the stack, because a module declares no stack
+/// effect, so no other value could be its annotation.
 fn startDefm(fiber: *Fiber, name: u32, body_header: *Header) MachineError!void {
     var body = heap.Owned(*Header).init(body_header);
     errdefer body.deinit(fiber.releases, fiber.allocator);
@@ -65,7 +69,8 @@ fn startDefm(fiber: *Fiber, name: u32, body_header: *Header) MachineError!void {
             fiber.discard(1);
         }
     }
-    // From here the driver owns both; an uninstalled driver disposes them.
+    // From here, the driver owns the body and the documentation. If the
+    // driver is not installed, it releases them.
     const owned_doc = doc;
     doc = .none;
     try fiber.startDriver(DefmDriver{
@@ -75,7 +80,8 @@ fn startDefm(fiber: *Fiber, name: u32, body_header: *Header) MachineError!void {
     });
 }
 
-/// The documentation string of a module annotation, read in constant work.
+/// Returns the documentation string of a module annotation, or null if
+/// `candidate` is not a module annotation. The work is constant.
 fn moduleDocumentation(candidate: Value) error{OutOfMemory}!?Value {
     if (candidate != .list or candidate.list.length() != 2) return null;
     const marker = list.atUnchecked(candidate, 0);
@@ -89,7 +95,8 @@ const DefmDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     body: heap.Owned(*Header),
     validation: intern.ModuleNameCursor,
-    /// The module's documentation, consumed from beneath the operands.
+    /// The module's documentation, which was taken from below the
+    /// operands.
     doc: heap.Owned(Value) = .none,
 
     pub fn advance(fiber: *Fiber, self: *DefmDriver) MachineError!machine.WorkProgress {
@@ -99,8 +106,9 @@ const DefmDriver = struct {
             .complete => |maybe_name| {
                 const name = maybe_name orelse
                     return fiber.fail(.domain, "@defm requires a valid module name");
-                // The registry refuses `core` too, but only at publication; a
-                // name that can never publish must fail before the body runs.
+                // The registry also refuses `core`, but only at
+                // registration. A name that can never be registered must fail
+                // before the body runs.
                 if (intern.isReservedRegistryBytes(intern.get(intern.moduleId(name))))
                     return fiber.fail(.domain, "module name `core` is reserved for the core qualifier");
                 try fiber.refuseReservedModule(name);
@@ -123,9 +131,9 @@ const DefmDriver = struct {
     }
 };
 
-/// Returns the name of the module whose code is running. A construction
-/// body reports the name it is being built under.
-/// The symbol is linked as the running code would have written it.
+/// Implements `*module*`: pushes the name of the module whose code is
+/// running. A construction body pushes the name that the module is being
+/// built under. The symbol is linked as if the running code had written it.
 fn moduleNameWord(fiber: *Fiber) MachineError!void {
     const name = fiber.currentModule() orelse return fiber.fail(
         .domain,
@@ -134,9 +142,10 @@ fn moduleNameWord(fiber: *Fiber) MachineError!void {
     try fiber.pushOwned(.{ .symbol = try fiber.linkedWord(intern.moduleId(name)) });
 }
 
-/// Returns the reader source that authored the active occurrence. Source names
-/// are user-sized host input, so materialization remains scheduled and
-/// cancellable rather than hiding a traversal in the primitive callback.
+/// Implements `*file*`: pushes the source name of the word occurrence that is
+/// running. The host supplies source names, and their length is not bounded.
+/// Therefore building the string is scheduled, cancellable work, instead of
+/// a traversal inside the primitive.
 fn fileWord(fiber: *Fiber) MachineError!void {
     const source_name = fiber.activeSourceName() orelse return fiber.fail(
         .domain,
@@ -185,11 +194,12 @@ fn importWord(fiber: *Fiber, visibility: env.Visibility) MachineError!void {
         visibility,
     ));
 }
-/// `import` checks how its operands are spelled and publishes one alias per
-/// requested name, `x -> m.x`. It neither loads the module nor reads what the
-/// module holds: an alias is followed when its word is reached, and a missing
-/// or private attribute fails there. Every spelling is checked before the
-/// first name is published, so a refused request installs nothing.
+/// Implements `import` and `importp`. The driver checks the spelling of its
+/// operands, and then publishes one alias for each requested name, from `x`
+/// to `m.x`. It does not load the module or read the module's definitions.
+/// Each alias is looked up when its word is reached, and a missing or private
+/// attribute fails at that point. Every spelling is checked before the first
+/// alias is published, so a request that fails installs nothing.
 const ImportDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     requested: heap.Owned(Value),
@@ -264,8 +274,8 @@ const ImportDriver = struct {
                 .visibility = self.visibility,
             };
             switch (fiber.environment.rootOf(self.root)) {
-                // A module stages its imports with its definitions; a name
-                // introduced twice fails construction.
+                // A module stages its imports together with its definitions.
+                // A name introduced twice makes construction fail.
                 .module => {
                     const image = fiber.stagingImage(self.root) orelse return fiber.fail(
                         .domain,
@@ -356,13 +366,16 @@ fn exportsWord(fiber: *Fiber) MachineError!void {
     try fiber.startDriver(ExportsDriver.init(fiber, requested));
 }
 
-/// Collect one module's public names, or core's, then sort them and build the
-/// symbol list. A cold module rewinds this call behind the ordinary qualified
-/// auto-load, so the replay finds it registered.
+/// Implements `exports`. The driver collects the public names of one module,
+/// or of core, sorts them, and builds the list of symbols. If the module is
+/// not loaded yet, the driver rewinds this call and starts the same automatic
+/// load that a qualified word uses. When the call runs again, the module is
+/// registered.
 const ExportsDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     allocator: std.mem.Allocator,
-    /// The operand as written, which a load replays.
+    /// The operand as it was written, including its link. After an
+    /// automatic load, the driver pushes it back and the call runs again.
     requested: value.Symbol,
     found: heap.Owned(poll_api.ChunkList(u32)),
     state: heap.Owned(State),
@@ -373,8 +386,8 @@ const ExportsDriver = struct {
             name: intern.ModuleName,
             lookup: heap.Owned(machine.HeldModuleLookup),
         },
-        /// The registration's public names, borrowed from the view the
-        /// lookup held.
+        /// A cursor over the generation's public names, which are borrowed
+        /// from the view that the lookup held.
         module_names: struct {
             view: heap.Owned(modules.View),
             cursor: modules.ModulePublicNameCursor,
@@ -511,12 +524,15 @@ fn moduleDocWord(fiber: *Fiber) MachineError!void {
     try fiber.startDriver(ModuleDocDriver{ .requested = requested, .validation = .init(requested.name) });
 }
 
-/// Read one module generation's documentation and normalize it as `doc`
-/// does. A cold module rewinds this call behind the ordinary qualified
-/// auto-load, so the replay finds it registered.
+/// Implements `module-doc`. The driver reads the documentation of a module's
+/// current generation and normalizes it in the same way as `doc`. If the
+/// module is not loaded yet, the driver rewinds this call and starts the same
+/// automatic load that a qualified word uses. When the call runs again, the
+/// module is registered.
 const ModuleDocDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
-    /// The operand as written: its link says whose view finds the module.
+    /// The operand as it was written, including its link. After an
+    /// automatic load, the driver pushes it back and the call runs again.
     requested: value.Symbol,
     validation: intern.ModuleNameCursor,
     acquire: heap.Owned(machine.HeldModuleLookup) = .none,

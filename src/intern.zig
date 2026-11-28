@@ -1,7 +1,9 @@
-//! Append-only string interning with fixed buckets, locked writes, and lock-free reads.
+//! String interning. The table is append-only and has a fixed number of hash
+//! buckets. Writers take a lock, and readers do not.
 //!
-//! Interned strings are process-lifetime atoms. Code that interns unbounded
-//! external input can grow this table without bound; bucket chains never rehash.
+//! An interned string lives as long as the process. Therefore code that
+//! interns external input of unbounded size can grow this table without
+//! bound. The table never rehashes its bucket chains.
 
 const std = @import("std");
 const poll = @import("poll.zig");
@@ -13,9 +15,11 @@ const max_segments = 4096;
 const bucket_count = 16 * 1024;
 const no_entry = std.math.maxInt(u32);
 
-/// Nominal identifier accepted at namespace-publication boundaries. Raw
-/// intern ids remain useful for resolution, but cannot be passed to a definition
-/// writer, module registry, or environment writer without validation.
+/// An intern id that has been validated as a binding name. Code that
+/// publishes a name requires this type. A raw intern id is still used for
+/// resolution, but it cannot be passed to code that writes a definition, to
+/// the module registry, or to code that writes the environment until it is
+/// validated.
 pub const BindingName = enum(u32) { _ };
 pub const NamespaceName = BindingName;
 pub const ModuleName = enum(u32) { _ };
@@ -53,16 +57,19 @@ pub fn qualifiedBinding(name: QualifiedName) BindingName {
 
 /// A word as a diagnostic reports it.
 ///
-/// A plain atom is its own spelling. A module-local binding is the pair of its
-/// image's module name and its own local name; the qualified spelling is never
-/// interned. Deferring qualification to whoever renders it keeps the interning
-/// cost off every module-word invocation.
+/// A plain name is its own spelling. A word defined in a module is stored as
+/// a pair: the module name of its image and its own local name. The qualified
+/// spelling is never interned. Instead, the code that renders the word joins
+/// the two parts, so that calling a module word never has to intern a
+/// string.
 pub const TraceWord = enum(u64) {
     none = (@as(u64, no_trace_module) << 32) | no_trace_atom,
     _,
 
-    /// Neither value is a reachable id: module brands stay below bit 31 plus
-    /// the dotted mask, and the entry space cannot reach this many atoms.
+    /// The sentinel values for "no module" and "no name". Neither value can
+    /// be a real id: a module name's id, including the dotted-name bit
+    /// (bit 31), is always smaller, and the table cannot hold this many
+    /// entries.
     const no_trace_module: u32 = 0xffff_ffff;
     const no_trace_atom: u32 = 0xffff_ffff;
 
@@ -75,8 +82,9 @@ pub const TraceWord = enum(u64) {
         return @fromBackingInt(@intCast((@as(u64, @backingInt(module)) << 32) | bindingId(local)));
     }
 
-    /// The unqualified atom. For a module-local word this is the definition's
-    /// own name, which is what recognition and idiom matching compare.
+    /// Returns the unqualified name. For a word defined in a module, this is
+    /// the definition's own name, which recognition and idiom matching
+    /// compare.
     pub fn atom(self: TraceWord) u32 {
         return @truncate(@backingInt(self));
     }
@@ -87,24 +95,26 @@ pub const TraceWord = enum(u64) {
         return @fromBackingInt(@intCast(@backingInt(self)));
     }
 
-    /// The module part of a qualified spelling, or null when the word is a
-    /// plain atom.
+    /// Returns the module part of a qualified spelling, or null if the word
+    /// is a plain name.
     pub fn modulePrefix(self: TraceWord) ?[]const u8 {
         const name = self.qualified() orelse return null;
         return get(moduleId(qualifiedModule(name)));
     }
 
-    /// Bytes marking an elided rendering. A bracket is a reader delimiter, so
-    /// no single word can contain this and an elided spelling can never be
-    /// read as a shorter name that exists.
+    /// The bytes that mark an elided rendering. A bracket is a reader
+    /// delimiter, so no single word can contain these bytes. Therefore an
+    /// elided spelling can never be read as a shorter name that exists.
     const elision = "[...]";
 
-    /// Writes the spelling a program would have to type.
+    /// Writes the spelling that a program would have to type, and returns
+    /// it.
     ///
-    /// A name too long for the caller's scratch is elided from the left rather
-    /// than replaced by its unqualified atom: substituting the atom would make
-    /// a diagnostic message cite a *different* word than the same failure's
-    /// `word` field reports, and two modules may define the same local name.
+    /// If the name is too long for `buffer`, the start of the name is
+    /// replaced with an elision mark. The name is not replaced by its
+    /// unqualified part, because two modules may define the same local name.
+    /// If it were, a diagnostic message could refer to a *different* word
+    /// than the `word` field of the same failure.
     pub fn render(self: TraceWord, buffer: []u8) []const u8 {
         std.debug.assert(self != .none);
         const local = get(self.atom());
@@ -115,8 +125,8 @@ pub const TraceWord = enum(u64) {
             @memcpy(buffer[prefix.len + 1 ..][0..local.len], local);
             return buffer[0 .. prefix.len + 1 + local.len];
         }
-        // Keep the definition's own name and as much of the module's as
-        // fits, so the rendering still points at one binding.
+        // The rendering keeps the definition's own name and as much of the
+        // module name as fits, so that it still identifies one definition.
         if (elision.len + 1 + local.len > buffer.len) return elision;
         const room = buffer.len - elision.len - 1 - local.len;
         @memcpy(buffer[0..elision.len], elision);
@@ -127,15 +137,16 @@ pub const TraceWord = enum(u64) {
     }
 };
 
-/// The scratch a diagnostic borrows to spell one qualified word. It matches the
-/// diagnostic message budget in `machine.EclErr`, so every name a message can
-/// carry at all renders in full; beyond that the message itself collapses to
-/// its own too-long fallback.
+/// The size of the buffer that a diagnostic uses to spell one qualified word.
+/// It equals the message size limit in `machine.EclErr`. Therefore every name
+/// that fits in a message at all is rendered in full. A longer name makes the
+/// message itself fall back to its own text for names that are too long.
 pub const trace_word_bytes = 512;
 
 pub const TraceWordProgress = poll.Progress(u32);
-/// Interns the spelling of a trace word. Only surfaces that must produce a
-/// symbol *value* pay this; byte sinks render through `TraceWord.render`.
+/// Interns the spelling of a trace word. Only code that must produce a
+/// symbol *value* uses this cursor. Code that writes bytes uses
+/// `TraceWord.render` instead.
 pub const TraceWordCursor = struct {
     plain_atom: ?u32,
     qualifier: ?QualifiedCursor = null,
@@ -172,7 +183,8 @@ pub fn internNamespace(bytes: []const u8) error{ OutOfMemory, InvalidName }!Name
     return namespaceName(id);
 }
 
-/// Core installation only. See `NamespaceCursor.reserved_ok`.
+/// Interns `bytes` as a binding name, allowing a reserved name. Only core
+/// installation calls this function. See `NamespaceCursor.reserved_ok`.
 pub fn internReservedNamespace(bytes: []const u8) error{ OutOfMemory, InvalidName }!NamespaceName {
     const id = try intern(bytes);
     _ = process_table.getBytes(id) orelse return error.InvalidName;
@@ -196,30 +208,35 @@ const Entry = struct {
     offset: u32,
     len: u32,
     next: u32,
-    /// What the spelling is as a word: zero until decided, then a
-    /// `Spelling` tag plus one, never changed again. Stored under the
-    /// table's mutex after `module` and `binding`, so the release store
-    /// publishes them to whoever loads a nonzero tag.
+    /// The kind of word that the spelling is. It is zero until the kind is
+    /// decided, and then the `Spelling` tag plus one, which never changes
+    /// again. It is stored under the table's mutex after `module` and
+    /// `binding`. Because the store uses release ordering, a reader that
+    /// loads a nonzero value with acquire ordering also reads those two
+    /// fields.
     decided: std.atomic.Value(u8) = .init(0),
     module: u32 = 0,
     binding: u32 = 0,
 };
 
-/// What a spelling is as a word, a function of its bytes alone, decided once
-/// as the spelling is interned and before its id is returned.
+/// The kind of word that a spelling is. The kind depends only on the bytes.
+/// It is decided once, when the spelling is interned, before its id is
+/// returned.
 pub const Spelling = union(enum) {
-    /// No dot: a binding name looked up in the word's root.
+    /// No dot. The name is looked up in the word's root.
     plain,
-    /// `core.` and one segment: that binding of core.
+    /// `core.` followed by one segment. The name refers to that definition
+    /// in core.
     core: BindingName,
     /// A valid module name, a dot, and a valid binding name.
     qualified: struct { module: ModuleName, binding: BindingName },
-    /// Dotted, and none of the above.
+    /// Contains a dot, but is not one of the forms above.
     malformed,
 };
 
-/// What `id` is as a word. Every id an interning cursor returned, and every
-/// part of a spelling so returned, has been decided.
+/// Returns the kind of word that `id` is. The kind of every id that an
+/// interning cursor returned has been decided, and so has the kind of every
+/// part of such a spelling.
 pub fn spelling(id: u32) Spelling {
     const found = process_table.entry(id);
     return switch (found.decided.load(.acquire)) {
@@ -275,8 +292,8 @@ pub const Table = struct {
         return poll.driveFallible(u32, &cursor, .{});
     }
 
-    /// The entry `id` identifies. Everything but `decided` is immutable once
-    /// the id exists.
+    /// Returns the entry that `id` identifies. Every field except `decided`
+    /// is immutable once the id exists.
     fn entry(self: *const Table, id: u32) *Entry {
         return &self.entry_segments[id / entries_per_segment].load(.acquire).?.entries[id % entries_per_segment];
     }
@@ -292,8 +309,9 @@ pub const Table = struct {
         return self.entry(id).decided.load(.acquire) != 0;
     }
 
-    /// Records what `id` is as a word, unless another interner already has:
-    /// the answer is a function of the bytes, so both would store the same.
+    /// Records the kind of word that `id` is, unless another interner has
+    /// already recorded it. The kind depends only on the bytes, so both
+    /// interners would store the same value.
     fn decide(self: *Table, id: u32, what: Spelling) void {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
@@ -317,7 +335,8 @@ pub const Table = struct {
         hasher: std.hash.Wyhash = std.hash.Wyhash.init(0),
         hash_index: usize = 0,
         hash: ?u64 = null,
-        /// Whether an entry not yet decided is found too.
+        /// Whether the lookup also returns an entry whose kind is not yet
+        /// decided.
         any: bool = false,
         entry_id: u32 = no_entry,
         initial_head: u32 = no_entry,
@@ -356,8 +375,9 @@ pub const Table = struct {
             }
             self.compare_index = end;
             if (end != self.bytes.len) return .pending;
-            // An entry whose interning was abandoned before its spelling was
-            // decided is no symbol yet: only an interning cursor returns it.
+            // If an interning was abandoned before the entry's kind was
+            // decided, the entry is not a symbol yet. Only an interning cursor
+            // returns such an entry.
             if (!self.any and candidate.decided.load(.acquire) == 0) return .{ .complete = null };
             return .{ .complete = self.entry_id };
         }
@@ -368,7 +388,7 @@ pub const Table = struct {
 
     pub const InternProgress = poll.Progress(u32);
 
-    /// Finds or appends the entry for `bytes`, deciding nothing about it.
+    /// Finds or appends the entry for `bytes`, without deciding its kind.
     const EntryCursor = struct {
         table: *Table,
         bytes: []const u8,
@@ -381,8 +401,8 @@ pub const Table = struct {
             return .{ .table = table, .bytes = bytes, .lookup = .{ .table = table, .bytes = bytes, .any = true } };
         }
 
-        /// For `bytes` that are `length` bytes at `start` of entry `whole`:
-        /// a new entry shares that storage instead of copying it.
+        /// Creates a cursor for the `length` bytes at `start` of entry
+        /// `whole`. A new entry shares that storage instead of copying it.
         fn initPart(table: *Table, whole: u32, start: usize, length: usize) EntryCursor {
             const stored = table.entry(whole);
             var cursor = EntryCursor.init(table, table.getBytes(whole).?[start..][0..length]);
@@ -461,11 +481,12 @@ pub const Table = struct {
         }
     };
 
-    /// Decides what entry `target` is as a word, and with it every dotted
-    /// prefix of the spelling and every segment, shortest first: a spelling
-    /// is decided only after its parts, so a decided spelling's parts are
-    /// decided. A prefix or segment shares the target's stored bytes. A
-    /// spelling of `d` dots whose prefixes are new walks its bytes `d` times.
+    /// Decides the kind of entry `target`, and also the kind of every dotted
+    /// prefix of its spelling and of every segment, shortest first. A
+    /// spelling is decided only after its parts, so the parts of a decided
+    /// spelling are always decided. A prefix or segment shares the target's
+    /// stored bytes. For a spelling with `d` dots whose prefixes are new, the
+    /// cursor reads the bytes `d` times.
     const SpellingCursor = struct {
         table: *Table,
         target: u32,
@@ -473,11 +494,11 @@ pub const Table = struct {
         phase: enum { scan, extent, prefix, level, segment, module, binding } = .scan,
         index: usize = 0,
         dotted: bool = false,
-        /// Where the segment being decided starts and ends.
+        /// The start and end of the segment being decided.
         start: usize = 0,
         end: usize = 0,
-        /// The entry of the prefix before that segment, and of the prefix
-        /// it ends.
+        /// The entry of the prefix before that segment, and the entry of the
+        /// prefix that the segment ends.
         previous: u32 = no_entry,
         current: u32 = no_entry,
         segment: u32 = no_entry,
@@ -493,7 +514,8 @@ pub const Table = struct {
             return .{ .table = table, .target = target, .bytes = table.getBytes(target).? };
         }
 
-        /// Records the level's answer and moves to the next prefix.
+        /// Records the kind of the current prefix and moves to the next
+        /// prefix.
         fn settle(self: *SpellingCursor, what: Spelling) poll.Progress(void) {
             self.table.decide(self.current, what);
             return self.next();
@@ -510,8 +532,8 @@ pub const Table = struct {
 
         fn advance(self: *SpellingCursor) error{OutOfMemory}!poll.Progress(void) {
             switch (self.phase) {
-                // One pass settles the two common answers: no dot, and a
-                // dot beside nothing.
+                // One pass decides the two common cases: no dot, and a dot
+                // with an empty segment on either side.
                 .scan => {
                     const stop = @min(self.index + 256, self.bytes.len);
                     for (self.bytes[self.index..stop], self.index..) |byte, at| if (byte == '.') {
@@ -568,7 +590,7 @@ pub const Table = struct {
                     .complete => |id| {
                         self.segment = id;
                         self.table.decide(id, .plain);
-                        // `core` is a scope, not a registration.
+                        // `core` is the core root, not a registered module.
                         if (isReservedRegistryBytes(self.bytes[0 .. self.start - 1]))
                             return self.settle(.{ .core = @fromBackingInt(id) });
                         self.work = .{ .module = .of(self.previous, self.bytes[0 .. self.start - 1]) };
@@ -596,8 +618,8 @@ pub const Table = struct {
         }
     };
 
-    /// Finds or appends the entry for `bytes` and decides what it is as a
-    /// word before returning its id.
+    /// Finds or appends the entry for `bytes`, and decides its kind before
+    /// returning its id.
     pub const InternCursor = struct {
         found: EntryCursor,
         spelling: ?SpellingCursor = null,
@@ -627,7 +649,8 @@ pub const Table = struct {
     ) error{OutOfMemory}!*EntrySegment {
         if (self.entry_segments[segment_index].load(.monotonic)) |segment| return segment;
         const segment = try self.allocator.create(EntrySegment);
-        // SAFETY: entries are initialized before count publishes their IDs.
+        // SAFETY: each entry is initialized before `count` is advanced past
+        // its id.
         segment.* = .{ .entries = undefined };
         self.entry_segments[segment_index].store(segment, .monotonic);
         return segment;
@@ -762,14 +785,16 @@ pub const NamespaceCursor = struct {
     id: u32,
     bytes: []const u8,
     lexical: lexer.SymbolCursor,
-    /// The runtime installs the words it reserves; the reservation exists to
-    /// keep every other publisher off them, so core installation is the one
-    /// caller that passes this.
+    /// Whether a reserved name is accepted. The runtime installs the words
+    /// that it reserves, and the reservation exists to prevent every other
+    /// publisher from using them. Therefore core installation is the only
+    /// caller that sets this.
     reserved_ok: bool = false,
     pub fn init(id: u32) NamespaceCursor {
         return of(id, get(id));
     }
-    /// For entry `id` of any table, whose spelling is `bytes`.
+    /// Creates a cursor for entry `id` of any table, whose spelling is
+    /// `bytes`.
     fn of(id: u32, bytes: []const u8) NamespaceCursor {
         return .{ .id = id, .bytes = bytes, .lexical = .initSpellingSegment(bytes) };
     }
@@ -801,10 +826,13 @@ pub const ModuleNameCursor = struct {
     pub fn init(id: u32) ModuleNameCursor {
         return of(id, get(id));
     }
-    /// For entry `id` of any table, whose spelling is `bytes`.
+    /// Creates a cursor for entry `id` of any table, whose spelling is
+    /// `bytes`.
     fn of(id: u32, bytes: []const u8) ModuleNameCursor {
-        // A module name is also a registry and path component, so it keeps the
-        // bare-segment grammar rather than the open spelling grammar.
+        // A module name is also used as a registry key and as a path
+        // component. Therefore it is checked with the source grammar, which
+        // accepts only segments that can be written bare in source, instead
+        // of the more permissive spelling grammar (see `lexer.SymbolGrammar`).
         return .{ .id = id, .bytes = bytes, .lexical = .initSource(bytes) };
     }
 
@@ -841,9 +869,10 @@ pub fn get(id: u32) []const u8 {
     return process_table.getBytes(id) orelse unreachable;
 }
 
-/// The exact spelling reserved for the core qualifier: `core.dup` reaches the
-/// core scope, so no module or alias may publish under this name. It is a
-/// whole-name rule, not a segment rule; `core.utils` stays an ordinary module.
+/// Whether `name` is the spelling reserved for the core qualifier. `core.dup`
+/// refers to `dup` in the core root, so no module or alias may be published
+/// under this name. The rule applies to the whole name, not to each segment,
+/// so `core.utils` is an ordinary module name.
 pub fn isReservedRegistryBytes(name: []const u8) bool {
     return std.mem.eql(u8, name, "core");
 }
@@ -853,23 +882,27 @@ pub fn isReservedBytes(name: []const u8) bool {
         std.mem.eql(u8, name, lexer.row_token);
 }
 
-/// The locals backend's three spellings. The reader lowers `|a b|` into
-/// them: load the declared names, get one by index, drop them at the end.
+/// The three words that the reader lowers locals into. For `|a b|`, the
+/// reader emits words that load the declared names, get one name by index,
+/// and drop the names at the end.
 pub const locals_load = "_ll";
 pub const locals_get = "_gl";
 pub const locals_drop = "_dl";
-/// The two operations only a flattened list holds: the guard at the start of
-/// a flattened phrase, and the publication check after a quotation that ran
-/// by its summary. No reader emits them and no flattened list is a value a
-/// program can hold, so an occurrence is only ever dispatched by the operand
-/// flag in its link. The names are therefore not reserved: a word a program
-/// calls `_fg` is an ordinary word and never meets these.
+/// The two operations that only a flattened list contains: the guard at the
+/// start of a flattened phrase, and the publication check after a quotation
+/// that ran through its summary. No reader emits them, and no flattened list
+/// is a value that a program can hold. Therefore an occurrence of one of
+/// these words is dispatched only through the operand flag in its link. For
+/// this reason the names are not reserved: a word that a program defines as
+/// `_fg` is an ordinary word and never reaches these operations.
 pub const locals_guard = "_fg";
 pub const locals_recheck = "_fc";
 
-/// The locals backend's interned names. Because they are reserved from every
-/// publication, in every scope they can only mean their core primitives, and
-/// a dispatcher holding these ids may bind them without a lookup.
+/// The interned names of the locals operations. No code may publish a
+/// definition under the three reserved names (`_ll`, `_gl`, `_dl`), so in
+/// every root they can refer only to their core primitives. Therefore a
+/// dispatcher that holds these ids may resolve them to those primitives
+/// without a lookup.
 pub const LocalsWords = struct {
     load: u32,
     get: u32,
@@ -888,9 +921,9 @@ pub const LocalsWords = struct {
     }
 };
 
-/// Every binding name the language reserves for itself. The locals
-/// backend is reserved because the reader emits those three words into every
-/// lowered locals body: a session definition of `_gl` would otherwise
+/// Whether `name` is a binding name that the language reserves for itself.
+/// The three locals words are reserved because the reader emits them into
+/// every lowered locals body. Otherwise a session definition of `_gl` would
 /// silently change what `|x|` means everywhere.
 pub fn isReservedWordBytes(name: []const u8) bool {
     return isReservedBytes(name) or

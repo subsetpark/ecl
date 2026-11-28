@@ -1,10 +1,12 @@
-//! SDK-only HTTPS snapshot port. The C backend owns its entire native graph.
+//! A port that fetches a snapshot of a Git repository over HTTPS. It uses only
+//! the native SDK. The C backend owns every native object that it creates.
 const std = @import("std");
 const ecl = @import("ecl-native");
 const c = @import("c");
 
-// A library must not bootstrap Zig's host I/O runtime while reporting a fatal
-// programming defect. Keep the diagnostic bounded and preserve safety aborts.
+// The panic handler. A library must not start Zig's host I/O runtime while it
+// reports a fatal programming defect, so this handler writes at most 1024
+// bytes directly to stderr and then aborts.
 pub const panic = std.debug.FullPanic(panicNative);
 fn panicNative(message: []const u8, _: ?usize) noreturn {
     _ = std.c.write(2, message.ptr, @min(message.len, 1024));
@@ -19,7 +21,7 @@ const Snapshot = ecl.Port(.{
             .output = ecl.declarations.Endpoint{ .doc = "Read the deterministic gzip-compressed regular-file archive.", .transport = .bytes, .direction = .output },
         };
         pub const operations = .{
-            .fetch = .{ .doc = "Fetch an HTTPS tag or full commit and stream its snapshot; return the resolved commit.", .handler = fetch, .lane = .operation, .endpoints = .{.output} },
+            .fetch = .{ .doc = "Fetch a tag or a full commit over HTTPS, stream its snapshot, and return the resolved commit.", .handler = fetch, .lane = .operation, .endpoints = .{.output} },
         };
         pub fn init() State {
             return .{};
@@ -82,8 +84,10 @@ const Snapshot = ecl.Port(.{
             ca: [4101]u8,
             scratch: [4101]u8,
         };
-        // Returned strings borrow caller-owned storage through synchronous fetch.
-        // Invalid public data never becomes an SDK capability-contract failure.
+        // The returned strings point into `storage`, which the caller owns and
+        // keeps alive until the synchronous fetch returns. Invalid input from a
+        // program returns `InvalidRequest`; it never becomes a failure of the
+        // SDK's capability contract.
         fn parseRequest(controller: *ecl.Controller, storage: *RequestStorage) RequestError!c.struct_snapshot_request {
             const input = controller.input(&.{}) orelse return error.InvalidRequest;
             if (input.kind() != .dict) return error.InvalidRequest;
@@ -106,7 +110,8 @@ const Snapshot = ecl.Port(.{
                 const key = controller.input(&.{index * 2}) orelse return error.InvalidRequest;
                 const field_name = key.symbol() orelse return error.InvalidRequest;
                 const field = index * 2 + 1;
-                // Views expire on the next lookup, so dispatch before reading values.
+                // A view becomes invalid at the next lookup, so the key must be
+                // compared before the value is read.
                 if (std.mem.eql(u8, field_name, "url")) {
                     request.url = try text(controller, field, &storage.url);
                     required |= 1;

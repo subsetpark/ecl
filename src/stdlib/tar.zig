@@ -1,9 +1,11 @@
-//! Hostile-input-safe tar parsing behind the `tar` module.
+//! Tar parsing for the `tar` module, safe against hostile input.
 //!
-//! Binary payloads remain ordinary ECL integer lists. The encoder borrows an
-//! internal byte leaf when available and validates any equivalent list, so the
-//! module never assigns language semantics to a storage representation. This
-//! file reads the format only; `tar.unpack` publishes through `fs`.
+//! Binary payloads stay ordinary ECL integer lists. When the input list
+//! already uses internal byte storage, the encoder reads that storage
+//! directly; otherwise it validates the equivalent list element by element.
+//! Therefore the module never gives a storage representation a meaning in the
+//! language. This file only reads the format, and `tar.unpack` writes the
+//! members through `fs`.
 const std = @import("std");
 const driver_completion = @import("../driver_completion.zig");
 const value = @import("../value.zig");
@@ -26,14 +28,14 @@ const tar_block_bytes = 512;
 
 /// The module's documentation, which `module-doc` reflects.
 pub const doc =
-    \\Host parser behind the `tar` module. A failure inside it reports its `tar.core` name.
+    \\Host parser for the `tar` module. A failure inside the parser reports its `tar.core` name.
 ;
 
 pub const words = [_]env.BuiltinWord{
     .{
         .name = "read",
         .effect = "bytes -- members",
-        .doc = "Validate a tar byte list with the hostile-input parser and limits that `unpack` relies on, without filesystem writes, and return its members in archive order as `{path string kind symbol bytes list}`. Kinds are `` `file `` and `` `directory ``; a directory's bytes are `[]`. Unsafe, linked, special, duplicate, malformed, or over-limit members and invalid byte items are `` `domain ``; a non-list input is `` `type ``.",
+        .doc = "Validate a tar byte list with the same parser and limits for hostile input that `unpack` relies on, and return its members in archive order as `{path string kind symbol bytes list}` dictionaries. `read` writes nothing to the filesystem. The kinds are `` `file `` and `` `directory ``, and a directory's bytes are `[]`. An unsafe, linked, special, duplicate, malformed, or over-limit member, or an element that is not an integer in `0...255`, raises `` `domain ``; an input that is not a list raises `` `type ``.",
         .primitive = readWord,
     },
 };
@@ -90,7 +92,8 @@ const ReadDriver = struct {
         built: usize,
         index: usize = 0,
     };
-    /// One member dict under construction: its path text, then its contents.
+    /// The member dictionary under construction. The driver builds its path
+    /// text first, and then its contents.
     const MemberWork = union(enum) {
         next,
         text: struct { materializer: storage.Utf8Materializer, entry: *const Entry },
@@ -170,7 +173,8 @@ const ReadDriver = struct {
         cleanup: CleanupWork,
     };
 
-    /// Polls while its operation runs; its cleanup must finish under cancellation.
+    /// The driver handles its own cancellation: it polls while its operation
+    /// runs, and its cleanup must finish even after the fiber is cancelled.
     pub const cancellation: machine.DriverCancellation = .own;
 
     pub fn advance(fiber: *Fiber, self: *ReadDriver) MachineError!machine.WorkProgress {

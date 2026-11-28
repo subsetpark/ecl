@@ -95,9 +95,10 @@ test "testing: application sessions validate and discard test declarations" {
     var application = try session.Session.init(application_backing.allocator(), &.{}, runtime_inputs4.inputs(.{}), .default, .evaluate);
     defer application.deinit();
 
-    // Application construction still validates declaration placement and
-    // shape, but catalog-only uniqueness has no observable application
-    // meaning and incurs no retained entry or name-index work.
+    // Application construction still validates where declarations appear and
+    // what shape they have. However, a program cannot detect whether catalog
+    // entries are unique when it runs as an application, so construction keeps
+    // no catalog entry and does no name-index work.
     try expectOk(
         &application,
         "((1) `same test (2) `same test (42) `answer def) `discarded @defm " ++
@@ -194,8 +195,9 @@ test "testing: large test catalogs remain cancellable" {
     try source.appendSlice(std.testing.allocator, ") `large.catalog @defm");
     try expectOk(&runtime, source.items);
 
-    // Walking the catalog repeatedly crosses a kernel quantum, which is where
-    // a listing must poll; one listing of 300 entries is well inside one.
+    // One listing of 300 entries fits well inside one kernel quantum, so a
+    // single listing does not poll. Repeating the listing crosses a quantum,
+    // and a listing must poll there.
     try runtime_fixture.expectCancelledAcrossTurns(&runtime, "300 (tests pop) times");
     try expectOk(&runtime, "tests len 300 = {kind user} assert");
     try expectOk(&runtime, "300 (tests pop) times");

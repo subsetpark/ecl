@@ -1,10 +1,11 @@
-//! Allocation-free scheduler policy.
+//! The scheduler's policy, as pure transition functions that never allocate.
 //!
 //! This module knows nothing about threads, locks, clocks, queues, task
-//! payloads, or the fiber.  It accepts immutable state plus one event and
-//! returns the next state and the command an imperative scheduler must carry
-//! out.  The same transition functions drive the runtime shell and the
-//! generated interleaving model tests.
+//! payloads, or fibers. Each function takes an immutable state and one event,
+//! and returns the next state and the command that the imperative scheduler
+//! must then perform. The same transition functions drive the runtime
+//! scheduler (the "shell") and the generated tests that explore
+//! interleavings of a model.
 
 const std = @import("std");
 
@@ -20,7 +21,8 @@ pub const WakeReason = union(enum) {
     cancellation,
     io,
     out_of_memory,
-    /// The wait's deadline lies beyond any instant its clock can report.
+    /// The wait's deadline is later than any time that its clock can
+    /// represent.
     overflow,
     external_ready,
     external_io,
@@ -187,10 +189,12 @@ pub fn decideWait(before: Wait, event: WaitEvent) TransitionError!WaitDecision {
     };
 }
 
-/// Ownership phase for one stable wake registration. The directory reference
-/// belongs to its WaitSet. A linked cell reference becomes a delivery
-/// reference when completion detaches the node. Cleanup and delivery may then
-/// occur in either order without leaving a borrowed pointer behind.
+/// The ownership phase of one wake registration, which stays at one address.
+/// The registration's directory reference belongs to its `WaitSet`. While the
+/// registration is linked into a task record, it also holds a reference for
+/// that link. When the task completes and detaches the registration, that
+/// reference becomes the delivery's reference. Cleanup and delivery may then
+/// happen in either order, and neither leaves a borrowed pointer behind.
 pub const Registration = enum {
     directory,
     linked,
@@ -350,16 +354,17 @@ pub fn decideScope(before: Scope, event: ScopeEvent) TransitionError!ScopeDecisi
     };
 }
 
-/// Evaluation admission. At most `limit` evaluations hold a slot; the rest
-/// wait first-come in a queue the shell owns. A cancelling evaluation runs
-/// outside admission so cancellation never waits behind the work it stops.
+/// The admission state of one evaluation. At most `limit` evaluations hold a
+/// slot, and the rest wait in first-come order in a queue that the shell
+/// owns. An evaluation that is being cancelled runs outside admission, so
+/// cancellation never waits behind the work that it stops.
 pub const AdmissionNode = enum { idle, waiting, granted };
 
 pub const AdmissionPool = struct {
     admitted: usize,
     limit: usize,
     queue_empty: bool,
-    /// Reclamation is behind; no new slot is granted until it catches up.
+    /// Whether reclamation is behind. While it is, no new slot is granted.
     backpressured: bool,
 };
 
@@ -369,11 +374,11 @@ pub const AdmissionDecision = struct {
     node: AdmissionNode,
     admitted: usize,
     queue: QueueChange,
-    /// The evaluation may run its slice now.
+    /// Whether the evaluation may run its slice now.
     run: bool,
 };
 
-/// An evaluation asks to run a slice.
+/// Decides what happens when an evaluation asks to run a slice.
 pub fn decideAcquire(pool: AdmissionPool, node: AdmissionNode, cancelling: bool) AdmissionDecision {
     if (cancelling) return .{
         .node = if (node == .waiting) .idle else node,
@@ -384,8 +389,8 @@ pub fn decideAcquire(pool: AdmissionPool, node: AdmissionNode, cancelling: bool)
     return switch (node) {
         .granted => .{ .node = .granted, .admitted = pool.admitted, .queue = .none, .run = true },
         .waiting => .{ .node = .waiting, .admitted = pool.admitted, .queue = .none, .run = false },
-        // A newcomer takes a free slot directly only when nobody is waiting,
-        // so it can never overtake the queue.
+        // A new evaluation takes a free slot directly only when no evaluation
+        // is waiting, so it can never get ahead of the queue.
         .idle => if (pool.queue_empty and !pool.backpressured and pool.admitted < pool.limit)
             .{ .node = .granted, .admitted = pool.admitted + 1, .queue = .none, .run = true }
         else
@@ -393,15 +398,15 @@ pub fn decideAcquire(pool: AdmissionPool, node: AdmissionNode, cancelling: bool)
     };
 }
 
-/// Whether one scheduler turn grants the queue's head a slot.
+/// Whether one grant step of the scheduler gives the head of the queue a slot.
 pub fn decideGrant(pool: AdmissionPool) bool {
     return !pool.queue_empty and !pool.backpressured and pool.admitted < pool.limit;
 }
 
 pub const ReleaseDecision = struct { node: AdmissionNode, admitted: usize };
 
-/// An evaluation's slice returned. A cancelling one that bypassed admission
-/// holds nothing to release.
+/// Decides what happens when an evaluation's slice returns. An evaluation
+/// that was cancelled and bypassed admission holds no slot to release.
 pub fn decideRelease(pool: AdmissionPool, node: AdmissionNode) TransitionError!ReleaseDecision {
     return switch (node) {
         .granted => .{ .node = .idle, .admitted = pool.admitted - 1 },
@@ -410,15 +415,16 @@ pub fn decideRelease(pool: AdmissionPool, node: AdmissionNode) TransitionError!R
     };
 }
 
-/// Cancellation reached an evaluation. A waiting one leaves the queue and
-/// runs outside admission.
+/// Decides what happens when cancellation reaches an evaluation. A waiting
+/// evaluation leaves the queue and runs outside admission.
 pub fn decideCancel(node: AdmissionNode) struct { node: AdmissionNode, leave_and_run: bool } {
     return if (node == .waiting) .{ .node = .idle, .leave_and_run = true } else .{ .node = node, .leave_and_run = false };
 }
 
-/// Executors alternate between ready work and retirement when both are
-/// available, so neither a continuously ready task nor a reclamation backlog
-/// starves the other.
+/// The kind of work that an executor does next. When both kinds are
+/// available, executors alternate between ready work and retirement, so
+/// neither a task that is always ready nor a backlog of reclamation starves
+/// the other.
 pub const ExecutorTurn = enum { ready, retirement };
 
 pub fn chooseExecutorTurn(
@@ -432,9 +438,11 @@ pub fn chooseExecutorTurn(
     return .{ .turn = next, .next = if (next == .ready) .retirement else .ready };
 }
 
-/// Explore both orders in each contested pair. A missing class leaves the
-/// owed turn intact; continuously available classes receive service at least
-/// once in every three contested turns, even across pair boundaries.
+/// Chooses the next kind of executor work for an explored executor, which
+/// tries both orders of each pair of choices where both kinds are available.
+/// When one kind is missing, the kind that is owed the next choice keeps that
+/// claim. A kind that is always available is chosen at least once in every
+/// three contested choices, even across the boundary between pairs.
 pub fn chooseExploredExecutorTurn(
     due: ?ExecutorTurn,
     preferred: ExecutorTurn,
@@ -460,9 +468,10 @@ test "external readiness and cancellation still publish one wait winner" {
     try std.testing.expectEqual(WaitCommand{ .deliver = .external_ready }, delivered.command);
 }
 
-/// A model of the scheduler shell's admission operations, driven entirely by
-/// the decisions above, for exhaustive exploration. Node 0 is the root: it has
-/// no ready-queue entry, so its own acquire also drives a grant turn.
+/// A model of the shell's admission operations, driven only by the decision
+/// functions above, for exhaustive exploration. Node 0 is the root unit. It
+/// has no entry in the ready queue, so its own acquire also performs a grant
+/// step.
 const AdmissionModel = struct {
     const nodes = 3;
     const limit = 2;
@@ -576,8 +585,8 @@ const AdmissionModel = struct {
         try std.testing.expectEqual(waiting, self.queue_len);
     }
 
-    /// Once reclamation catches up, slices that finish and turns that grant
-    /// drain the queue: nobody waits forever.
+    /// Checks that, once reclamation catches up, finishing slices and grant
+    /// steps empty the queue, so no evaluation waits forever.
     fn checkDrains(start: AdmissionModel) !void {
         var model = start;
         _ = try model.apply(.{ .backpressure = false });

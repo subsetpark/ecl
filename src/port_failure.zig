@@ -1,6 +1,9 @@
-//! Terminal allocation failure and bounded domain error data for port transports.
-/// Allocation exhaustion remains a runtime failure across asynchronous native
-/// execution and transport. It cannot be confused with a domain error symbol.
+//! The final failure of a port operation: either allocation failure, or a
+//! domain error with a bounded message.
+/// Returns a failure type whose domain errors have kind `Kind`. Allocation
+/// failure has its own tag, so it stays a runtime failure while the result
+/// crosses threads, and it cannot be mistaken for a domain error symbol. A
+/// message longer than 4096 bytes is truncated at a UTF-8 character boundary.
 pub fn Failure(comptime Kind: type) type {
     return union(enum) {
         const Self = @This();

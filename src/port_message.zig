@@ -1,6 +1,8 @@
-//! Bounded structured-value validation for port requests, messages, and results.
-//! An immutable root pins the complete traversal. Validation never executes
-//! words, follows a port payload, or transfers a resource's scope ownership.
+//! Validates, in bounded steps, the structured values that cross a port:
+//! requests, messages, and results. The validator holds a reference to the
+//! immutable root value, which keeps the whole graph alive during the walk.
+//! Validation never runs words, never looks inside a port's payload, and never
+//! transfers a resource's task scope ownership.
 const std = @import("std");
 const heap = @import("heap.zig");
 const value = @import("value.zig");
@@ -16,10 +18,13 @@ pub const Limits = struct {
     capabilities: u5 = 16,
 };
 
-/// Scalars are charged by their portable representation, independently of
-/// heap packing: eight bytes per number, UTF-8 bytes per character or symbol.
-/// Every occurrence is a node, including containers and repeated references;
-/// every port occurrence is an attachment. Container metadata is node-bounded.
+/// The measured size of a validated value. A scalar is charged by the size of
+/// its portable representation, not by how the heap packs it: eight bytes for
+/// a number, and the UTF-8 length for a character or a symbol. Every
+/// occurrence of a value counts as one node, including each container and each
+/// repeated reference to the same value. Every occurrence of a port counts as
+/// one attachment (`capabilities`). A container's own metadata is charged
+/// only as a node.
 pub const Footprint = struct {
     bytes: usize = 0,
     nodes: usize = 0,
@@ -61,7 +66,8 @@ const State = struct {
             .task, .address => return error.InvalidValue,
             .list, .dict => {
                 const count: usize = if (item == .list) @intCast(item.list.length()) else std.math.mul(usize, @intCast(item.dict.length()), 2) catch return error.Overflow;
-                // Reject a wide aggregate before constructing traversal work.
+                // Reject an aggregate that has too many elements before
+                // pushing any traversal work for it.
                 if (count > self.limits.nodes - self.footprint.nodes) return error.Overflow;
                 if (count != 0) try self.frames.push(.{ .sequence = .{ .item = item, .next = 0, .count = count } });
             },
@@ -96,11 +102,13 @@ const State = struct {
     }
 };
 
-/// A validator owns an additional reference to the root on successful create.
-/// Failure leaves the input unchanged. Only a successful complete traversal
-/// grants a readable message; neither metadata nor validation can be forged.
-/// The input and storage must belong to the same heap, whose release domain
-/// must outlive this handle. Retire it on every terminal path.
+/// A validator for one value. On success, `create` takes a new reference to
+/// the root value. On failure, `create` leaves the input unchanged. A message
+/// becomes readable only after a complete, successful walk, so no caller can
+/// obtain the metadata or a validated view any other way. The input and the
+/// validator's storage must belong to the same heap, and that heap's release
+/// domain must outlive the validator. The caller must call `retire` on every
+/// path that ends the validator's use.
 pub const Message = opaque {
     fn state(self: *Message) *State {
         return @ptrCast(@alignCast(self));
@@ -116,8 +124,10 @@ pub const Message = opaque {
         return @ptrCast(state_value);
     }
 
-    /// Failure is sticky. Retrying cannot skip the rejected item or obtain a
-    /// partially validated message. A zero remaining budget makes no progress.
+    /// Validates as much as `budget` allows. A failure is permanent: a later
+    /// call returns the same error, so a retry can neither skip the rejected
+    /// item nor obtain a partially validated message. When the budget is
+    /// already spent, the call makes no progress.
     pub fn advance(self: *Message, budget: *poll.WorkBudget) ValidationError!poll.Progress(void) {
         const state_value = self.state();
         switch (state_value.phase) {
@@ -131,8 +141,10 @@ pub const Message = opaque {
         };
     }
 
-    /// Borrow valid only until this message is retired. No scope publication
-    /// or independent resource ownership is implied by retaining the value.
+    /// Returns the validated root value without a new reference, or null if
+    /// validation is not complete. The value is valid only until the message
+    /// is retired. Taking a reference to the value does not publish it to a
+    /// task scope and does not give the holder ownership of any resource.
     pub fn view(self: *Message) ?Value {
         return if (self.state().phase == .ready) self.state().root else null;
     }
@@ -145,8 +157,9 @@ pub const Message = opaque {
         return if (self.state().phase == .ready) self.state().footprint else null;
     }
 
-    /// Consumes the handle. Graph and traversal reclamation are enqueued;
-    /// this call performs no input-sized walk, including after failed validation.
+    /// Destroys the validator. It queues the release of the value graph and
+    /// of the traversal state, so this call never walks the input, even after
+    /// validation failed.
     pub fn retire(self: *Message, releases: *heap.ReleaseDomain) void {
         const state_value = self.state();
         state_value.frames.retire(releases);
@@ -155,12 +168,14 @@ pub const Message = opaque {
     }
 };
 
-/// Borrowed proof of a complete bounded validation, valid while Message owns
-/// the immutable root. Consumers retain the root before that owner retires.
+/// Borrowed evidence that a complete, bounded validation succeeded. It is
+/// valid while the `Message` holds the immutable root. A user that needs the
+/// root longer must take its own reference before the message is retired.
 pub const Validated = opaque {
-    /// Bounded attachment borrows, pinned by the same immutable root. Repeated
-    /// occurrences remain visible so transport accounting cannot deduplicate
-    /// its charges even when ownership publication deduplicates identities.
+    /// Returns the ports in the value, borrowed, and kept alive by the same
+    /// immutable root. A port that occurs more than once appears once for each
+    /// occurrence. Therefore transport accounting charges every occurrence,
+    /// even though publishing ownership counts each port only once.
     pub fn attachments(self: *const Validated) []const ?*heap.PortHandle {
         const state: *const State = @ptrCast(@alignCast(self));
         return state.attachments[0..state.footprint.capabilities];

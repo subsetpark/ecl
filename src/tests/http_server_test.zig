@@ -1,23 +1,23 @@
 //! Public Session coverage for the `http.server.@serve` server module.
 //!
-//! Every case runs source text through a Session whose Host limits exact
-//! loopback binds on `127.0.0.1` port 0, and observes the other end of the
-//! wire through a Zig-side `Peer` thread: it connects to the bound port,
-//! writes its request bytes verbatim, and reads until EOF into a 4 KiB buffer,
-//! so the oracle is the exact byte sequence the server put on the socket.
-//! Peers synchronize by bytes on the socket, never by sleeping. Every Session
-//! runs under a manual scheduler clock, so the read-deadline case advances
-//! the clock itself once the reader's timer is registered instead of waiting
-//! on host time.
+//! Every case runs source text through a Session whose Host limits allow only
+//! loopback binds on `127.0.0.1` port 0. A Zig `Peer` thread acts as the other
+//! end of the connection: it connects to the bound port, writes its request
+//! bytes unchanged, and reads until EOF into a 4 KiB buffer. Therefore the
+//! oracle is the exact byte sequence that the server wrote to the socket.
+//! Peers synchronize through bytes on the socket, never by sleeping. Every
+//! Session runs under a manual scheduler clock. Therefore the read-deadline
+//! case advances the clock itself after the reader's timer is registered,
+//! instead of waiting on host time.
 //!
-//! `@serve` blocks until cancelled, and `requestCancellation` cannot wake a
-//! parked root fiber, so each serving program runs on a `Runner` thread while
-//! the test thread drives peers and finally sends the request whose handler
-//! ends the server: `/stop` cancels the serving task, `/close-listener` closes
-//! the listener. The Session is touched by one thread at a time. Sessions run
-//! only source strings, so the traceless session heap is the right allocator
-//! (see `test_heap.zig`). No wall-clock sleeps, no ambient network, no fixture
-//! process.
+//! `@serve` blocks until it is cancelled, and `requestCancellation` cannot
+//! wake a parked root fiber. Therefore each serving program runs on a `Runner`
+//! thread. Meanwhile the test thread drives the peers, and finally it sends
+//! the request whose handler ends the server: `/stop` cancels the serving
+//! task, and `/close-listener` closes the listener. Only one thread at a time
+//! uses the Session. Sessions run only source strings, so the traceless
+//! session heap is the right allocator (`test_heap.zig` explains why). The
+//! tests use no wall-clock sleeps, no ambient network, and no fixture process.
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
 const bundled_net = @import("bundled-net");
@@ -31,8 +31,8 @@ const IpAddress = std.Io.net.IpAddress;
 const posix = std.posix;
 const Limits = bundled_net.Limits;
 
-/// One Session plus the writers it borrows. Open it in place and never move
-/// it afterwards: the Session holds pointers into this struct.
+/// One Session, plus the writers that it uses. Open it in place and never
+/// move it afterwards, because the Session holds pointers into this struct.
 const Runtime = struct {
     inputs: ?runtime_fixture.Fixture = null,
     heap: test_heap.SessionHeap = .init,
@@ -86,7 +86,7 @@ const Runtime = struct {
         try std.testing.expectEqualStrings(expected, display.bytes());
     }
 
-    /// Bind an ephemeral listener under `name` and return its port.
+    /// Binds an ephemeral listener under `name` and returns its port.
     fn listen(self: *Runtime, name: []const u8) !u16 {
         const program = try std.fmt.allocPrint(
             allocator,
@@ -104,15 +104,15 @@ const Runtime = struct {
     }
 };
 
-/// Runs one program on its own thread so the test thread can drive peers
-/// while the serving fiber is parked.
+/// Runs one program on its own thread, so that the test thread can drive
+/// peers while the serving fiber is parked.
 const Runner = struct {
     runtime: *Runtime,
     program: []const u8,
     thread: ?std.Thread = null,
     failure: ?anyerror = null,
-    /// Set once the program has returned, so a teardown path can tell a
-    /// server that is still serving from one that already ended.
+    /// Set after the program has returned, so that a teardown path can
+    /// distinguish a server that is still serving from one that already ended.
     done: std.atomic.Value(bool) = .init(false),
 
     fn start(self: *Runner) !void {
@@ -152,14 +152,15 @@ const Observed = struct {
         return self.received[0..self.received_len];
     }
 
-    /// The status line without its CR LF, or everything when there is none.
+    /// Returns the status line without its CR LF, or all the bytes when there
+    /// is no CR LF.
     fn statusLine(self: *const Observed) []const u8 {
         const text = self.bytes();
         const end = std.mem.indexOf(u8, text, "\r\n") orelse return text;
         return text[0..end];
     }
 
-    /// Everything after the head terminator, or the empty string.
+    /// Returns everything after the end of the head, or the empty string.
     fn body(self: *const Observed) []const u8 {
         const text = self.bytes();
         const start = std.mem.indexOf(u8, text, "\r\n\r\n") orelse return "";
@@ -177,8 +178,9 @@ const Observed = struct {
     }
 };
 
-/// One scripted client on its own thread. `flushed` is set once the request
-/// bytes have left the socket, so a test can order a later peer after it.
+/// One scripted client on its own thread. `flushed` is set after the request
+/// bytes have been written to the socket, so that a test can start a later
+/// peer after this one.
 const Peer = struct {
     thread: ?std.Thread = null,
     port: u16,
@@ -217,8 +219,8 @@ const Peer = struct {
         const stream = try IpAddress.connect(&address, io, .{ .mode = .stream });
         var closed = false;
         defer if (!closed) stream.close(io);
-        // SAFETY: getsockname fills `storage` before it is read; on failure the
-        // local port simply stays zero.
+        // SAFETY: getsockname fills `storage` before it is read. On failure,
+        // the local port stays zero.
         var storage: std.Io.Threaded.PosixAddress = undefined;
         var length: posix.socklen_t = @sizeOf(std.Io.Threaded.PosixAddress);
         if (posix.system.getsockname(stream.socket.handle, &storage.any, &length) == 0)
@@ -274,16 +276,16 @@ fn expectSilentClose(observed: Observed) !void {
     try std.testing.expectEqualStrings("", observed.bytes());
 }
 
-/// Send one request and wait for its complete response.
+/// Sends one request and waits for its complete response.
 fn exchange(port: u16, request: []const u8) !Observed {
     const peer = try Peer.start(port, .{ .send = request });
     return peer.join();
 }
 
-/// Wait until the scheduler holds exactly `count` timer entries. Progress
+/// Waits until the scheduler holds exactly `count` timer entries. Progress
 /// depends only on the serving fiber registering its deadline, never on host
-/// time; the bound turns a deadline that is never registered into a diagnosed
-/// failure instead of a hang.
+/// time. The iteration bound turns a deadline that is never registered into a
+/// diagnosed failure instead of a hang.
 fn awaitTimerEntries(runtime: *Runtime, count: usize) void {
     const max_polls: usize = 20_000;
     var polls: usize = 0;
@@ -305,18 +307,19 @@ const ok_row = "\"/ok\" (pop {status 200 headers {} body \"ok\"}) ";
 const not_found_default = "(pop pop http.response.not-found)";
 const close_listener_request = "GET /close-listener HTTP/1.1\r\nHost: h\r\n\r\n";
 
-/// A serving fiber under `srv`: `prelude` runs first (a gate task, say), the
-/// handler is a `case` over the path whose rows end with two that stop the
-/// server, and the root parks in `srv await` leaving the failure kind and
-/// reason on the stack.
+/// A serving task stored as `srv`. `prelude` runs first (for example, to
+/// start a gate task). The handler is a `case` over the path, and its last two
+/// rows stop the server. The root fiber parks in `srv task.await`, and then it
+/// leaves the failure's kind and reason on the stack.
 const Server = struct {
     runtime: *Runtime,
     port: u16,
     program: []u8,
     runner: Runner,
 
-    /// Heap-allocated so the runner thread's pointer to `runner` stays valid;
-    /// The caller retains ownership until `deinit` joins and frees it.
+    /// Starts a server. The server is heap-allocated, so that the runner
+    /// thread's pointer to `runner` stays valid. The caller owns the server
+    /// until `deinit` joins the runner and frees it.
     fn start(runtime: *Runtime, port: u16, prelude: []const u8, config: []const u8, rows: []const u8, default_row: []const u8) !*Server {
         const program = try std.fmt.allocPrint(
             allocator,
@@ -340,8 +343,11 @@ const Server = struct {
         allocator.destroy(self);
     }
 
-    /// Borrow the server through graceful stop and completion observation.
-    /// Shutdown ends admitted accepts; later admission observes closure.
+    /// Stops the server gracefully through `/close-listener`, joins the
+    /// runner, and checks that the server failed with kind `io` or `cancelled`
+    /// and no reason. The caller still owns the server. The shutdown ends the
+    /// accepts that were already admitted, and a later accept finds the
+    /// listener closed.
     fn finish(self: *Server) !void {
         _ = try exchange(self.port, close_listener_request);
         try self.runner.join();
@@ -349,12 +355,13 @@ const Server = struct {
         try self.runtime.expectDisplay("1");
     }
 
-    /// Best-effort teardown after a failed assertion so the runner thread
-    /// never outlives the Session.
+    /// Tears the server down after a failed assertion, as far as possible, so
+    /// that the runner thread never outlives the Session.
     fn deinit(self: *Server) void {
         defer self.destroy();
-        // A server that already ended has nobody accepting, so a request to
-        // it would never see EOF; only a live one needs closing.
+        // A server that already ended has nothing accepting connections, so a
+        // request to it would never reach EOF. Only a live server needs to be
+        // closed.
         if (!self.runner.done.load(.acquire)) _ = exchange(self.port, close_listener_request) catch |err| {
             std.log.err("abandoned server could not be closed: {t}", .{err});
         };
@@ -363,7 +370,8 @@ const Server = struct {
         };
     }
 
-    /// Borrow a server that ended on its own and join its runner.
+    /// Joins the runner of a server that ended on its own. The caller still
+    /// owns the server.
     fn joinEnded(self: *Server) !void {
         try self.runner.join();
     }
@@ -443,7 +451,8 @@ test "http server: malformed request lines and headers are answered 400 and clos
     try runtime.open(.{}, .cooperative);
     defer runtime.close();
     const port = try runtime.listen("l");
-    // The default row answers 200 too, so a 400 proves the handler never ran.
+    // The default row also returns 200, so a 400 proves that the handler never
+    // ran.
     const server = try Server.start(&runtime, port, "", "{}", ok_row, "(pop pop {status 200 headers {} body \"ok\"})");
     defer server.deinit();
     try expectStatus(try exchange(port, "GARBAGE\r\n\r\n"), "HTTP/1.1 400 Bad Request");
@@ -519,8 +528,9 @@ const gate_rows =
     "\"/probe\" (pop gate 0 task.await-for `ok has? (\"terminal\") (\"active\") if {status 200 headers {} body \"\"} `body rolldown put) ";
 
 test "http server: max-in-flight stops accepting until a request completes" {
-    // One acceptor: the probe waits in the backlog behind the slow request and
-    // runs only after the gate released it, so it finds the gate terminal.
+    // With one acceptor, the probe waits in the backlog behind the slow request
+    // and runs only after the gate released that request. Therefore the probe
+    // finds the gate finished.
     {
         var runtime: Runtime = .{};
         try runtime.open(.{}, .cooperative);
@@ -543,8 +553,8 @@ test "http server: max-in-flight stops accepting until a request completes" {
         try std.testing.expectEqualStrings("terminal", probe_seen.body());
         try server.finish();
     }
-    // Two acceptors: the probe is answered while the slow request still
-    // holds the other one and the gate is still active.
+    // With two acceptors, the probe receives its response while the slow
+    // request still holds the other acceptor and the gate is still active.
     {
         var runtime: Runtime = .{};
         try runtime.open(.{}, .cooperative);
@@ -572,7 +582,8 @@ test "http server: handler failures extra results malformed responses and reserv
     try runtime.open(.{}, .cooperative);
     defer runtime.close();
     const port = try runtime.listen("l");
-    // The hook itself fails on every report; the server must contain that too.
+    // The hook itself fails on every report, and the server must contain that
+    // failure too.
     const server = try Server.start(&runtime, port, "", "{on-failure (pop {kind hook-failed} raise)}", "\"/raise\" (pop {kind boom} raise) " ++
         "\"/extra\" (pop 1 2) " ++
         "\"/malformed\" (pop 7) " ++
@@ -598,8 +609,9 @@ test "http server: cancellation cancels in-flight requests and leaves the caller
     defer server.deinit();
     const slow = try Peer.start(port, .{ .send = "GET /slow HTTP/1.1\r\nHost: h\r\n\r\n" });
     slow.waitFlushed();
-    // Nobody releases the gate: the slow request is in flight when the stop
-    // handler cancels the serving task, so both peers see EOF and no status.
+    // Nothing releases the gate, so the slow request is in flight when the stop
+    // handler cancels the serving task. Therefore both peers read EOF and no
+    // status.
     try expectSilentClose(try exchange(port, "GET /stop HTTP/1.1\r\nHost: h\r\n\r\n"));
     try expectSilentClose(slow.join());
     try server.joinEnded();
@@ -649,8 +661,9 @@ test "http server: configuration and listener arguments are validated before ser
             "(l {} 7 http.server.@serve) @attempt `err at `kind at",
     );
     try runtime.expectDisplay("type type domain domain domain type type type");
-    // A connection is a port too, but not a listener: the acceptor's accept
-    // fails 'type and the serving fiber fails with it.
+    // A connection is also a port, but it is not a listener. Therefore the
+    // acceptor's accept fails with kind 'type, and the serving fiber fails
+    // with it.
     const silent = try Peer.start(port, .connect_then_close);
     try expectSilentClose(silent.join());
     try runtime.run("pop pop pop pop pop pop pop pop l net.accept `c set (c {} (1) http.server.@serve) @attempt `err at `kind at");

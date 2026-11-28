@@ -1,4 +1,6 @@
-//! Session-owned HTTP execution. Worker capabilities never await or cancel I/O futures.
+//! The Session's HTTP client service. Each request runs on a controller
+//! thread. A scheduler worker never awaits or cancels an I/O future; only the
+//! controller that created the future does.
 const std = @import("std");
 const heap = @import("heap.zig");
 const external = @import("external.zig");
@@ -13,7 +15,8 @@ pub const Input = struct {
     body: ?[]u8 = null,
     fields: std.ArrayList(Field) = .empty,
 
-    /// Frees at most one field per call. True consumes this input.
+    /// Frees at most one field per call, and returns whether the input is
+    /// completely freed. After it returns true, the input must not be used.
     pub fn retire(self: *Input, allocator: std.mem.Allocator) bool {
         if (!retireFields(&self.fields, allocator)) return false;
         if (self.body) |body| allocator.free(body);
@@ -27,8 +30,10 @@ pub const Response = struct {
     fields: std.ArrayList(Field) = .empty,
     body: std.ArrayList(u8) = .empty,
 
-    /// Shared by failed execution and successful fiber materialization.
-    /// True consumes this response; each call frees at most one owned field.
+    /// Frees at most one owned field per call, and returns whether the
+    /// response is completely freed. After it returns true, the response must
+    /// not be used. Both a failed request and the fiber that converts a
+    /// successful response into values use this function.
     pub fn retire(self: *Response, allocator: std.mem.Allocator) bool {
         if (!retireFields(&self.fields, allocator)) return false;
         if (!self.request.retire(allocator)) return false;
@@ -93,7 +98,8 @@ pub const Owner = opaque {
     pub fn access(self: *Owner) *Access {
         return @ptrCast(self);
     }
-    /// Scope shutdown and driver retirement precede destruction of this owner.
+    /// Destroys the service. Before this call, every task scope must have shut
+    /// down and every driver must have been retired.
     pub fn deinit(self: *Owner) void {
         const service = self.state();
         service.executor.deinit();
@@ -154,7 +160,8 @@ const Record = struct {
         taken,
     } = .preparing,
     method: std.http.Method = .GET,
-    /// Replay a bodiless request at a 3xx `Location` within the hop limit.
+    /// Whether to send a request without a body again to the `Location` of a
+    /// 3xx response, up to the redirect limit.
     follow_redirects: bool = true,
     io_finished: bool = false,
     fn scopeOwnership(self: *Record) *external.Ownership {
@@ -215,8 +222,8 @@ const Record = struct {
         return external.WaitList(Record).register(self, key, target);
     }
     fn run(_: *controllers.Execution, self: *Record) ?Fault {
-        // This controller alone owns the Future. Cancellation only signals us;
-        // it never operates on that Future from a scheduler worker.
+        // Only this controller owns the future. Cancellation only signals this
+        // controller, and a scheduler worker never operates on the future.
         var future = std.Io.concurrent(self.service.io, Record.exchangeTask, .{self}) catch |err| return .{ .io = err };
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         while (!self.io_finished and !self.cancelled.load(.acquire))
@@ -243,8 +250,9 @@ const Record = struct {
         };
         return null;
     }
-    /// `owned` allocates what outlives the exchange (response fields), `scratch`
-    /// what does not; both run with cancelation blocked (see `CancelShield`).
+    /// Performs the HTTP exchange. `owned` allocates what outlives the exchange,
+    /// which is the response fields, and `scratch` allocates everything else.
+    /// Both allocators run with cancellation blocked (see `CancelShield`).
     fn exchange(self: *Record, owned: std.mem.Allocator, scratch: std.mem.Allocator) !void {
         const limits = self.service.limits;
         const response = &self.phase.active;
@@ -265,9 +273,10 @@ const Record = struct {
         defer scratch.free(redirect_storage);
         var redirect_space = redirect_storage;
         var redirects: usize = 0;
-        // Caller headers may carry credentials, so they go only to the
-        // origin the caller named. The first cross-origin hop drops them for
-        // the rest of the chain, and a hop from https to http is refused.
+        // The caller's headers may contain credentials, so they are sent only
+        // to the origin that the caller requested. After the first redirect to
+        // another origin, they are dropped for the rest of the chain. A
+        // redirect from https to http is refused.
         const origin_uri = uri;
         var send_headers = true;
         var secure = std.ascii.eqlIgnoreCase(uri.scheme, "https");
@@ -294,7 +303,8 @@ const Record = struct {
             };
             response.status = @backingInt(head.head.status);
             const status = head.head.status;
-            // A request with a body is never replayed; its 3xx is the response.
+            // A request with a body is never sent again, so its 3xx response is
+            // the final response.
             const redirect = self.follow_redirects and !method.requestHasBody() and
                 status.class() == .redirect and status != .not_modified;
             const status_end = std.mem.indexOf(u8, head.head.bytes, "\r\n") orelse return error.HttpHeadersInvalid;
@@ -346,7 +356,8 @@ const Record = struct {
                     .failed => return error.WriteFailed,
                 };
             }
-            // Compression may end before its encoded source. Charge the rest too.
+            // The compressed stream may end before the encoded body does, so
+            // the remaining bytes are read and charged too.
             _ = counted.reader.discardRemaining() catch |err| {
                 if (counted.exceeded) return error.Overflow;
                 return err;
@@ -386,7 +397,9 @@ pub const Request = opaque {
     fn state(self: *Request) *Record {
         return @ptrCast(@alignCast(self));
     }
-    /// Always consumes input, including startup failure; retirement owns rollback.
+    /// Starts the request. This function takes ownership of `input` in every
+    /// case, including when startup fails. On failure, retiring the request
+    /// rolls it back.
     pub fn start(self: *Request, input: Input, method: std.http.Method, follow_redirects: bool, scope: *scheduler.TaskScope) !void {
         const cell = self.state();
         cell.phase = .{ .active = .{ .request = input } };
@@ -413,7 +426,9 @@ pub const Request = opaque {
             .taken => unreachable,
         };
     }
-    /// Completion synchronizes every response write and transfers its storage.
+    /// Returns the response and transfers ownership of its storage to the
+    /// caller. The request must be complete. Completion orders every write to
+    /// the response before this read.
     pub fn take(self: *Request) Response {
         const cell = self.state();
         std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
@@ -429,8 +444,11 @@ pub const Request = opaque {
         defer std.Io.Threaded.mutexUnlock(&cell.mutex);
         cell.cancelLocked();
     }
-    /// Cancels, waits by polling, and retires one owned field per step. True
-    /// consumes the observer; admission survives until its final borrower.
+    /// Cancels the request, and then performs one step of cleanup: it returns
+    /// false while the request is still active, and frees one owned field per
+    /// call after that. When it returns true, the request handle has been
+    /// released and must not be used. The request's admission lasts until its
+    /// last borrower releases it.
     pub fn retire(self: *Request) bool {
         const cell = self.state();
         self.cancel();
@@ -467,14 +485,20 @@ const CountedReader = struct {
         return count;
     }
 };
-/// Runs every allocator call of the cancelable exchange task with cancelation
-/// blocked, so an allocation is never a cancelation point. Under Zig 0.17 on
-/// macOS, a safety-checked allocator's stack-trace capture takes a cancelable
-/// debug-info lock and discards the `error.Canceled` it may return, which
-/// acknowledges a pending cancelation and leaves every later syscall of the
-/// task uncancelable; a request blocked on a stalled peer then never returns.
-/// With cancelation blocked, the request stays pending until the task's next
-/// real syscall observes it.
+/// An allocator that runs every allocator call of the cancelable exchange
+/// task with cancellation blocked, so an allocation is never a cancellation
+/// point. This is necessary because of the following behaviour of Zig 0.17 on
+/// macOS:
+///
+/// 1. A safety-checked allocator captures a stack trace, and the capture takes
+///    a cancelable debug-info lock.
+/// 2. The capture discards the `error.Canceled` that the lock may return.
+///    Discarding it acknowledges the pending cancellation.
+/// 3. As a result, every later syscall of the task is uncancelable, and a
+///    request that is blocked on a stalled peer never returns.
+///
+/// With cancellation blocked during allocation, the cancellation stays
+/// pending until the task's next real syscall, which then receives it.
 const CancelShield = struct {
     parent: std.mem.Allocator,
     io: std.Io,
@@ -506,8 +530,10 @@ const CancelShield = struct {
         self.parent.rawFree(bytes, alignment, ra);
     }
 };
-/// Backend-local accounting preserves the allocator's OOM distinction. No
-/// allocator operation on this state runs concurrently with another.
+/// An allocator that counts the scratch bytes in use and refuses allocations
+/// beyond `limit`. It records when the limit was the reason for a refusal, so
+/// the caller can tell that case apart from the parent allocator running out
+/// of memory. No two allocator operations on this state run concurrently.
 const Accounting = struct {
     parent: std.mem.Allocator,
     limit: usize,

@@ -16,11 +16,12 @@ fn expectDisplay(source: []const u8, expected: []const u8) !void {
     try std.testing.expectEqualStrings(expected, rendered.bytes());
 }
 
-/// Reparse proof for a display that is also valid source. Row breaks inside
-/// one value keep its delimiters, so a lone value reads back unchanged; a
-/// stack of several does not, because the display pastes its items side by
-/// side and a reader sees one row at a time. SPEC.md grants the display no
-/// round-trip guarantee, so only single-value cases belong here.
+/// Checks that a display which is also valid source reads back to the same
+/// value. Row breaks inside one value keep its delimiters, so a single value
+/// reads back unchanged. A stack of several values does not, because the
+/// display places its items side by side, and a reader reads one row at a
+/// time. SPEC.md gives the display no round-trip guarantee, so only
+/// single-value cases belong here.
 fn expectRoundTripDisplay(source: []const u8, expected: []const u8) !void {
     const allocator = std.testing.allocator;
     var runtime_inputs1 = try runtime_fixture.Fixture.init();
@@ -132,8 +133,9 @@ test "sequence: running int sums agree across blocks and fault where they overfl
 }
 
 test "sequence: put stores ints into a list of small ints" {
-    // A list of small ints is stored a byte each; a put of larger or
-    // negative ints gives the list those values would have made.
+    // A list of small ints is stored as one byte per element. A put of larger
+    // or negative ints returns the same list that those values would have
+    // produced if written directly.
     try helper.expectStack(
         "[1 2 3 4] 600 take [0 599 300] [1000 -5 70000] put dup 0 (+) fold swap [0 1 599 300 301] at " ++
             "[1 2 3] [0 2] 999 put [1 2 3] [1 1] [500 600] put [1 2 3] [] [] put 1 wrap 5 take [4 0] [-1 300] put",
@@ -163,8 +165,9 @@ test "sequence: raze joins many short children, empty ones included" {
 }
 
 test "sequence: a narrow leaf compares with an int it can and cannot hold" {
-    // Bytes and characters are stored narrower than the int they meet. One
-    // in their range compares as stored; one outside it never equals them.
+    // Bytes and characters are stored narrower than the int they are compared
+    // with. An int in their range compares as the stored value, and an int
+    // outside the range never equals them.
     try helper.expectStack(
         "[0 1 255 7] 40 take dup 255 = 0 (+) fold swap dup 256 = 0 (+) fold swap dup -1 > 0 (+) fold swap " ++
             "dup 256 < 0 (+) fold swap dup 7 >= 0 (+) fold swap 7 swap < 0 (+) fold",
@@ -178,16 +181,16 @@ test "sequence: a narrow leaf compares with an int it can and cannot hold" {
 }
 
 test "sequence: a scan of not= over a mask is its running parity, across blocks" {
-    // 600 elements span three 256-element blocks, and 601 leaves a partial
-    // word; the reference recomputes each parity from a running count.
+    // 600 elements span three 256-element blocks, and 601 elements leave a
+    // partial word. The reference recomputes each parity from a running count.
     try helper.expectStack(
         "600 range 7 mod 0 = dup 0 (not=) scan swap 0 (+) scan 2 mod = 1 (and) fold " ++
             "601 range 3 mod 0 = dup 1 (not=) scan swap 0 (+) scan 1 + 2 mod = 1 (and) fold " ++
             "[1 0 1 1 0] 0 (not=) scan [1 0 1 1 0] 1 (not=) scan [1 1 0] (not=) scan1",
         "1 1 [1 1 0 1 1] [0 0 1 0 0] [1 0 0]",
     );
-    // `not=` compares; it is an XOR only over 0 and 1. A start or an element
-    // that is neither gives 1 wherever it differs.
+    // `not=` compares its operands, and it acts as XOR only over 0 and 1. A
+    // start or an element that is neither 0 nor 1 gives 1 wherever it differs.
     try helper.expectStack(
         "[1 0 1] 5 (not=) scan [0 0 1 1 0 0 0 0 0 0 1 0] 600 take 599 0 put 300 1 put 7 (not=) scan 0 (+) fold " ++
             "600 range 7 mod 0 = 2 * 0 (not=) scan 0 (+) fold " ++
@@ -398,9 +401,10 @@ test "sequence: raze and cat specialize their outputs" {
 }
 
 test "sequence: cons cat and raze widen within one class" {
-    // Bytes join ints and narrower characters join wider ones in one typed
-    // result; across classes the result is generic. `cons` onto an empty list
-    // makes the atom's own leaf, so a string stays a string.
+    // Bytes combine with ints, and narrower characters combine with wider
+    // ones, in one typed result. Across classes the result is generic. `cons`
+    // onto an empty list makes a leaf of the atom's own kind, so a string
+    // stays a string.
     try helper.expectStack(
         "\\a \"bc\" cons \\λ \"bc\" cons \"ab\" \"😀\" cat \"λc\" \"ab\" cat " ++
             "[1 2] [300 400] cat 300 [1 2] cons 5 () cons \\a \"\" cons",

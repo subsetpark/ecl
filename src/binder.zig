@@ -1,8 +1,11 @@
-//! Name resolution. A word occurrence carries the root it was written in,
-//! and resolves there against one captured publication view when it is
-//! reached.
-//! Nothing resolves a word before then: a definition is published without
-//! its body being read, so a word that resolves to nothing fails its call.
+//! Name resolution. A word occurrence's link identifies a cell, and the cell's
+//! place records the root that the word was written in. When execution
+//! reaches the word, the word is resolved in that root against one view that
+//! the caller captured.
+//!
+//! Nothing resolves a word earlier than that. A definition is published
+//! without its body being read, so a word that resolves to nothing fails only
+//! when it is called.
 const std = @import("std");
 const value = @import("value.zig");
 const poll = @import("poll.zig");
@@ -11,14 +14,15 @@ const env = @import("env.zig");
 const modules = @import("modules.zig");
 const machine = @import("machine.zig");
 
-/// The chain a miss reports.
+/// The lookup chain that a miss reports.
 pub const LookupChain = machine.LookupChain;
 
-/// Everything a resolution reads besides the word: the captured view and how
-/// to find modules.
+/// Everything that a resolution reads besides the word: the captured view,
+/// and the environment that is used to find modules.
 pub const Context = struct {
     environment: *env.Env,
-    /// Owned by the context's holder, which releases it with `deinit`.
+    /// The captured view. The holder of the context owns it and releases it
+    /// with `deinit`.
     view: modules.View,
 
     pub fn deinit(self: *Context) void {
@@ -40,16 +44,17 @@ pub const Miss = union(enum) {
 /// A qualified name's module that is not registered.
 pub const UnregisteredModule = struct { name: intern.ModuleName };
 
-/// What resolving one word produced. Borrowed: valid while the context's
-/// view is held.
+/// The result of resolving one word. A resolved definition is borrowed, and
+/// it is valid while the context's view is held.
 pub const Outcome = union(enum) {
     resolved: *env.Definition,
     missed: Miss,
 };
 
-/// Resolves one word occurrence. What the spelling is was decided when it
-/// was interned, so a resolution scans no spelling: it begins at the lookup
-/// its spelling selects.
+/// A cursor that resolves one word occurrence. The kind of the word's
+/// spelling was decided when the name was interned, so a resolution does not
+/// scan the spelling. Instead, it begins at the lookup that the spelling's
+/// kind selects.
 pub const Resolver = struct {
     pub const Progress = poll.Progress(Outcome);
 
@@ -58,12 +63,14 @@ pub const Resolver = struct {
     spelling: intern.Spelling,
     phase: Phase = .begin,
     work: Work = .none,
-    /// The module and binding a qualified lookup is of: the word's own
-    /// spelling, then each alias followed.
+    /// The module and binding of the current qualified lookup. The target is
+    /// first the word's own spelling, and then each alias that the resolver
+    /// follows.
     target: ?Target = null,
-    /// Brent's cycle detection over alias hops: a hop that repeats the saved
-    /// one proves a cycle, and the saved hop moves forward at each power of
-    /// two. An acyclic chain of any length still resolves.
+    /// The saved hop for Brent's cycle detection over alias hops. A hop that
+    /// repeats the saved hop proves a cycle, and the saved hop moves forward
+    /// at each power of two. Because of this, an acyclic chain of any length
+    /// still resolves.
     saved_hop: ?Target = null,
     hops: u64 = 0,
     hop_power: u64 = 1,
@@ -95,7 +102,8 @@ pub const Resolver = struct {
         }
     };
 
-    /// Resolves the word of cell `id` as it was written there.
+    /// Creates a resolver for the word whose cell is `id`, in the root and
+    /// with the spelling of that cell's place.
     pub fn init(context: *const Context, id: env.CellId) Resolver {
         const environment = context.environment;
         const place = environment.place(id);
@@ -156,8 +164,9 @@ pub const Resolver = struct {
         return .pending;
     }
 
-    /// Follows one directory entry: a definition resolves, and an alias
-    /// resolves as the qualified name it records.
+    /// Follows one directory entry. A definition entry resolves to that
+    /// definition, and an alias entry resolves as the qualified name that the
+    /// alias records.
     fn follow(self: *Resolver, context: *const Context, entry: env.Entry, require_public: bool) Progress {
         switch (entry) {
             .definition => |definition| {
@@ -172,8 +181,8 @@ pub const Resolver = struct {
     fn followAlias(self: *Resolver, context: *const Context, alias: env.Alias, require_public: bool) Progress {
         if (require_public and alias.visibility != .public)
             return self.miss(.{ .unresolved = .qualified });
-        // `core` is a scope, not a registration: an alias into it resolves
-        // as the spelling `core.x` does.
+        // `core` is a root, not a registered module, so an alias into it
+        // resolves the same way that the spelling `core.x` does.
         if (intern.isReservedRegistryBytes(intern.get(intern.moduleId(alias.module)))) {
             self.work.deinit();
             self.root = .core;
@@ -237,7 +246,7 @@ pub const Resolver = struct {
                 .complete => |maybe_definition| {
                     const definition = maybe_definition orelse return self.miss(.{ .unresolved = self.plainChain() });
                     // A private core binding is reachable only from core's own
-                    // definitions, never by a plain or qualified word.
+                    // definitions, and never by a plain or qualified word.
                     if (definition.visibility == .private) return self.miss(.{ .unresolved = self.plainChain() });
                     return self.found(definition);
                 },
@@ -268,8 +277,9 @@ pub const Resolver = struct {
     }
 };
 
-/// The occurrence a form executes as a word, or null when the form is data:
-/// a value, a quoted symbol, or a lowered locals operation.
+/// Returns the word occurrence that `form` executes as, or null when the form
+/// is data: a non-symbol value, a quoted symbol, or a lowered locals
+/// operation.
 pub fn executableWord(form: value.Value) ?value.Symbol {
     const word = switch (form) {
         .symbol => |symbol| symbol,

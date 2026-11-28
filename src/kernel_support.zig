@@ -1,4 +1,6 @@
-//! Shared contracts for the closed M5 kernel surface.
+//! The contracts that every kernel family shares: the operation enums, the
+//! typed kernel executor (`Kernel`), and the rule for when a result may reuse
+//! an operand's buffer.
 const std = @import("std");
 const builtin = @import("builtin");
 const value = @import("value.zig");
@@ -15,12 +17,14 @@ pub const HeapKind = value.HeapKind;
 pub const Fiber = machine.Fiber;
 pub const MachineError = machine.MachineError;
 
-/// A kernel word's primitive, wrapped when the idiom registry has phrases it
-/// heads: the wrapper first asks whether the words after it continue one,
-/// which then runs in its place. A word that heads nothing keeps its primitive
-/// unchanged, so it pays nothing. Every kernel family binds its words through
-/// this, so a phrase entry is the only change a new phrase needs, and
-/// recognition compares the same pointer the binding holds.
+/// Returns the primitive for the kernel word `spelling`. When the idiom
+/// registry has idioms that start with this word, the returned primitive is a
+/// wrapper. The wrapper first checks whether the words that follow continue one
+/// of those idioms, and if so, the idiom runs instead of the word. A word that
+/// starts no idiom keeps its primitive unchanged, so it costs nothing. Every
+/// kernel family binds its words through this function. As a result, a new
+/// idiom needs only its registry entry, and recognition compares against the
+/// same function pointer that the binding holds.
 pub fn headed(comptime spelling: []const u8, comptime primitive: env.PrimitiveImpl) env.PrimitiveImpl {
     const found = comptime idioms.firstPhraseEntry(spelling);
     const first = found orelse return primitive;
@@ -41,10 +45,10 @@ pub const PervasiveSelectorProgress = union(enum) {
     complete,
 };
 
-/// Walk a nested list selector in left-to-right leaf order without assigning
-/// meaning to its leaves. Collection kernels own leaf validation because an
-/// index selector requires integers while a dictionary selector admits every
-/// whole-value atom.
+/// A cursor that walks a nested list selector in left-to-right leaf order and
+/// does not interpret the leaves. Each collection kernel validates the leaves
+/// itself, because an index selector requires integers while a dictionary
+/// selector accepts every whole-value atom.
 pub const PervasiveSelectorCursor = struct {
     pub const owned_disposal: heap.OwnedDisposal = .retire;
 
@@ -101,9 +105,9 @@ pub const PervasiveSelectorCursor = struct {
     }
 };
 
-/// The scheduler's kernel interval, re-exported so typed loops can bound a
-/// range without importing the machine. The unit's `advanceKernel` remains the
-/// only door to the budget itself.
+/// The scheduler's kernel interval, re-exported so that typed loops can bound a
+/// range without importing the machine. The fiber's `advanceKernel` remains
+/// the only function that charges the budget.
 pub const poll_quantum: usize = machine.kernel_poll_quantum;
 
 /// Whether the selected target can execute packed i64 multiplication without
@@ -212,8 +216,8 @@ pub const UnaryOp = enum {
     }
 };
 
-/// The kernel operation families. Each family's enum is the same one its
-/// installer iterates.
+/// The operations of the sequence kernel family. As with every kernel family,
+/// the family's installer iterates this same enum.
 pub const SequenceOp = enum {
     at,
     of,
@@ -308,46 +312,57 @@ pub const TextOp = enum {
     }
 };
 
-/// A typed kernel: `length` result positions computed range by range. A
-/// kernel defines only what one range computes; when it runs inline or as a
-/// driver, how it is charged, who holds its operands, and what happens to
-/// its output when it fails are this executor's, written once.
+/// Returns the executor for a typed kernel. A typed kernel computes `length`
+/// result positions, one range at a time. The kernel's `Spec` defines only what
+/// one range computes. This executor decides everything else, once for every
+/// kernel: whether the kernel runs inline or as a driver, how its work is
+/// charged, who holds its operands, and what happens to its output when it
+/// fails.
 ///
 /// `Spec` declares:
-/// - `arity`: how many values it reads. Each spec declares exactly its own, so
-///   no call carries an operand it does not use.
-/// - `Params`: what it needs besides its operands.
-/// - `Output`: the result being built; `retire(releases)` abandons it
-///   unfinished, which is also its `heap.Owned` disposal in a driver.
-/// - `prepare(fiber, operands, params, length) !Output`: allocates or
-///   adopts the result before any range runs.
+/// - `arity`: the number of operands the kernel reads. Each spec declares
+///   exactly the operands it uses, so that no call holds an operand that the
+///   kernel does not read.
+/// - `Params`: the values the kernel needs besides its operands.
+/// - `Output`: the result under construction. `retire(releases)` abandons an
+///   unfinished output, and it is also the output's `heap.Owned` disposal in a
+///   driver.
+/// - `prepare(fiber, operands, params, length) !Output`: allocates or adopts
+///   the result before any range runs.
 /// - `chunk(params, operands, *Output, range, context)`: computes one range,
-///   reporting its first fault.
-/// - `finish(*Output) Value`: publishes the result.
-/// - optional `result: ?ResultShape`: the kernel's result is one leaf, which
-///   this executor prepares, taking over an operand's buffer whenever the
-///   shape says the loop permits it and the call alone holds that buffer.
-///   `prepare` then takes the prepared `LeafResult` as a fifth argument, and
-///   `leafResult(*Output) *LeafResult` finds it when it is not the whole
-///   output. An optional `resultLength(params, operands, length) usize`
-///   gives its length when that is not `length`, and an optional
-///   `mayOverwrite(params) bool` withholds the declared operands from
-///   a kernel whose structure depends on its parameters, and an optional
-///   `positions(params, aliased, length) usize` gives the work left when the
-///   result took over an operand that already holds most of it. Every kernel whose result
-///   fits this shape declares it: reuse is decided here, once, for all of
-///   them, and no kernel claims a buffer itself.
-/// - optional `done(*const Output) bool`: the kernel can finish its positions
-///   early, as a search does. It then runs range by range, charged for each
-///   range as it goes, and leaves its positions as soon as `done` holds.
-/// - optional `next(context, *Output) !?usize`: the kernel runs in phases.
-///   Once a phase's positions are computed (or `done` holds), `next` opens
-///   the following phase's positions, or returns null when the result is
-///   ready. A phase's length can depend on what earlier phases computed, as
-///   a fill's does on its counting pass. `length` is the first phase's.
+///   and reports the first fault it finds.
+/// - `finish(*Output) Value`: returns the finished result as a value.
+/// - optional `result: ?ResultShape`: declares that the kernel's result is one
+///   leaf. The executor then prepares that leaf itself. The leaf takes over an
+///   operand's buffer whenever the shape says that the loop permits it and the
+///   call alone holds that buffer. `prepare` then takes the prepared
+///   `LeafResult` as a fifth argument, and `leafResult(*Output) *LeafResult`
+///   returns it when it is not the whole output. A kernel that declares
+///   `result` may also declare these functions:
+///   - `resultLength(params, operands, length) usize` returns the result's
+///     length when it differs from `length`.
+///   - `mayOverwrite(params) bool` returns false to stop the executor from
+///     reusing the declared operands, for a kernel whose structure depends on
+///     its parameters.
+///   - `positions(params, aliased, length) usize` returns the work that is left
+///     when the result took over an operand that already holds most of it.
+///   Every kernel whose result fits this shape declares it. As a result, the
+///   executor decides buffer reuse in one place for all kernels, and no kernel
+///   claims a buffer itself.
+/// - optional `done(*const Output) bool`: declares that the kernel can finish
+///   early, as a search does. The kernel then runs one range at a time, is
+///   charged for each range as it runs, and stops as soon as `done` returns
+///   true.
+/// - optional `next(context, *Output) !?usize`: declares that the kernel runs
+///   in phases. After a phase's positions are computed, or after `done`
+///   returns true, `next` returns the number of positions in the following
+///   phase, or null when the result is ready. A phase's length can depend on
+///   what earlier phases computed. For example, the length of a fill's second
+///   phase comes from its counting pass. `length` is the length of the first
+///   phase.
 ///
-/// Operands are `Value` views, stable while their references are held, so a
-/// slice is re-derived for every range.
+/// Operands are `Value` views, which stay valid while their references are
+/// held. A slice of an operand is therefore derived again for every range.
 pub fn Kernel(comptime Spec: type) type {
     return struct {
         pub const Operands = [Spec.arity]Value;
@@ -357,12 +372,14 @@ pub fn Kernel(comptime Spec: type) type {
         const shape: ?ResultShape = if (@hasDecl(Spec, "result")) Spec.result else null;
         const Result = if (shape) |declared| LeafResult(declared.kind) else void;
 
-        /// Which operands this call owns, and so may take a buffer from: all
-        /// of them at top level, only the caller's root inside pervasion.
+        /// The operands that this call owns, and whose buffers the result may
+        /// therefore take over. At top level the call owns all of them. Inside
+        /// pervasion it owns only operand 0, when the caller passes a root
+        /// owner, and otherwise none.
         const Ownership = enum { all, first, none };
 
-        /// The output, with the result leaf prepared here when the kernel
-        /// declares one.
+        /// Returns the prepared output. When the kernel declares a result
+        /// leaf, this function prepares that leaf as well.
         inline fn prepareOutput(fiber: *Fiber, operands: Operands, ownership: Ownership, params: Spec.Params, length: usize) MachineError!Spec.Output {
             if (comptime shape == null) return Spec.prepare(fiber, operands, params, length);
             const result_length = if (comptime @hasDecl(Spec, "resultLength")) Spec.resultLength(params, operands, length) else length;
@@ -374,10 +391,13 @@ pub fn Kernel(comptime Spec: type) type {
             };
         }
 
-        /// The one place a kernel's result takes over an operand's buffer: an
-        /// overwritable operand the call owns, held only through the call's
-        /// own references (one operand may appear more than once), wide
-        /// enough and of the result's element width. Otherwise a fresh leaf.
+        /// Returns the kernel's result leaf. This is the only place where a
+        /// kernel's result takes over an operand's buffer. The result reuses
+        /// an operand's buffer only when the operand is declared overwritable,
+        /// the call owns it, and the call's own references are the only
+        /// references to it. One operand may appear at more than one position.
+        /// The buffer must also have room for the result and hold elements of
+        /// the result's width. Otherwise the function allocates a fresh leaf.
         inline fn prepareResult(fiber: *Fiber, operands: Operands, ownership: Ownership, params: Spec.Params, length: usize) error{OutOfMemory}!Result {
             const declared = shape.?;
             inline for (declared.overwritable) |position| reuse: {
@@ -389,8 +409,9 @@ pub fn Kernel(comptime Spec: type) type {
                 if (comptime @hasDecl(Spec, "mayOverwrite")) if (!Spec.mayOverwrite(params)) break :reuse;
                 const operand = operands[position];
                 if (operand != .list) break :reuse;
-                // The list may appear at several positions; the loop's
-                // promise covers it only if it does at every one of them.
+                // The same list may appear at several operand positions. The
+                // loop's overwrite guarantee covers the list only if every one
+                // of those positions is declared overwritable.
                 var references: u32 = 0;
                 var covered = true;
                 inline for (operands, 0..) |other, other_position| {
@@ -400,7 +421,9 @@ pub fn Kernel(comptime Spec: type) type {
                     }
                 }
                 if (!covered) break :reuse;
-                // Inside pervasion the other operands are the structure's.
+                // Inside pervasion the call owns only operand 0. A reference
+                // to the same list at any other position belongs to the
+                // structure being descended, so the buffer cannot be reused.
                 if (ownership == .first and references != 1) break :reuse;
                 if (adopt(declared.kind, operand, references, length)) |claimed| {
                     var result = claimed;
@@ -427,11 +450,13 @@ pub fn Kernel(comptime Spec: type) type {
             return Spec.leafResult(@constCast(output));
         }
 
-        /// Runs the kernel. When the remaining budget covers `length`, every
-        /// range runs here as one, charged as one, with the operands read
-        /// under the caller's references, which the caller releases after
+        /// Runs the kernel and pushes its result. When the turn's remaining
+        /// kernel budget covers the work, the whole work runs here as one range
+        /// and is charged once. In that case the kernel reads the operands
+        /// through the caller's references, and the caller releases them after
         /// the result is pushed. Otherwise the references move into a driver
-        /// that computes one budgeted range per step.
+        /// that computes one budgeted range per step. A kernel that declares
+        /// `done` or `next` runs through `runStepwise` instead.
         pub fn run(fiber: *Fiber, owners: Owners, params: Spec.Params, length: usize) MachineError!void {
             // SAFETY: the loop below writes every element before any is read.
             var operands: Operands = undefined;
@@ -439,9 +464,9 @@ pub fn Kernel(comptime Spec: type) type {
             var output = try prepareOutput(fiber, operands, .all, params, length);
             const work = workLength(params, &output, length);
             if (comptime stepwise) return runStepwise(fiber, owners, operands, params, output, work);
-            if (work > fiber.remainingKernelFuel()) return startDriver(fiber, owners, params, output, .init(work));
-            // An unfinished result is abandoned exactly as its `heap.Owned`
-            // disposal would abandon it in a driver.
+            if (work > fiber.remainingKernelBudget()) return startDriver(fiber, owners, params, output, .init(work));
+            // If a later step fails, the unfinished result is abandoned in the
+            // same way that its `heap.Owned` disposal abandons it in a driver.
             errdefer output.retire(fiber.releases);
             try fiber.advanceKernel(work);
             try Spec.chunk(params, operands, &output, .{ .start = 0, .end = work }, fiber);
@@ -454,11 +479,12 @@ pub fn Kernel(comptime Spec: type) type {
 
         const early = @hasDecl(Spec, "done");
         const phased = @hasDecl(Spec, "next");
-        /// Its work is known only as it goes, so it is charged range by range.
+        /// Whether the kernel's total work is known only while it runs. Such
+        /// a kernel is charged one range at a time.
         const stepwise = early or phased;
 
-        /// Whether positions remain, opening the next phase when the current
-        /// one is over.
+        /// Whether positions remain. When the current phase is over, this
+        /// function opens the next phase.
         fn pending(fiber: *Fiber, output: *Spec.Output, cursor: *flat.FlatCursor) MachineError!bool {
             while (true) {
                 const over = cursor.complete() or (early and Spec.done(output));
@@ -468,9 +494,10 @@ pub fn Kernel(comptime Spec: type) type {
             }
         }
 
-        /// A kernel whose work is known only as it goes runs one charged range
-        /// at a time, as its driver would, so it pays only for what it reads.
-        /// A turn that runs out first continues as the driver from the same
+        /// Runs a kernel whose work is known only while it runs. The kernel
+        /// runs one charged range at a time, as its driver would, so it is
+        /// charged only for the positions it reads. If the turn's kernel budget
+        /// runs out first, the kernel continues as a driver from the same
         /// position.
         fn runStepwise(
             fiber: *Fiber,
@@ -486,7 +513,7 @@ pub fn Kernel(comptime Spec: type) type {
                 output.retire(fiber.releases);
                 return err;
             }) {
-                if (fiber.remainingKernelFuel() == 0) return startDriver(fiber, owners, params, output, cursor);
+                if (fiber.remainingKernelBudget() == 0) return startDriver(fiber, owners, params, output, cursor);
                 const range = (cursor.nextRange(fiber) catch |err| {
                     output.retire(fiber.releases);
                     return err;
@@ -499,9 +526,10 @@ pub fn Kernel(comptime Spec: type) type {
             return publish(fiber, owners, &output);
         }
 
-        /// Publishes a finished kernel's result. When the result republished
-        /// an operand's buffer, that operand's reference is the result's now,
-        /// not the caller's to release.
+        /// Pushes a finished kernel's result. When the result took over an
+        /// operand's buffer, that operand's reference now belongs to the
+        /// result, so this function takes it from the caller's owner and the
+        /// caller does not release it.
         fn publish(fiber: *Fiber, owners: Owners, output: *Spec.Output) MachineError!void {
             const consumed = adoptedOperand(output);
             const result = Spec.finish(output);
@@ -511,8 +539,9 @@ pub fn Kernel(comptime Spec: type) type {
             return fiber.pushOwned(result);
         }
 
-        /// Kept out of line, so the common inline path carries none of the
-        /// driver's construction.
+        /// Moves the operand references and the output into a driver, and
+        /// runs it. The function is kept out of line so that the common inline
+        /// path does not contain the driver's construction code.
         noinline fn startDriver(
             fiber: *Fiber,
             owners: Owners,
@@ -534,10 +563,10 @@ pub fn Kernel(comptime Spec: type) type {
 
         /// Runs the kernel for a leaf inside pervasion, where the operands
         /// belong to the structure being descended. `root` is the caller's
-        /// owner of operand 0 when that operand is the operation's own and
-        /// may be reused; every other operand is only borrowed, so a driver
-        /// retains its own references to them. The result is returned rather
-        /// than pushed.
+        /// owner of operand 0 when that operand belongs to the operation and
+        /// may be reused. Every other operand is only borrowed, so a driver
+        /// retains its own references to those operands. The function returns
+        /// the result instead of pushing it.
         pub fn nested(
             fiber: *Fiber,
             operands: Operands,
@@ -545,10 +574,10 @@ pub fn Kernel(comptime Spec: type) type {
             params: Spec.Params,
             length: usize,
         ) MachineError!NestedOutcome {
-            comptime std.debug.assert(!stepwise); // Pervasion's leaves read every position, once.
+            comptime std.debug.assert(!stepwise); // A pervasion leaf reads every position once.
             var output = try prepareOutput(fiber, operands, if (root != null) .first else .none, params, length);
             const work = workLength(params, &output, length);
-            if (work > fiber.remainingKernelFuel()) return .{ .frame = try boxDriver(fiber, operands, root, params, output, work) };
+            if (work > fiber.remainingKernelBudget()) return .{ .frame = try boxDriver(fiber, operands, root, params, output, work) };
             errdefer output.retire(fiber.releases);
             try fiber.advanceKernel(work);
             try Spec.chunk(params, operands, &output, .{ .start = 0, .end = work }, fiber);
@@ -575,7 +604,7 @@ pub fn Kernel(comptime Spec: type) type {
                 abandoned.retire(fiber.releases);
                 return err;
             };
-            // Only now can nothing fail: the driver takes its references.
+            // No later step can fail, so the driver takes its references now.
             for (held.values, 0..) |item, position| {
                 if (position == 0 and root != null) {
                     _ = root.?.take();
@@ -590,8 +619,8 @@ pub fn Kernel(comptime Spec: type) type {
             return ErasedDriver.of(Driver, driver);
         }
 
-        /// A driver's own references to the operands, less any the result
-        /// took over.
+        /// The driver's own references to the operands, except a reference
+        /// whose buffer the result took over.
         const Held = struct {
             values: Operands,
             consumed: ?usize = null,
@@ -603,12 +632,14 @@ pub fn Kernel(comptime Spec: type) type {
             }
         };
 
-        /// The kernel past its turn: it owns its operands and output and
-        /// computes one budgeted range per step.
+        /// A kernel that continues after the turn in which it started. The
+        /// driver owns its operands and its output, and it computes one
+        /// budgeted range per step.
         pub const Driver = struct {
             pub const ownership: heap.DriverOwnership = .fields;
-            /// It lives for one operation and releases the slot when it
-            /// publishes.
+            /// The driver may use the fiber's inline driver slot, because it
+            /// lives for one operation and releases the slot when it returns
+            /// its output.
             pub const inline_driver = true;
 
             operands: heap.Owned(Held),
@@ -616,7 +647,8 @@ pub fn Kernel(comptime Spec: type) type {
             output: heap.Owned(Spec.Output),
             cursor: flat.FlatCursor,
 
-            /// Observes cancellation where its range charge crosses the turn's budget.
+            /// The driver checks for cancellation itself, when its range
+            /// charge crosses the turn's budget.
             pub const cancellation: machine.DriverCancellation = .own;
 
             pub fn advance(fiber: *Fiber, self: *Driver) MachineError!machine.WorkProgress {
@@ -631,17 +663,18 @@ pub fn Kernel(comptime Spec: type) type {
     };
 }
 
-/// What a kernel made of a typed leaf inside pervasion.
+/// The outcome of running a kernel on a typed leaf inside pervasion.
 pub const NestedOutcome = union(enum) {
     /// The leaf finished within the turn.
     value: Value,
-    /// The leaf continues as a boxed driver, which the caller's frame
-    /// advances and, if abandoned, destroys.
+    /// The leaf continues as a heap-allocated driver. The caller's frame
+    /// advances the driver, and destroys it if the frame is abandoned.
     frame: ErasedDriver,
 };
 
-/// A kernel driver behind a pointer, for a frame that holds one of many
-/// kernels and must stay small: pervasion moves its frames by value.
+/// A type-erased pointer to a kernel driver. A pervasion frame uses it because
+/// the frame can hold any one of many kernels and must stay small: pervasion
+/// moves its frames by value.
 pub const ErasedDriver = struct {
     context: *anyopaque,
     advance_fn: *const fn (*anyopaque, *Fiber) MachineError!machine.WorkProgress,
@@ -665,8 +698,8 @@ pub const ErasedDriver = struct {
         };
     }
 
-    /// One budgeted range. Returns the result when the kernel completes, and
-    /// then the driver is already destroyed.
+    /// Runs one budgeted range. When the kernel completes, this function
+    /// destroys the driver and returns the result. Otherwise it returns null.
     pub fn advance(self: *ErasedDriver, fiber: *Fiber) MachineError!?Value {
         const progress = try self.advance_fn(self.context, fiber);
         return switch (progress) {
@@ -675,7 +708,7 @@ pub const ErasedDriver = struct {
                 self.destroy_fn(self.context, fiber.releases, fiber.allocator);
                 break :result result;
             },
-            else => unreachable, // A kernel driver only steps or publishes.
+            else => unreachable, // A kernel driver only steps or returns its output.
         };
     }
 
@@ -685,21 +718,24 @@ pub const ErasedDriver = struct {
     }
 };
 
-/// What a kernel declares about its one leaf result so the executor can
-/// prepare it: the result's representation, and the operands whose buffers
-/// the result may occupy. An operand is overwritable when the kernel's loop
-/// never reads one of its positions after storing the result's position of
-/// the same index, and writes nothing past the result's length: elementwise
-/// operations, scans, and folds into a prefix all qualify.
+/// A kernel's declaration of its one leaf result, which lets the executor
+/// prepare the result. The declaration holds the result's representation and
+/// the operands whose buffers the result may occupy. An operand is overwritable
+/// when two conditions hold. First, the kernel's loop never reads one of the
+/// operand's positions after it stores the result's position at the same
+/// index. Second, the loop writes nothing past the result's length. For
+/// example, elementwise operations, scans, and folds into a prefix all
+/// qualify.
 pub const ResultShape = struct {
     kind: value.HeapKind,
     overwritable: []const usize,
 };
 
-/// A kernel's leaf result as the executor prepared it: a fresh buffer, or an
-/// operand's buffer taken over in place. The kernel writes through it either
-/// way; `aliased` tells a loop that must read a position's operands before
-/// storing it that they share storage.
+/// A kernel's leaf result as the executor prepared it: either a fresh buffer,
+/// or an operand's buffer taken over in place. The kernel writes through this
+/// value in both cases. A loop that must read a position's operands before it
+/// stores that position calls `aliased` to learn whether the result shares
+/// storage with an operand.
 pub fn LeafResult(comptime kind: value.HeapKind) type {
     return struct {
         const Self = @This();
@@ -709,15 +745,16 @@ pub fn LeafResult(comptime kind: value.HeapKind) type {
             fresh: heap.LeafWriter(kind),
             reuse: heap.UniqueLeafAdoption(kind),
         },
-        /// The operand whose buffer this is, whose reference becomes the
-        /// result's when it is published.
+        /// The position of the operand whose buffer this is. That operand's
+        /// reference becomes the result's reference when the result is
+        /// finished.
         adopted: ?usize = null,
 
         pub fn aliased(self: *const Self) bool {
             return self.storage == .reuse;
         }
 
-        /// Positions `offset..offset + count`, writable in place.
+        /// Returns positions `offset..offset + count` for writing in place.
         pub fn range(self: *Self, offset: usize, count: usize) []Element {
             return switch (self.storage) {
                 .fresh => |*writer| writer.unpublishedRange(offset, count),
@@ -725,9 +762,10 @@ pub fn LeafResult(comptime kind: value.HeapKind) type {
             };
         }
 
-        /// Stores `items` at `offset`. Over an operand, `items` may be that
-        /// operand's own later positions: a kernel only declares an operand
-        /// overwritable when it moves elements to the same or a lower index.
+        /// Stores `items` at `offset`. When the result occupies an operand's
+        /// buffer, `items` may be that operand's own later positions. This is
+        /// safe because a kernel declares an operand overwritable only when it
+        /// moves elements to the same or a lower index.
         pub fn store(self: *Self, offset: usize, items: []const Element) void {
             switch (self.storage) {
                 .fresh => |*writer| writer.writeRange(offset, items),
@@ -744,26 +782,29 @@ pub fn LeafResult(comptime kind: value.HeapKind) type {
         pub fn retire(self: *Self, releases: *heap.ReleaseDomain) void {
             switch (self.storage) {
                 .fresh => |*writer| writer.retirePartial(releases),
-                // The operand's reference is still the caller's; positions
-                // already stored hold results, and only it is released.
+                // The operand's reference still belongs to the caller, and the
+                // caller releases it. The positions already stored hold result
+                // elements, which need no release of their own.
                 .reuse => |*adoption| adoption.abandon(),
             }
         }
     };
 }
 
-/// The one decision that lets a result take over an operand's buffer: the
-/// operand must be a list the caller holds through exactly `references` of
-/// its own references, with room for `length` elements of the result's width.
-/// Every producer that can write its result over an input asks here, whether
-/// it runs as a `Kernel` or not.
+/// Returns the operand's buffer as a result leaf when the result may take it
+/// over, and null otherwise. This is the only function that makes that
+/// decision. The operand must be a list that the caller holds through exactly
+/// `references` of its own references, and the list must have room for
+/// `length` elements of the result's width. Every producer that can write its
+/// result over an input calls this function, whether or not it runs as a
+/// `Kernel`.
 pub fn adopt(comptime kind: value.HeapKind, operand: Value, references: u32, length: usize) ?LeafResult(kind) {
     if (operand != .list) return null;
     const claimed = heap.UniqueLeafAdoption(kind).claimHeld(operand.list, length, references) orelse return null;
     return .{ .storage = .{ .reuse = claimed } };
 }
 
-/// A fresh result of `length` elements.
+/// Returns a fresh result of `length` elements.
 pub fn allocate(comptime kind: value.HeapKind, fiber: *Fiber, length: usize) error{OutOfMemory}!LeafResult(kind) {
     return .{ .storage = .{ .fresh = try .init(fiber.allocator, length) } };
 }

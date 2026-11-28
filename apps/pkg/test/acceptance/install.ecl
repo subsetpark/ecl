@@ -57,7 +57,7 @@
   `stdout at chars str.trim "7" equal) `search defp
 
  ### defp reinstall
- (project -- : "Honor the root lock and reuse the kept archive with no pin or cache.")
+ (project -- : "Follow the root lock and reuse the kept archive with no pin or cache.")
  (|project|
   project started
   dup manifest 0 pkg.install.selection lock pkg.resolution.write equal

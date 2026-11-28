@@ -447,8 +447,8 @@ fn DuplexSpec(comptime acknowledge: bool) type {
             if (config == 252) return controller.failOutOfMemory();
             if (config == 254) return controller.fail(.domain, "deliberate shutdown failure");
             if (config == 253) awaitGate(&state.lanes[0].cancelled);
-            // Completing the graceful callback permits the runtime to close
-            // remaining exchanges and join their cancellation return.
+            // After the graceful callback returns, the runtime may close the
+            // remaining exchanges and wait for their cancellations to return.
         }
         pub fn cancelOperation(state: *State, selected: Lane) void {
             Base.cancel(&state.lanes[@backingInt(selected)]);
@@ -1312,8 +1312,9 @@ const BufferSpec = struct {
     }
     pub fn run(comptime P: type, state: *State, comptime mode: BufferMode, comptime _: P.LaneType, controller: *ecl.Controller) ecl.ControllerError!void {
         if (mode == .compute) {
-            // The native worker borrows only backend state. A controller must
-            // join it before acknowledging cancellation or publishing a result.
+            // The native worker only borrows backend state. A controller must
+            // join the worker before it acknowledges cancellation or publishes
+            // a result.
             const worker = std.Thread.spawn(.{}, work, .{state}) catch return controller.fail(.io, "cannot start device work");
             worker.join();
             if (controller.cancelled()) {

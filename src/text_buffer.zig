@@ -1,15 +1,17 @@
-//! Byte storage whose single mutation always owns its input.
+//! Growable byte storage whose one mutating operation copies its input before
+//! it changes the storage.
 //!
-//! The edit buffer and the pending submission both hand out a slice of the bytes
-//! they hold and both grow those bytes, so a caller can pass a borrow of the
-//! storage straight back into a mutation and have it freed mid-copy. That
-//! defect appeared independently in both, which is the signature of a missing
-//! shared primitive rather than two separate mistakes. Containers that store
-//! bytes are built on this, so there is one place that can get it wrong.
+//! The line editor's edit buffer and the reader's pending submission both
+//! return a slice of the bytes they hold, and both grow those bytes. A caller can
+//! therefore pass a slice of the storage back into a mutation, and a naive
+//! mutation would free that slice while it copies from it. Every container
+//! that stores bytes is built on `TextBuffer`, so this is the only code that
+//! must handle that case.
 const std = @import("std");
 
-/// Concatenations at or below this need no allocation: a keystroke, a scalar,
-/// a transposed pair, a line's trailing newline.
+/// The largest concatenation, in bytes, that `splice` stages without
+/// allocating. Common edits fit: a keystroke, one scalar, a transposed pair of
+/// scalars, or a line's trailing newline.
 const inline_capacity = 16;
 
 pub const TextBuffer = struct {
@@ -30,14 +32,15 @@ pub const TextBuffer = struct {
         return self.storage.items.len;
     }
 
-    /// Remove an existing range. This is total because shortening storage
-    /// neither stages caller bytes nor grows the allocation.
+    /// Removes the range `items()[start..end]`, which must exist. This function
+    /// cannot fail, because shortening the storage neither copies caller bytes
+    /// nor grows the allocation.
     pub fn remove(self: *TextBuffer, start: usize, end: usize) void {
         if (start > end or end > self.storage.items.len) @panic("invalid text removal range");
         self.storage.replaceRangeAssumeCapacity(start, end - start, &.{});
     }
 
-    /// Replace `items()[start..end]` with the concatenation of `sources`.
+    /// Replaces `items()[start..end]` with the concatenation of `sources`.
     ///
     /// Every source is copied before the storage is touched, so a source may
     /// be a slice of the very bytes being replaced. Capacity for the result is

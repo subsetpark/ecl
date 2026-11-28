@@ -1,4 +1,5 @@
-//! Reader result, diagnostic, and provenance ownership types.
+//! The types that the reader returns: results, diagnostics, and the types
+//! that own provenance.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -22,9 +23,10 @@ const SourceBacking = struct {
     bytes: []u8,
 };
 
-/// A source buffer shared by provenance and every binding that retains a
-/// reflective slice of it. Slices add only a refcount and two offsets; source
-/// bodies are never copied per definition.
+/// A slice of a reference-counted source buffer. Provenance and every
+/// definition that keeps a slice of its source text for reflection share one
+/// buffer. A slice adds only a reference and two offsets, so source bodies are
+/// never copied for each definition.
 pub const SourceSlice = struct {
     backing: *SourceBacking,
     start: usize,
@@ -63,8 +65,10 @@ pub const SourceSlice = struct {
     }
 };
 
-/// Provenance is keyed by the identity of reader-built code lists. Runtime-
-/// built or CoW-copied lists are naturally absent.
+/// The provenance table. It maps each code list that the reader built, keyed by
+/// the list's identity, to the source spans of the list's elements. Lists built
+/// at run time and lists copied on write have no entry, because the reader did
+/// not build them.
 pub const SpanTable = struct {
     pub const SourceRange = struct { start: usize, end: usize };
     const bucket_count = 4096;
@@ -195,8 +199,8 @@ pub const SpanTable = struct {
             if (self.owned) |owned| if (owned.len != 0) self.allocator.free(owned);
             self.* = undefined;
         }
-        /// Each call is one paid transition; copying spans takes further units
-        /// from `work`, one a span.
+        /// Performs one transition, which the caller has already paid for.
+        /// Copying spans charges further units to `work`, one unit per span.
         pub fn advance(self: *PutCursor, work: *poll.WorkBudget) error{OutOfMemory}!PutProgress {
             return switch (self.phase) {
                 .allocate => result: {
@@ -210,7 +214,7 @@ pub const SpanTable = struct {
                 },
                 .copy => result: {
                     // The caller paid for this transition, which copies at
-                    // least one span; the budget pays for the rest.
+                    // least one span. The budget pays for the remaining spans.
                     const owned = self.owned.?;
                     const granted = work.chunk(owned.len - self.index);
                     const chunk = owned[self.index..][0..granted];
@@ -220,7 +224,8 @@ pub const SpanTable = struct {
                     break :result .pending;
                 },
                 .buckets => result: {
-                    // A fixed-size table, cleared in one transition.
+                    // The bucket table has a fixed size, so one transition
+                    // allocates and clears it.
                     if (self.table.buckets.len == 0) {
                         self.table.buckets = try self.allocator.alloc(?*Entry, bucket_count);
                         @memset(self.table.buckets, null);
@@ -301,9 +306,9 @@ pub const Parsed = struct {
     };
 };
 
-/// Parsed result driven synchronously by an explicit host. The issuing cleanup
-/// capability is captured at construction, so teardown cannot be paired with
-/// another reclamation domain.
+/// A parsed result that a host frees synchronously. It stores the host cleanup
+/// capability that created it. Therefore teardown always uses that host's
+/// release domain and cannot be paired with a different release domain.
 pub const HostParsed = struct {
     parsed: Parsed,
     host: *const heap.HostCleanup,

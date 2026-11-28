@@ -1,4 +1,6 @@
-//! Shared resource execution, controller lanes, and publication lifetime.
+//! The resource record that every native port backend uses. It runs the
+//! resource's controller lanes, and it orders the resource's publication,
+//! cancellation, and cleanup.
 const ResourceBackend = @import("native_port.zig").ResourceBackend;
 const std = @import("std");
 const heap = @import("heap.zig");
@@ -21,8 +23,9 @@ fn unlock(mutex: *std.Io.Mutex) void {
     std.Io.Threaded.mutexUnlock(mutex);
 }
 
-/// Native resource lifetime owns execution, cancellation, publication, and
-/// cleanup order independently of the backend callback implementation.
+/// One native resource. The record controls execution, cancellation,
+/// publication, and the order of cleanup, so the backend callbacks do not
+/// have to.
 pub const Resource = struct {
     const Record = @This();
     const Operation = @import("port_operation.zig").Exchange;
@@ -72,8 +75,10 @@ pub const Resource = struct {
     shutdown_state: union(enum) { idle, requested, running, completed: ?Failure, aborted } = .idle,
     lanes: [max_lanes]Operations,
 
-    /// Failure retains the prepared adapter. Success consumes it and derives
-    /// allocation and executor authority from its owner before publication.
+    /// Initializes the record with controller threads. On success, the record
+    /// takes ownership of `adapter`, and before publication it takes its
+    /// allocator and executor from the adapter's owner. On failure, the caller
+    /// still owns `adapter`.
     pub fn initialize(self: *Record, adapter: ResourceBackend, worker: *const scheduler.WorkerScheduler, lane_count: u32, capacity: u32, graceful: bool, activity_count: u32) error{ OutOfMemory, InvalidLimits }!void {
         if (activity_count > @import("port-declarations").max_activities) return error.InvalidLimits;
         try validateCapacity(lane_count, capacity);
@@ -114,8 +119,9 @@ pub const Resource = struct {
                 return .yielded;
             },
             .open, .closing => {
-                // One callback slice per queue turn. Empty-lane scanning
-                // is bounded by the descriptor's fixed lane ceiling.
+                // Each step runs one callback slice for one lane. The scan for
+                // a nonempty lane is bounded because the descriptor fixes the
+                // number of lanes, and that number is at most `max_lanes`.
                 var selected: ?*Operations = null;
                 for (self.lanes[0..self.lane_count]) |*lane| {
                     if (lane.dispatchable()) {
@@ -166,8 +172,9 @@ pub const Resource = struct {
                     unlock(&self.mutex);
                     return .waiting;
                 }
-                // Unpublished admissions still own queue positions. Their
-                // publication or rollback wakes execution to settle them.
+                // An admitted operation that has not yet been published still
+                // holds its queue position. Its publication or its rollback
+                // wakes this record, which then settles it.
                 for (self.lanes[0..self.lane_count]) |*lane| if (!lane.empty()) {
                     unlock(&self.mutex);
                     return .waiting;
@@ -223,8 +230,10 @@ pub const Resource = struct {
         const lanes = if (self.closed.load(.acquire)) 1 else self.lane_count + @as(u32, @intFromBool(self.graceful)) + self.activity_count;
         unlock(&self.mutex);
         execution.runLanes(lanes, self, Record.runLane, Record.failLaneStartup, Record.publishInitialization);
-        // Join all operation execution and cancellation notification before
-        // destroying transport and backend state or detaching scope ownership.
+        // `runLanes` has returned, so every lane has finished executing
+        // operations and delivering cancellation notices. Only after that may
+        // this code destroy the transport and backend state or detach the
+        // task scope membership.
         lock(&self.mutex);
         unlock(&self.mutex);
         self.adapter.abortTransport();
@@ -261,9 +270,12 @@ pub const Resource = struct {
         defer unlock(&self.mutex);
         if (self.initialization_failure == null or failure == .out_of_memory) self.initialization_failure = failure;
     }
-    /// The initialization callback alone may replace diagnostic storage.
-    /// Success consumes it before initialization is published; rejection
-    /// retains it. Final resource release retires the immutable result.
+    /// Replaces the initialization diagnostics with `incoming`, and returns
+    /// whether it did. Only the initialization callback may call this
+    /// function, and only before initialization is published. When it returns
+    /// true, the record owns `incoming`. When it returns false, the caller
+    /// still owns `incoming`. The release of the resource's final reference
+    /// releases the stored diagnostics.
     pub fn replaceInitializationDetails(self: *Record, incoming: *diagnostics.Owned) bool {
         lock(&self.mutex);
         if (self.phase != .initializing) {
@@ -420,7 +432,8 @@ pub const Resource = struct {
         const notify_backend = self.phase == .initializing or self.phase == .open;
         self.phase = if (self.phase == .reserved) .reserved_closed else .closing;
         if (self.children) |children| children.close();
-        // Total admission, across every lane, is capped at 256.
+        // This walk is bounded because the total number of admitted
+        // operations, across every lane, is at most 256.
         for (self.lanes[0..self.lane_count]) |*lane| {
             var ticket = lane.front();
             while (ticket) |current| : (ticket = current.successor()) current.owner().markCancelled();
@@ -439,9 +452,11 @@ pub const Resource = struct {
     }
     fn publishInitialization(self: *Record) void {
         lock(&self.mutex);
-        // Successful independent construction consumes its temporary
-        // parent borrow before readiness can publish the child. Detach
-        // outside this lock; parent retirement can wake immediately.
+        // When an independent resource initializes successfully, it drops its
+        // temporary membership in the parent's group before readiness
+        // publishes the resource. The membership is detached outside this
+        // lock, because detaching it can immediately wake the parent's
+        // retirement.
         var temporary: ?external.ScopeMembership = null;
         if (!self.closed.load(.acquire) and self.dependency == .initializing) {
             const initializing = self.dependency.initializing;
@@ -490,8 +505,10 @@ pub const Resource = struct {
         }
         if (origin) |*membership| membership.detach();
     }
-    /// Returns an owned group pin; the caller releases it on either outcome.
-    /// An inherited lifetime does not grant access to the ancestor's state.
+    /// Returns a new reference to the group that a child resource inherits, or
+    /// null when there is none. The caller must release the reference whether
+    /// or not the child is created. Inheriting a group's lifetime does not give
+    /// the child access to the ancestor's state.
     pub fn inheritChildGroup(self: *Record) error{Closed}!?*scheduler.ExternalGroup {
         lock(&self.mutex);
         defer unlock(&self.mutex);
@@ -505,8 +522,9 @@ pub const Resource = struct {
         group.retain();
         return group;
     }
-    /// One admitted native-state lease. Closing the issuer stops new leases;
-    /// joined cleanup and finalization wait for every existing lease.
+    /// One admitted lease on the resource's native state. After the resource
+    /// closes, it admits no new leases. Cleanup and finalization wait until
+    /// every existing lease has been released.
     pub const Lease = opaque {
         fn cell(self: *Lease) *Record {
             return @ptrCast(@alignCast(self));

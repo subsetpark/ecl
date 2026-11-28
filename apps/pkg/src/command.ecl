@@ -33,7 +33,9 @@
   project project-close) `synchronize-project defp
 
  ### defp sync
- (arguments -- : "Honor the portable root lock.")
+ (arguments -- :
+  "Install the packages that the portable root lock selects, or resolve the dependencies and write
+   the lock when none exists.")
  (0 synchronize) `sync defp
 
  ### defp update

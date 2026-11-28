@@ -1,4 +1,5 @@
-//! Specialized flat leaves and generic value spines.
+//! List construction and access. A list is stored either as a specialized
+//! flat leaf of unboxed elements, or as a generic spine of values.
 
 const std = @import("std");
 const value = @import("value.zig");
@@ -21,33 +22,35 @@ pub const ElemProfile = enum {
     mixed,
 };
 
-/// The representation a list takes: the one lattice every list builder
-/// consults, whether it sees elements one at a time or whole typed pieces.
-/// Bytes widen to ints and narrower characters to wider ones; anything across
-/// classes, and any element that is not an atom, makes a generic spine.
+/// The summary of a list's elements that determines its representation.
+/// Every list builder uses this one lattice, whether it reads elements one at
+/// a time or as whole typed leaves. Bytes widen to ints, and narrower
+/// characters widen to wider ones. A mix of element classes, or any element
+/// that is not an atom, produces a generic spine.
 pub const ListProfile = struct {
     kind: ElemProfile = .empty,
     max_codepoint: u32 = 0,
 
-    /// The profile with one more element.
+    /// Returns the profile with one more element.
     pub fn add(self: ListProfile, item: Value) ListProfile {
         return self.join(of(item));
     }
 
-    /// One element's profile.
+    /// Returns the profile of one element.
     pub fn of(item: Value) ListProfile {
         return switch (item) {
             .int => |integer| .{ .kind = if (integer >= 0 and integer <= std.math.maxInt(u8)) .all_byte else .all_int },
             .float => .{ .kind = .all_float },
             .char => |codepoint| .{ .kind = .all_char, .max_codepoint = codepoint },
-            // A symbol keeps its link, which no leaf holds, so a symbol list
-            // is always a generic spine.
+            // A symbol keeps its link, and no leaf can store a link, so a
+            // list of symbols is always a generic spine.
             .symbol, .list, .dict, .task, .port, .address => .{ .kind = .mixed },
         };
     }
 
-    /// A whole typed leaf's profile, read from its representation rather than
-    /// its elements. A generic spine's elements are unknown without a scan.
+    /// Returns the profile of a whole typed leaf, read from its
+    /// representation instead of its elements. The elements of a generic
+    /// spine are unknown without a scan, so its profile is `mixed`.
     pub fn ofKind(kind: HeapKind) ListProfile {
         return switch (kind) {
             .leaf_u8 => .{ .kind = .all_byte },
@@ -69,7 +72,8 @@ pub const ListProfile = struct {
         return .{ .kind = if (byte_int) .all_int else .mixed };
     }
 
-    /// The representation this profile publishes as.
+    /// Returns the representation that a list with this profile is
+    /// published with.
     pub fn heapKind(self: ListProfile) HeapKind {
         return switch (self.kind) {
             .empty, .mixed => .generic_spine,
@@ -85,8 +89,8 @@ pub const ListProfile = struct {
         };
     }
 
-    /// The representation holding two typed leaves' elements; usable at
-    /// compile time.
+    /// Returns the representation that can hold the elements of two typed
+    /// leaves. It can be called at compile time.
     pub fn joinKinds(left: HeapKind, right: HeapKind) HeapKind {
         return ofKind(left).join(ofKind(right)).heapKind();
     }
@@ -94,8 +98,9 @@ pub const ListProfile = struct {
 
 pub const MaterializeResult = poll.Progress(Value);
 
-/// Exact-size resumable construction for a typed leaf. The source remains
-/// caller-owned until completion; the destination never relocates.
+/// Resumable construction of a typed leaf of exactly the source's size. The
+/// caller owns the source until construction completes. The destination is
+/// never moved.
 fn ExactSliceMaterializer(comptime Source: type, comptime kind: HeapKind) type {
     return struct {
         const Self = @This();
@@ -144,9 +149,10 @@ pub const Char1Materializer = ExactSliceMaterializer(u8, .leaf_char1);
 pub const Char2Materializer = ExactSliceMaterializer(u16, .leaf_char2);
 pub const Char4Materializer = ExactSliceMaterializer(u32, .leaf_char4);
 
-/// A resumable copy of one index range of a typed leaf into a leaf of the
-/// same kind: one memcpy per budget grant, no per-element values. A generic
-/// spine has no such copy and answers null.
+/// A resumable copy of one index range of a typed leaf into a new leaf of
+/// the same kind. Each grant from the work budget is copied with one memcpy,
+/// without building a value per element. A generic spine cannot be copied
+/// this way, so `init` returns null for it.
 pub const LeafRangeMaterializer = union(enum) {
     pub const owned_disposal: heap.OwnedDisposal = .retire;
 
@@ -255,8 +261,10 @@ pub const CodepointMaterializer = struct {
     }
 };
 
-/// The single specialization traversal for ordinary value lists. Blocking
-/// constructors and scheduler drivers differ only in who supplies the budget.
+/// Builds a list from values and chooses its specialized representation.
+/// This is the only traversal that chooses a representation for ordinary
+/// value lists. Blocking constructors and scheduler drivers both use it, and
+/// they differ only in who supplies the work budget.
 pub const ValueMaterializer = struct {
     pub const owned_disposal: heap.OwnedDisposal = .retire;
 
@@ -271,8 +279,10 @@ pub const ValueMaterializer = struct {
     pub fn init(allocator: std.mem.Allocator, source: []const Value) ValueMaterializer {
         return .{ .allocator = allocator, .source = .{ .borrowed = source } };
     }
-    /// Consumes the initialized buffer on success; this constructor cannot fail.
-    /// Generic publication transfers its storage rather than retaining cells again.
+    /// Creates a materializer that takes ownership of the initialized buffer.
+    /// This constructor cannot fail. If the result is a generic spine, the
+    /// buffer's storage becomes the result, so the elements do not get a
+    /// second reference.
     pub fn initOwned(allocator: std.mem.Allocator, source: heap.OwnedValueBuffer) ValueMaterializer {
         return .{ .allocator = allocator, .source = .{ .owned = source } };
     }
@@ -311,9 +321,10 @@ pub const ValueMaterializer = struct {
         work: *poll.WorkBudget,
     ) error{OutOfMemory}!MaterializeResult {
         std.debug.assert(self.phase != .complete);
-        // Both passes take a granted run per transition and charge one unit per
-        // element they actually visit: profiling usually settles on `mixed` at
-        // the first element of a nested list, and must not bill the rest.
+        // Both passes take one run of elements from the budget per step, and
+        // charge one unit for each element that they actually visit. The
+        // profile pass usually reaches `mixed` at the first nested list, and
+        // must not charge for the elements after it.
         while (!work.exhausted()) switch (self.phase) {
             .profile => {
                 const items = self.values();
@@ -377,7 +388,10 @@ pub const ValueMaterializer = struct {
     }
 };
 
-/// Representation-sensitive generic-spine construction for code roots.
+/// Builds a generic spine from values, without choosing a specialized
+/// representation, for a caller that needs the generic representation.
+/// `initCode` also gives the list a code provenance namespace. The archive
+/// uses it that way for the outermost code list of a source.
 pub const GenericValueMaterializer = struct {
     pub const owned_disposal: heap.OwnedDisposal = .retire;
 
@@ -447,8 +461,8 @@ pub fn fromValues(
     return result;
 }
 
-/// Test and tooling hook for constructing a logically ordinary list without
-/// construction specialization.
+/// Builds an ordinary list as a generic spine, without choosing a specialized
+/// representation. Tests and tools use this function.
 pub fn fromValuesGeneric(
     allocator: std.mem.Allocator,
     source: []const Value,
@@ -460,9 +474,9 @@ pub fn fromValuesGeneric(
     return result;
 }
 
-/// Blocking constructors from host slices. They drive a materializer to
-/// completion in one call, so they exist only in test builds; production code
-/// drives the materializer against its owner's budget.
+/// Blocking constructors that build lists from host slices. They run a
+/// materializer to completion in one call, so they exist only in test builds.
+/// Production code runs the materializer against its owner's work budget.
 pub const testing = if (@import("builtin").is_test) struct {
     pub fn fromI64Slice(
         allocator: std.mem.Allocator,
@@ -484,8 +498,8 @@ pub const testing = if (@import("builtin").is_test) struct {
         return result;
     }
 
-    /// ECL has no NaN value; every boundary that turns outside bits into floats
-    /// rejects one, so a caller here never holds one.
+    /// ECL has no NaN value. Every place that converts outside bits into
+    /// floats rejects NaN, so a caller of this function never holds one.
     pub fn fromF64Slice(
         allocator: std.mem.Allocator,
         source: []const f64,
@@ -522,7 +536,8 @@ pub fn len(collection: Value) error{NotAList}!usize {
     return @intCast(header.length());
 }
 
-/// Returns a borrowed cell. Heap children remain owned by the list.
+/// Returns the element at `index`, borrowed. The list keeps ownership of a
+/// heap element.
 pub fn at(collection: Value, index: usize) error{ NotAList, IndexOutOfBounds }!Value {
     const header = try listHeader(collection);
     const used: usize = @intCast(header.length());
@@ -530,7 +545,8 @@ pub fn at(collection: Value, index: usize) error{ NotAList, IndexOutOfBounds }!V
     return atUnchecked(collection, index);
 }
 
-/// Internal fast path for callers that already proved list-ness and bounds.
+/// Returns the element at `index` without checks. The caller must already
+/// have checked that `collection` is a list and that `index` is in bounds.
 pub fn atUnchecked(collection: Value, index: usize) Value {
     const header = collection.list;
     return switch (header.kind()) {
@@ -562,8 +578,9 @@ fn listHeader(collection: Value) error{NotAList}!*ListHandle {
     };
 }
 
-/// The capacity a list built for `used` elements starts with; the reader's
-/// string fast path builds with it so both routes yield the same list.
+/// Returns the initial capacity of a list built for `used` elements. The
+/// reader's fast path for strings also uses it, so both paths produce the
+/// same list.
 pub fn initialCapacity(used: usize) usize {
     return growCapacity(@max(used, 1));
 }

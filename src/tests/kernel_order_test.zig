@@ -262,15 +262,17 @@ test "order: distinct charges nested structural hash and equality work" {
 }
 
 test "order: dup grade at sorts as the unfused words do" {
-    // The same words fused and unfused: a quotation is not the word `at`,
-    // so `(at) call` runs the gather `grade` produced the permutation for.
+    // The same words run both fused and unfused. A quotation is not the word
+    // `at`, so `(at) apply` does not match the idiom. It runs the ordinary
+    // `at`, which gathers by the permutation that `grade` returned.
     try helper.expectStack(
         "[3 1 2] dup grade at [] dup grade at [\"b\" \"a\"] dup grade at [0.1 -0.0 0.2] dup grade at " ++
             "[3 1 2] dup grade (at) apply [0.1 -0.0 0.2] dup grade (at) apply " ++
             "[2 1 2 1] dup grade at [2 1 2 1] dup grade (at) apply",
         "[1 2 3] () (\"a\" \"b\") [-0.0 0.1 0.2] [1 2 3] [-0.0 0.1 0.2] [1 1 2 2] [1 1 2 2]",
     );
-    // Two equal lists that are not one value gather through the other's grade.
+    // Two lists that are equal but are not the same value: one gathers by the
+    // grade of the other.
     try helper.expectStack("[3 1 2] [3 1 2] grade at [9 8 7] [3 1 2] grade at", "[1 2 3] [8 7 9]");
     try helper.expectError(.{
         .name = "dup grade at reports grade for incomparable elements",

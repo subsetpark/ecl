@@ -1,4 +1,4 @@
-//! Fixed-capacity byte queue shared by process pipes and sockets.
+//! A fixed-capacity byte queue that process pipes and sockets both use.
 const std = @import("std");
 
 pub const Ring = struct {
@@ -29,7 +29,8 @@ pub const Ring = struct {
         return count;
     }
 
-    /// The longest contiguous run of queued bytes starting at the head.
+    /// Returns the longest contiguous run of queued bytes that starts at the
+    /// head, without removing it.
     pub fn peek(self: *const Ring) []const u8 {
         const first = @min(self.len, self.bytes.len - self.head);
         return self.bytes[self.head..][0..first];

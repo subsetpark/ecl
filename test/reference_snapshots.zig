@@ -105,8 +105,9 @@ const cases = [_]Case{
     .{ .name = "qualify execute", .source = "((41) `f def) `core.utils @defm `core.utils `f qualify execute" },
     .{ .name = "execute type", .source = "1 execute" },
     .{ .name = "doc qualify", .source = "`qualify doc" },
-    // M12 stdlib and host scripting. Deterministic output only: no network,
-    // and no environment dependence beyond an unset-variable error.
+    // The standard library and host scripting. These cases produce only
+    // deterministic output: they use no network, and they depend on the
+    // environment only through an unset-variable error.
     .{ .name = "result ok", .source = "[1 2] result.ok" },
     .{ .name = "result map", .source = "[2 3] result.ok (+) result.map" },
     .{ .name = "result all", .source = "[1] result.ok {kind io} result.err pair result.all" },

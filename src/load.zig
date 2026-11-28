@@ -1,6 +1,8 @@
-//! Module and source loading: finding the file that declares a qualified
-//! module, or its native library or builtin table, running it, and verifying
-//! what it registered before the suspended operation resumes.
+//! Module and source loading. When a qualified word refers to a module that
+//! is not registered, this file finds what supplies the module: the source
+//! file that declares it, its native library, or its builtin table. It then
+//! runs or publishes that supplier, and checks what was registered before
+//! the suspended operation resumes.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -23,13 +25,14 @@ const MachineError = machine.MachineError;
 const WorkProgress = machine.WorkProgress;
 const ErrorSite = machine.ErrorSite;
 
-/// The semantic operation suspended while an unavailable qualified module is
-/// materialized. Direct and dynamically constructed words resume from the
-/// word they requested; operand-consuming primitives that still replay their
-/// source call restore those operands before selecting `.replay`.
+/// The operation that is suspended while a module that a qualified word
+/// refers to is loaded. A word that was dispatched, whether it was written or
+/// built at run time, resumes by dispatching the word it requested
+/// (`dispatch`). A primitive that consumed its operands and runs its call
+/// again restores those operands before it selects `replay`.
 pub const QualifiedLoadContinuation = union(enum) {
     replay,
-    /// Dispatch the exact word again by explicit lookup.
+    /// Dispatch the same word again, through an explicit lookup.
     dispatch: struct {
         word: value.Symbol,
         site: ?ErrorSite,
@@ -54,9 +57,10 @@ const SourceLoadRequest = union(enum) {
         };
     }
 };
-/// What a registering source's return frame owns until the load is verified:
-/// the loading lease, the path its failures report, the operation to resume,
-/// what the source may register, and what the unit it interrupted may.
+/// What the return frame of a registering source owns until the load is
+/// verified: the loading lease, the path that its failures report, the
+/// operation to resume, the registrant of the source, and the registrant of
+/// the unit that the load interrupted.
 pub const AfterLoad = struct {
     loading: modules.LoadingLease,
     path: Value,
@@ -71,15 +75,16 @@ pub const AfterLoad = struct {
     }
 };
 
-/// The Session's published catalog. Only a load that found its file asks,
-/// so the catalog is there.
+/// Returns the Session's published catalog. Only a load that found its file
+/// calls this function, so the catalog has already been published.
 fn catalogOf(fiber: *machine.Fiber) *const module_search.Catalog {
     return fiber.inherited.module_search.?.current().?;
 }
 
-/// A completed auto-load registers the module before resuming the tagged
-/// qualified operation. The requested spelling also identifies a misspelled
-/// export in the final undefined-word error.
+/// Starts the automatic load of module `name`. A completed automatic load
+/// registers the module before it resumes the operation in `request`. The
+/// requested spelling also identifies a misspelled export in the
+/// undefined-word error, if the word is still missing after the load.
 pub fn autoLoadModule(via: *Loading, name: intern.ModuleName, request: QualifiedLoadRequest) MachineError!void {
     const fiber = via.fiber();
     try via.startDriver(AutoLoadDriver{
@@ -100,8 +105,8 @@ pub fn loadSource(via: *Loading, source: *const module_search.Source) MachineErr
     });
 }
 
-/// Parses `source` and pushes its forms as one list. Consumes `source` on
-/// success and failure.
+/// Parses `source` and pushes its forms as one list. Takes ownership of
+/// `source` on success and on failure.
 pub fn parseSource(via: *Loading, source: []u8) MachineError!void {
     const allocator = via.fiber().allocator;
     const source_name = allocator.dupe(u8, "<parse>") catch |err| {
@@ -114,7 +119,8 @@ pub fn parseSource(via: *Loading, source: []u8) MachineError!void {
     });
 }
 
-/// Runs borrowed source text as a session's root program.
+/// Runs source text as the session's root program. The text is borrowed,
+/// so the caller must keep it alive until the driver finishes.
 pub fn sessionSource(via: *Loading, source_name: []const u8, source: []const u8) error{OutOfMemory}!void {
     try via.startDriver(SourceDriver{
         .text = .init(.{ .borrowed = .{ .source_name = source_name, .source = source } }),
@@ -122,22 +128,24 @@ pub fn sessionSource(via: *Loading, source_name: []const u8, source: []const u8)
     });
 }
 
-/// `path @load`: the file runs as a stack-isolated unit on an empty stack.
+/// Implements `path @load`. The file runs as a separate unit on an empty
+/// stack, so it cannot read or change the caller's stack.
 pub fn loadFile(via: *Loading, path: []u8, path_value: Value, word: intern.TraceWord) MachineError!void {
     return fileTransferOwned(via, path, path_value, .{ .source = .{ .load = .{ .word = word } } });
 }
 
-/// Starts verifying what a returned registering source registered. Reports
-/// false when there was nothing to verify, which leaves no work installed.
-/// Consumes `after`.
+/// Starts checking what a registering source registered, after the source
+/// has returned. Returns false if there was nothing to check, and in that
+/// case installs no work. Takes ownership of `after`.
 pub fn verifyAfterLoad(via: *Loading, after: AfterLoad) MachineError!bool {
     const fiber = via.fiber();
     var lease = after.loading;
     defer lease.deinit();
     var path = heap.OwnedValue.init(fiber.releases, after.path);
     defer path.deinit();
-    // The registration check bounds the retry and gives every transport the
-    // same post-load handoff.
+    // The registration check bounds the retry: the suspended operation
+    // resumes only after its module is registered. Every kind of supplier
+    // ends with this same check.
     const file = after.registrant.foundSource();
     const first_name = if (file) |found| name: {
         const names = found.declared();
@@ -148,8 +156,8 @@ pub fn verifyAfterLoad(via: *Loading, after: AfterLoad) MachineError!bool {
         }
         break :name names[0];
     } else after.request.module.name;
-    // The lease stays held through verification: a file is recorded loaded
-    // only once every module it declares is found registered.
+    // The lease stays held during verification, because a file is recorded
+    // as loaded only after every module it declares is found registered.
     try via.startDriver(QualifiedRegistrationDriver{
         .path = .init(path.take()),
         .acquisition = .init(fiber.inherited.registry.acquireCursor(first_name)),
@@ -160,9 +168,12 @@ pub fn verifyAfterLoad(via: *Loading, after: AfterLoad) MachineError!bool {
     return true;
 }
 
-/// Finds and loads what supplies one module: the registry first, then the
-/// embedded library, then the one source file on the search path that
-/// declares it, and then the first entry holding `<name>.eclmod`.
+/// Finds and loads what supplies one module. The driver looks in this order:
+///
+/// 1. the registry;
+/// 2. the embedded standard library;
+/// 3. the one source file on the search path that declares the module;
+/// 4. the first search-path entry that contains `<name>.eclmod`.
 const AutoLoadDriver = struct {
     const Disposition = union(enum) {
         source: *const module_search.Source,
@@ -183,14 +194,15 @@ const AutoLoadDriver = struct {
             file: *const module_search.Source,
             cursor: modules.Registry.BeginLoadingCursor,
         },
-        /// The next search-path entry to look in for the native library.
+        /// The index of the next search-path entry to look in for the
+        /// native library.
         native_probe: struct {
             loading: heap.Owned(modules.LoadingLease),
             entry: usize,
         },
         committed: heap.Owned(modules.Registry.AcquireCursor),
-        /// Between states, holding nothing; also where a source request
-        /// whose file was already loaded ends.
+        /// The state between two other states, which holds nothing. A
+        /// source request whose file was already loaded also ends here.
         done,
         path_value: struct {
             loading: heap.Owned(modules.LoadingLease),
@@ -242,8 +254,9 @@ const AutoLoadDriver = struct {
     request: SourceLoadRequest,
     state: heap.Owned(State),
 
-    /// Materializes `candidate` as the path value the load reports, then
-    /// transfers it as `disposition`. Takes `loading` and `candidate`.
+    /// Moves to the state that builds `candidate` into the path value that
+    /// the load reports. After that, the load continues as `disposition`
+    /// says. Takes ownership of `loading` and `candidate`.
     fn beginPath(
         self: *AutoLoadDriver,
         via: *Loading,
@@ -252,8 +265,8 @@ const AutoLoadDriver = struct {
         disposition: Disposition,
     ) void {
         const materializer = kernel_storage.Utf8Materializer.init(via.fiber().allocator, candidate);
-        // Built apart from the state: `loading` may live in the state this
-        // replaces.
+        // The new state is built in a local first, because `loading` may be
+        // stored in the state that this assignment replaces.
         const next: State = .{ .path_value = .{
             .loading = .init(loading.take()),
             .candidate = .init(candidate),
@@ -262,7 +275,8 @@ const AutoLoadDriver = struct {
         } };
         self.state.borrowMut().* = next;
     }
-    /// Embedded modules report their provenance name as their path.
+    /// Starts loading an embedded module. An embedded module reports its
+    /// provenance name as its path.
     fn beginEmbedded(
         self: *AutoLoadDriver,
         via: *Loading,
@@ -276,7 +290,8 @@ const AutoLoadDriver = struct {
         };
         self.beginPath(via, loading, try fiber.allocator.dupe(u8, provenance), .{ .embedded = entry });
     }
-    /// The module is already registered, so this driver publishes nothing.
+    /// Finishes the request without loading, because the module is already
+    /// registered.
     fn finishWithoutLoading(
         self: *AutoLoadDriver,
         via: *Loading,
@@ -289,9 +304,10 @@ const AutoLoadDriver = struct {
         const fiber = via.fiber();
         return fiber.undefinedWordIn(self.request.module.operation.qualified, .qualified);
     }
-    /// Answers the request from a completed catalog: the one file declaring
-    /// the module is loaded under its own lease, and a module no source
-    /// declares is looked for as a native library.
+    /// Uses a completed catalog to decide how to load the module. If one file
+    /// declares the module, the driver loads that file under the file's own
+    /// lease. If no source file declares the module, the driver looks for a
+    /// native library.
     fn found(
         self: *AutoLoadDriver,
         via: *Loading,
@@ -341,9 +357,10 @@ const AutoLoadDriver = struct {
                         "recursive auto-load of module `{s}`",
                         .{intern.get(intern.moduleId(self.request.module.name))},
                     ),
-                    // Another fiber is loading this name. Wait for it
-                    // rather than publishing a second copy; the recheck
-                    // below is what makes the winner's work count.
+                    // Another fiber is loading this name. This fiber waits
+                    // for it instead of publishing a second copy. After the
+                    // wait, the registry check below finds the module that
+                    // the other fiber registered.
                     .contended => {
                         cursor.deinit();
                         self.state.borrowMut().* = .{ .begin = fiber.inherited.registry.beginLoadingCursor(
@@ -361,8 +378,9 @@ const AutoLoadDriver = struct {
                     },
                 },
             },
-            // A load that raced a winner has nothing left to publish: its
-            // tagged operation resumes against the winner's module.
+            // If another fiber registered the module first, this load has
+            // nothing left to publish. Its suspended operation resumes with
+            // the module that the other fiber registered.
             .registered => |*registered| switch (registered.cursor.borrowMut().advance()) {
                 .pending => {},
                 .complete => |maybe_generation| {
@@ -371,9 +389,9 @@ const AutoLoadDriver = struct {
                     registered.cursor.deinit(fiber.releases, fiber.allocator);
                     if (maybe_generation != null)
                         return self.finishWithoutLoading(via, &loading);
-                    // The embedded manifest is consulted before the search
-                    // path: a stdlib name resolves without the filesystem,
-                    // and no file can shadow one.
+                    // The embedded manifest is checked before the search
+                    // path. Therefore a standard-library name resolves
+                    // without the filesystem, and no file can shadow one.
                     if (module_lookup.embeddedLibrary(self.request.module.name)) |entry| {
                         try self.beginEmbedded(via, &loading, entry);
                         continue;
@@ -442,8 +460,8 @@ const AutoLoadDriver = struct {
                 std.Io.Dir.cwd().access(fiber.inherited.runtime().host_io, candidate, .{ .read = true }) catch |err| {
                     defer fiber.allocator.free(candidate);
                     switch (err) {
-                        // An entry that cannot be searched supplies nothing,
-                        // as in the scan.
+                        // An entry that cannot be searched contributes
+                        // nothing, as in the scan.
                         error.FileNotFound, error.AccessDenied, error.PermissionDenied => {
                             probe.entry += 1;
                             continue;
@@ -496,11 +514,12 @@ const AutoLoadDriver = struct {
         };
         return .stepped;
     }
-    /// The manifest owns constant bytes, and `sourceOwned` frees what it
-    /// is given, so the text is duped for the reader to consume. A linked
-    /// descriptor needs no transport at all: `startStatic` publishes it
-    /// through the same validate/publish/commit phases as a dynamic
-    /// image, with a no-op image pin.
+    /// Starts loading an embedded module. For a source module, the manifest
+    /// owns constant bytes, and `sourceOwned` frees the text it receives, so
+    /// this function copies the text for the reader. A native module that is
+    /// linked into the binary needs no file: `startStatic` publishes it
+    /// through the same validate, publish, and commit phases as a dynamic
+    /// library, except that its library pin does nothing when it is closed.
     fn transferEmbedded(
         self: *AutoLoadDriver,
         via: *Loading,
@@ -526,17 +545,19 @@ const AutoLoadDriver = struct {
         module: env.BuiltinModule,
     ) MachineError!WorkProgress {
         const fiber = via.fiber();
-        // The candidate is created before ownership moves: struct-literal
-        // fields evaluate in order, so a failure here would otherwise
-        // strand the lease and path this driver had already taken.
+        // The candidate is created before ownership moves. Struct-literal
+        // fields are evaluated in order, so if this call failed inside the
+        // literal, the lease and the path that the literal had already taken
+        // would never be released.
         const publication = try modules.Registry.BuiltinCandidateCursor.init(
             fiber.inherited.registry,
             try fiber.environment.moduleRoot(self.request.module.name),
             .standard_library,
             module,
         );
-        // No errdefer: from here nothing fails until `startDriver`, which
-        // disposes the whole uninstalled driver's owned fields itself.
+        // There is no errdefer, because nothing fails from here until
+        // `startDriver`. If `startDriver` fails, it releases all of the owned
+        // fields of the driver that it did not install.
         const next = BuiltinLoadDriver{
             .name = self.request.module.name,
             .request = self.request.module.operation,
@@ -609,8 +630,9 @@ const AutoLoadDriver = struct {
     }
     pub const ownership: heap.DriverOwnership = .fields;
 };
-/// Publishes a builtin-backed module through the same candidate/commit
-/// protocol as a native one; only the definition source differs.
+/// Publishes a module of builtin primitives. It uses the same candidate and
+/// commit protocol as a native module, and differs only in where the
+/// definitions come from.
 const BuiltinLoadDriver = struct {
     name: intern.ModuleName,
     request: QualifiedLoadRequest,
@@ -749,15 +771,16 @@ const NativeLoadDriver = struct {
             .definitions => |*definitions| switch (try definitions.publication.borrowMut().advance()) {
                 .pending => return .stepped,
                 .complete => |candidate| {
-                    // Sealing can fail; until it succeeds the instance and
-                    // the publication stay with this driver's state.
+                    // Sealing can fail. Until it succeeds, the instance and
+                    // the publication stay in this driver's state.
                     var built = candidate;
                     defer built.deinit();
                     const sealed = built.sealLiteralGroup() catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.Duplicate => return self.failLoad(via, "native module declares an invalid word"),
                     };
-                    // Shadowing in a shipped module is deliberate.
+                    // A standard-library module shadows core words
+                    // deliberately, so it gets no warning.
                     if (self.registrant != .standard_library) {
                         var names = sealed.entries();
                         while (true) switch (names.advance()) {
@@ -812,13 +835,13 @@ const NativeLoadDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
 };
 const SourceCompletion = union(enum) {
-    /// `parse`: the forms are pushed as data.
+    /// For `parse`: the forms are pushed as data.
     push,
     session,
-    /// `@load`: the source runs as a stack-isolated unit on an empty stack.
+    /// For `@load`: the source runs as a separate unit on an empty stack.
     load: struct { word: intern.TraceWord },
-    /// Registration only: the source runs, then the loading lease and
-    /// tagged qualified operation transfer to the return frame.
+    /// For an automatic load: the source runs, and then the loading lease
+    /// and the suspended operation move to the return frame.
     register: struct {
         loading: ?modules.LoadingLease,
         path: ?Value,
@@ -889,9 +912,10 @@ const SourceDriver = struct {
     diag: reader.Diag = .{},
     state: State = .start,
 
-    /// An embedded module's top-level words mean core's, as the prelude's do,
-    /// so no session definition can change what it registers. Any other
-    /// source links in the root of the fiber that loads it.
+    /// Returns the root that the source's words are linked in. The top-level
+    /// words of an embedded module refer to core, as the prelude's words do,
+    /// so no session definition can change what the module registers. Any
+    /// other source is linked in the root of the fiber that loads it.
     fn linkRoot(self: *SourceDriver, fiber: *machine.Fiber) env.RootId {
         switch (self.completion.borrow()) {
             .register => |register| if (register.registrant == .standard_library)
@@ -912,16 +936,18 @@ const SourceDriver = struct {
         self.state = .{ .ingesting = ingestion };
     }
 
-    /// Activates a source that fits its first slice before observing cancellation.
+    /// The driver handles cancellation itself. A source that is read within
+    /// its first step is activated before the driver checks for
+    /// cancellation.
     pub const cancellation: machine.DriverCancellation = .own;
 
     pub fn advance(via: *Loading, self: *SourceDriver) MachineError!WorkProgress {
         const fiber = via.fiber();
-        // Preserve the established pre-cancelled-fiber behavior for a
-        // source that fits in its first bounded slice: activate it first,
-        // so evaluation can attach cancellation to the responsible word.
-        // A source that needs another slice observes cancellation before
-        // doing any more ingestion work.
+        // A fiber may already be cancelled when this driver starts. If the
+        // source is read within the first step, the driver activates it
+        // first, so that evaluation reports the cancellation at the word that
+        // is responsible. A source that needs another step checks for
+        // cancellation before it does any more reading.
         if (self.state != .start) try fiber.pollKernel();
         const work = fiber.workBudget();
         while (work.spend()) switch (self.state) {
@@ -1031,11 +1057,12 @@ fn fileTransferOwned(
         } }),
     });
 }
-/// What one read file's bytes become. Module loading is the only client
-/// of this trusted host read; caller-selected file access goes through the
-/// capability-gated `fs` module instead.
+/// What the bytes of one read file are used for. Module loading is the only
+/// user of this trusted host read. When a program chooses which file to
+/// access, the access goes through the `fs` module, which requires a
+/// capability.
 const FileTransfer = union(enum) {
-    /// Hand the bytes to the reader as source text.
+    /// The bytes are passed to the reader as source text.
     source: SourceCompletion,
 
     pub fn deinit(self: *FileTransfer, releases: *heap.ReleaseDomain) void {
@@ -1227,10 +1254,11 @@ const FileSourceDriver = struct {
     }
     pub const ownership: heap.DriverOwnership = .fields;
 };
-/// After an auto-load, the requested module must actually be registered.
-/// Checking that is what bounds the operation: a source that registered
-/// nothing, or a different name, fails once here instead of starting another
-/// load when its tagged continuation resumes.
+/// Resumes the request that a load was started for. After an automatic load,
+/// the caller must already have checked that the requested module is
+/// registered. That check is what bounds the operation: a source that
+/// registered nothing, or registered a different name, fails once instead of
+/// starting another load when its suspended operation resumes.
 fn continueSourceRequest(via: *Loading, driver: anytype, request: SourceLoadRequest) MachineError!WorkProgress {
     return switch (request) {
         .source => .completed,
@@ -1275,9 +1303,9 @@ fn verifyPublishedModule(
     return .detached;
 }
 
-/// Verifies that a completed load registered every module it was expected
-/// to before releasing its lease. A found file is recorded loaded only after
-/// that.
+/// Checks that a completed load registered every module that it was
+/// expected to register, and then releases its lease. A file found by the
+/// search is recorded as loaded only after this check.
 const QualifiedRegistrationDriver = struct {
     path: heap.Owned(Value),
     acquisition: heap.Owned(modules.Registry.AcquireCursor),

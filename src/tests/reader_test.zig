@@ -369,11 +369,8 @@ test "reader fixtures remain byte-for-byte anchors" {
             .expected = &.{"(1 _ll 0 _gl 0 _gl * 1 _dl)"},
         },
         // Locals never reach the operand stack, so a body form between two
-        // local reads is emitted exactly as written. The same fixture under
-        // the environment-list lowering read
-        // `([] cons dup 0 at swap [1] dip (+) dip dup 0 at swap pop *)`:
-        // every form before the last local read had to be quoted and `dip`ped
-        // past an environment that was sitting on the stack.
+        // local reads is emitted exactly as written. No form needs to be
+        // quoted and passed under `dip` around locals on the stack.
         .{
             .source = "(|x| x 1 + x *)",
             .expected = &.{"(1 _ll 0 _gl 1 + 0 _gl * 1 _dl)"},
@@ -402,7 +399,7 @@ test "reader fixtures remain byte-for-byte anchors" {
     try std.testing.expect((try reader.read(host.cleanup(), "<repl>", "1 (2", &diag)) == .incomplete);
     try std.testing.expectError(error.Parse, reader.read(host.cleanup(), "test", "[1 2)", &diag));
     // A local name inside a nested list is the symbol it spells, not a
-    // crossing: the body reads and lowers.
+    // reference to the local, so the body reads and lowers without error.
     var nested = switch (try reader.read(host.cleanup(), "test", "(|x| (x))", &diag)) {
         .complete => |complete| complete,
         .incomplete => return error.TestUnexpectedResult,
@@ -428,27 +425,29 @@ test "reader yields inside lexical locals span and top-form traversals" {
     defer allocator.free(string);
     try expectReadNeedsSteps(string, 1024);
 
-    // Validation plus tokenization stays below one quantum; lowering the
-    // large locals body is the traversal that crosses it.
+    // Validation and tokenization together stay below one quantum. The
+    // traversal that crosses the quantum is the lowering of the large locals
+    // body.
     const locals_source = try repeatedSource(allocator, "(|x| ", "1 ", 14_000, ")");
     defer allocator.free(locals_source);
     try expectReadNeedsSteps(locals_source, 65_536);
 
-    // The first copy into list storage stays below the boundary; copying its
-    // element spans is what consumes the remainder.
+    // The first copy into list storage stays below the boundary, and copying
+    // its element spans consumes the rest of the quantum.
     const span_source = try repeatedSource(allocator, "[", "1 ", 11_000, "]");
     defer allocator.free(span_source);
     try expectReadNeedsSteps(span_source, 65_536);
 
-    // With no containing list, the final forms/spans handoff crosses the
-    // boundary after validation and tokenization complete.
+    // With no containing list, the final handoff of forms and spans crosses
+    // the boundary after validation and tokenization complete.
     const forms_source = try repeatedSource(allocator, "", "1 ", 14_000, "");
     defer allocator.free(forms_source);
     try expectReadNeedsSteps(forms_source, 65_536);
 
-    // Lexing and span publication alone stay below one quantum. The scan and
-    // the copy into storage must supply the safe point: each charges one unit
-    // a byte, so a plain string past half a quantum needs more than one.
+    // Lexing and span publication alone stay below one quantum, so the scan
+    // and the copy into storage must reach the safe point. Each charges one
+    // unit per byte, so a plain string longer than half a quantum needs more
+    // than one quantum.
     const constructed_string = try repeatedSource(allocator, "\"", "a", 40_000, "\"");
     defer allocator.free(constructed_string);
     try expectReadNeedsSteps(constructed_string, 65_536);
@@ -457,9 +456,9 @@ test "reader yields inside lexical locals span and top-form traversals" {
     defer allocator.free(constructed_list);
     try expectReadNeedsSteps(constructed_list, 65_536);
 
-    // The string itself materializes below the boundary (two units a byte
-    // for its scan and copy); structurally hashing it as a dictionary key
-    // crosses the remaining poll budget.
+    // The string itself is built below the boundary (two units per byte, for
+    // its scan and its copy). Hashing it structurally as a dictionary key uses
+    // up the rest of the poll budget.
     const hashed_key = try repeatedSource(allocator, "{\"", "a", 30_000, "\" 1}");
     defer allocator.free(hashed_key);
     try expectReadNeedsSteps(hashed_key, 65_536);

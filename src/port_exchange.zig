@@ -1,4 +1,6 @@
-//! Registered exchange observation and admission, independent of adapters.
+//! Exchange ports and operation selectors for registered native ports. This
+//! file admits operations and reports their state through a type-erased
+//! table, so it does not depend on any one adapter type.
 const std = @import("std");
 const heap = @import("heap.zig");
 const external = @import("external.zig");
@@ -16,7 +18,9 @@ pub const Selector = opaque {
     fn capability(self: *Selector) *RegisteredCapability {
         return @ptrCast(self);
     }
-    /// Success consumes the registration reference; failure retains it.
+    /// Creates a selector port value for `registration`. On success, the port
+    /// takes ownership of the caller's registration reference. On failure, the
+    /// caller still holds that reference.
     pub fn create(identity: u64, registration: *RegisteredCapability) error{OutOfMemory}!Value {
         return heap.createBorrowedPort(Selector, .operation_selector, registration.allocator(), identity, @ptrCast(registration));
     }
@@ -93,8 +97,10 @@ pub const Exchange = opaque {
     fn state(self: *Exchange) *State {
         return @ptrCast(@alignCast(self));
     }
-    /// Success consumes one adapter reference, which pins the common result
-    /// owner. Failure retains it without publishing an exchange capability.
+    /// Creates an exchange port value for `adapter`. On success, the port takes
+    /// ownership of one adapter reference, and that reference keeps the
+    /// adapter's shared result alive. On failure, the caller still holds the
+    /// reference, and no exchange value exists.
     pub fn create(comptime Adapter: type, identity: u64, adapter: *Adapter) error{OutOfMemory}!Value {
         const allocator = adapter.exchangeAllocator();
         const owned = try allocator.create(State);

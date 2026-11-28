@@ -1,12 +1,15 @@
-//! Filesystem words over named roots and scope-owned directory resources.
+//! Filesystem words that operate on filesystem roots and on directory
+//! resources that task scopes own.
 //!
-//! Each confined operation selects a root and a canonical relative path; the
-//! Session's filesystem owner turns a symbol into a retained directory
-//! handle and `filesystem_port` resolves the path beneath it one component
-//! per scheduler step. Reads, writes, copies, and listings advance in fixed
-//! quanta; mutation stages into a private sibling entry and publishes with one
-//! atomic namespace operation. The driver owns every handle, staging entry,
-//! and live-operation admission until its bounded cleanup releases them.
+//! Each confined operation selects a filesystem root and a canonical
+//! relative path. First, the session's filesystem owner converts a root
+//! symbol into a directory handle and holds that handle. Then
+//! `filesystem_port` resolves the path beneath the handle, one component per
+//! scheduler step. Reads, writes, copies, and listings proceed in fixed-size
+//! steps. A mutation writes into a private sibling entry, and then publishes
+//! that entry with one atomic namespace operation. The driver owns every
+//! handle, every staging entry, and its operation slot until its bounded
+//! cleanup releases them.
 
 const std = @import("std");
 const driver_completion = @import("../driver_completion.zig");
@@ -30,82 +33,85 @@ const Value = value.Value;
 
 /// The module's documentation, which `module-doc` reflects.
 pub const doc =
-    \\Filesystem words accept a named `root` symbol or a directory resource and a `path` string.
-    \\The command line uses `` `cwd `` for the startup working directory. Applications may
-    \\explicitly open other host directories. All filesystem operations are available on each
-    \\root, subject to operating-system permissions and runtime limits.
+    \\Filesystem words take a root and a `path` string. The root is a symbol that refers to a
+    \\filesystem root, or a directory resource. The command line provides `` `cwd `` for the
+    \\startup working directory, and an application may open other host directories explicitly.
+    \\Every filesystem operation is available on every root, subject to operating-system
+    \\permissions and runtime limits.
     \\
-    \\A path is a UTF-8 slash path in the canonical grammar: `.` denotes the root itself, and every
-    \\other path is one or more nonempty components separated by exactly one `/`, with no `.`,
-    \\`..`, or NUL component and no leading, trailing, or repeated separator. Backslash is an
-    \\ordinary filename character. Paths are never normalized here; normalize with
-    \\`path.normalize` and accept the result with `path.valid-relative?` first. Words that act on
-    \\a child entry (`create-*`, `replace-*`, `mkdir`, `rename`, `remove-file`, `remove-dir`)
-    \\reject `.`.
+    \\A path is a UTF-8 slash path in the canonical grammar. The path `.` denotes the root itself.
+    \\Every other path is one or more nonempty components separated by exactly one `/`. No
+    \\component may be `.` or `..` or contain NUL, and a path has no leading, trailing, or repeated
+    \\separator. Backslash is an ordinary filename character. These words never normalize a path,
+    \\so normalize it with `path.normalize` and check the result with `path.valid-relative?` first.
+    \\The words that act on a child entry (`create-*`, `replace-*`, `mkdir`, `rename`,
+    \\`remove-file`, `remove-dir`) reject `.`.
     \\
-    \\Resolution is descriptor-relative beneath the root's retained handle. An intermediate
-    \\symlink is followed only while its target stays within the root; an absolute target, a
-    \\relative target that would pop above the root, more than 40 followed links, or more than 64
-    \\KiB of expanded resolver input is refused. `child-dir`, `open-list`, `open-reader`,
+    \\A path is resolved relative to the root's open directory handle. An intermediate symlink is
+    \\followed only while its target stays within the root. Resolution refuses an absolute target,
+    \\a relative target that would climb above the root, more than 40 followed links, and more
+    \\than 64 KiB of expanded resolver input. `child-dir`, `open-list`, `open-reader`,
     \\`read-bytes`, `read-text`, `stat`, `list`, and the source side of `copy` follow a final link
-    \\under the same rule; every other word acts on the final entry itself. Containment is never a
-    \\lexical prefix check.
+    \\under the same rule, and every other word acts on the final entry itself. Containment is
+    \\never checked by comparing path prefixes.
     \\
-    \\Path-taking failures carry a data dictionary with `` `operation `` (the word's own symbol),
-    \\`` `root `` and `` `path `` (or `` `source-root ``, `` `source-path ``, `` `destination-root
-    \\``, and `` `destination-path `` for `copy`), and a closed `` `reason `` symbol: ``
-    \\`invalid-path ``, `` `unknown-root ``, `` `not-found ``, `` `already-exists ``, ``
-    \\`not-directory ``, `` `is-directory ``, `` `not-regular ``, `` `not-empty ``, ``
-    \\`symlink-loop ``, `` `symlink-escape ``, `` `invalid-utf8 ``, `` `limit ``, ``
-    \\`access-denied ``, `` `read-only ``, `` `no-space ``, `` `busy ``, `` `cross-device ``, ``
-    \\`unsupported ``, `` `changed ``, or `` `io ``. The kind is `` `type `` for wrong value kinds
-    \\or byte-list members outside `0..255`, `` `domain `` for malformed paths and unknown roots,
-    \\`` `overflow `` for a configured limit, `` `cancelled `` for cancellation, and `` `io `` for
-    \\filesystem state and host failures. Host error names never appear as data.
+    \\A failure of a word that takes a path carries a data dictionary. The dictionary holds
+    \\`` `operation `` (the word's own symbol); `` `root `` and `` `path `` (or, for `copy`,
+    \\`` `source-root ``, `` `source-path ``, `` `destination-root ``, and
+    \\`` `destination-path ``); and a `` `reason `` symbol from this closed list:
+    \\`` `invalid-path ``, `` `unknown-root ``, `` `not-found ``, `` `already-exists ``,
+    \\`` `not-directory ``, `` `is-directory ``, `` `not-regular ``, `` `not-empty ``,
+    \\`` `symlink-loop ``, `` `symlink-escape ``, `` `invalid-utf8 ``, `` `limit ``,
+    \\`` `access-denied ``, `` `read-only ``, `` `no-space ``, `` `busy ``, `` `cross-device ``,
+    \\`` `unsupported ``, `` `changed ``, or `` `io ``. The error kind is `` `type `` for a value of
+    \\the wrong kind or a byte-list element outside `0..255`, `` `domain `` for a malformed path or
+    \\an unknown root, `` `overflow `` for a configured limit, `` `cancelled `` for cancellation,
+    \\and `` `io `` for filesystem state and host failures. Host error names never appear in the
+    \\data.
     \\
-    \\Reads, writes, and copies are bounded by the transfer limit (1 GiB by default) and advance
-    \\in 64 KiB quanta; listings are bounded by an entry count (100,000) and aggregate name bytes
-    \\(64 MiB). A Session runs at most 64 path operations at once; further ones wait, cancellably,
-    \\in arrival order. Operations on an open writer, cursor, or stage, and a lock's contention,
-    \\hold no such slot. Mutation stages complete
-    \\contents in a private sibling entry and publishes with one atomic namespace operation, so
-    \\failure or cancellation before the commit leaves the destination unchanged. Staged contents
-    \\are flushed to the device before publication, so a crash after the commit cannot leave an
-    \\empty file under the final name; directory entry durability, ownership, timestamps, and
-    \\extended attributes are not promised. Created files use the host's ordinary creation mode
-    \\under the process umask, a replaced file keeps its permission bits, and a copy carries the
-    \\source's permission bits under the umask.
+    \\The transfer limit (1 GiB by default) bounds reads, writes, and copies, and they proceed in
+    \\64 KiB steps. An entry count (100,000) and the total bytes of the names (64 MiB) bound a
+    \\listing. A session runs at most 64 path operations at once. Further operations wait in
+    \\arrival order, and the wait can be cancelled. Operations on an open writer, cursor, or stage,
+    \\and the wait for a contended lock, do not hold one of those 64 slots. A mutation writes the
+    \\complete contents into a private sibling entry and then publishes them with one atomic
+    \\namespace operation, so a failure or cancellation before the commit leaves the destination
+    \\unchanged. The staged contents are flushed to the device before publication, so a crash
+    \\after the commit cannot leave an empty file under the final name. The durability of
+    \\directory entries, ownership, timestamps, and extended attributes are not promised. A
+    \\created file uses the host's ordinary creation mode under the process umask, a replaced file
+    \\keeps its permission bits, and a copy receives the source's permission bits under the umask.
 ;
 
 pub const words = [_]env.BuiltinWord{
-    .{ .name = "open-writer", .effect = "root path -- writer", .doc = "Open private storage for an absent regular file. The parent must exist and `.` is rejected. A writer is distinct from a directory. It retains root lifetime until joined cleanup. Staging dependencies survive task transfer. Closing an uncommitted writer removes its private contents and publishes no destination.", .primitive = openWriter },
-    .{ .name = "open-reader", .effect = "root path -- stream", .doc = "Open a regular file, following a final link within the root, as a readable byte endpoint for `stream.read`, `stream.read-line`, `stream.read-all` and the `io` readers, with no size limit: the stream is read a chunk at a time. The calling scope owns the file; `port.close` closes it earlier and joins cleanup, and a read after either is `` `io ``. A directory is `` `is-directory ``; a non-regular object is `` `not-regular ``.", .primitive = openReader },
-    .{ .name = "write-chunk", .effect = "writer bytes --", .doc = "Append at most 65536 integer bytes. The streaming transfer limit (1 GiB by default) covers the complete stream, including previous chunks. A failed or cancelled append after writer admission prevents later publication of partial contents; a validation failure before admission does not.", .primitive = writeChunk },
-    .{ .name = "commit-file", .effect = "writer --", .doc = "Stop admission, flush the completed stream, and atomically publish its previously absent destination. Publication is serialized against cancellation. Success joins writer cleanup; failure retains unpublished private state for explicit or scope cleanup. No allocation is required after the publication permit is granted.", .primitive = commitFile },
-    .{ .name = "open-list", .effect = "root path -- cursor", .doc = "Open a scope-owned incremental enumeration of a confined directory. The cursor is a port resource, distinct from a directory root. It owns its descriptor until `port.close` or scope exit. An enumeration opened through staging or its descendants also closes when staging seals.", .primitive = openList },
-    .{ .name = "next-entry", .effect = "cursor -- entry", .doc = "Return the next `{name string kind symbol}` dictionary, or `{}` at stable end. Kinds are `` `file ``, `` `directory ``, `` `symlink ``, and `` `other ``; dot entries are omitted and symlinks are described without following them. Names must be UTF-8. Order and visibility of concurrent namespace changes follow the host filesystem; this is not a directory snapshot. Concurrent calls reserve distinct entries, though their results may complete out of order. Each result owns its name independently of subsequent calls or cursor closure. A closed cursor raises `` `io ``. Reading does not materialize the whole directory or apply the aggregate limits of `list`; callers can stop and close at any entry.", .primitive = nextEntry },
-    .{ .name = "stage-dir", .effect = "root destination -- stage", .doc = "Create a private sibling of the destination and return a scope-owned directory resource. The destination parent must exist. Filesystem operations accept the stage as a root. `port.close` or scope exit joins descendant closure and recursive rollback; no destination is published. The staging directory uses mode `0700` under the process umask.", .primitive = stageDirectory },
-    .{ .name = "commit-dir", .effect = "stage --", .doc = "Seal the stage, reject further operations, close its descendant resources, and wait for admitted operations before atomically publishing to the absent destination. Any existing entry causes an `` `io `` failure and is preserved; failure retains the sealed staging resource for joined cleanup with `port.close`. Success joins descriptor closure and keeps the published tree even if the task is subsequently cancelled. Namespace publication is atomic; directory-entry durability across a host crash is not promised.", .primitive = commitDirectory },
-    .{ .name = "mkdirs", .effect = "root path --", .doc = "Create missing intermediate and final directories. Existing directories are preserved, including contained symlink targets. `.` is a no-op. Every component uses the ordinary confined resolver. Failure or cancellation may leave directories created before that point.", .primitive = makeDirectories },
-    .{ .name = "remove-tree", .effect = "root path --", .doc = "Recursively remove a directory and its contents. The final entry must be a directory, and `.` is rejected. Symlinks inside the tree are removed without following their targets. Work is incremental and cancellable; failure may leave partially removed contents with temporary entry names. Removal uses bounded descriptor storage and needs no new allocations once the selected directory has been opened.", .primitive = removeTree },
-    .{ .name = "lock", .effect = "root path -- lock", .doc = "Acquire an exclusive advisory lock on a regular file, creating an empty file if the path is absent. Existing contents are preserved; final symlinks and non-regular files are rejected. Contention parks the task between attempts and is cancellable. The returned port owns the lock until `port.close` or its owning scope exits. A lock is not a directory resource. The lock file remains after release. Coordinating applications must keep its directory entry in place: replacing or deleting it establishes a different lock identity. Advisory locking coordinates participating applications and does not prevent other filesystem access.", .primitive = advisoryLock },
-    .{ .name = "open-dir", .effect = "host-path -- directory", .doc = "Open an absolute host directory path, subject to OS permissions, and return a scope-owned port resource. Host symlinks may be followed while opening this explicit root. Relative paths are rejected. `port.close` closes the resource and joins cleanup; scope exit does the same. A closing directory rejects new operations with `` `io ``. Closure waits for admitted operations to release their independent descriptor leases, then joins backend cleanup.", .primitive = openDirectory },
-    .{ .name = "child-dir", .effect = "root path -- directory", .doc = "Acquire an independent directory resource beneath an existing root. Resolution, including final symlinks, is confined to that root. The acquired directory becomes the new containment boundary; closing its ordinary parent resource does not close it. Children of a staging resource, including further descendants, close when staging is sealed or closed even after task ownership transfer. `.` acquires the root itself.", .primitive = childDirectory },
-    .{ .name = "read-bytes", .effect = "root path -- bytes", .doc = "Read one regular file, following a final link within the root, and return its exact bytes as an integer list. The size observed at open is the size read; growth or shrink meanwhile fails with `` `io `` and reason `` `changed ``. A directory fails with `` `io `` and reason `` `is-directory ``; a non-regular object fails with `` `io `` and reason `` `not-regular ``; a file over the transfer limit is `` `overflow ``.", .primitive = readBytes },
-    .{ .name = "read-text", .effect = "root path -- string", .doc = "Read one regular file as `read-bytes` does and decode it as UTF-8. Invalid UTF-8 is `` `io `` with reason `` `invalid-utf8 ``.", .primitive = readText },
-    .{ .name = "create-bytes", .effect = "root path bytes --", .doc = "Atomically create an absent regular file holding exact bytes. Members are validated before any external state exists. An existing regular file, directory, symlink (including a dangling one), or other entry fails with `` `io `` and reason `` `already-exists ``; a missing parent fails with `` `io `` and reason `` `not-found ``.", .primitive = createBytes },
+    .{ .name = "open-writer", .effect = "root path -- writer", .doc = "Open a writer that stages the contents of a regular file at `path`, which must not exist yet. The parent directory must exist, and `.` is rejected. A writer is not a directory resource. The writer keeps its root alive until its cleanup has finished. A writer opened through a stage stays dependent on that stage even after the writer is transferred to another task. Closing a writer that has not been committed removes its staged contents and creates nothing at the destination.", .primitive = openWriter },
+    .{ .name = "open-reader", .effect = "root path -- stream", .doc = "Open a regular file, following a final link within the root, and return it as a readable byte stream for `stream.read`, `stream.read-line`, `stream.read-all`, and the `io` readers. The file has no size limit, because the stream is read one chunk at a time. The calling task scope owns the file. `port.close` closes the file before the task scope ends and waits for cleanup. A read after the file has been closed in either way raises `` `io ``. A directory fails with reason `` `is-directory ``, and an object that is not a regular file fails with reason `` `not-regular ``.", .primitive = openReader },
+    .{ .name = "write-chunk", .effect = "writer bytes --", .doc = "Append at most 65536 integer bytes to the writer's staged contents. The transfer limit (1 GiB by default) applies to the whole stream, including earlier chunks. If an append fails or is cancelled after the writer has accepted it, the writer can no longer publish its partial contents. A validation failure before the writer accepts the append does not have this effect.", .primitive = writeChunk },
+    .{ .name = "commit-file", .effect = "writer --", .doc = "Stop accepting appends, flush the completed stream to the device, and atomically publish it at the destination, which must still be absent. Publication and cancellation do not overlap. On success, `commit-file` waits until the writer's cleanup has finished. On failure, the writer keeps its unpublished staged contents until `port.close` or the end of its task scope cleans them up. After the word has been permitted to publish, it does not need to allocate.", .primitive = commitFile },
+    .{ .name = "open-list", .effect = "root path -- cursor", .doc = "Open a cursor that enumerates a directory within the root one entry at a time. The calling task scope owns the cursor. The cursor is a port resource, and it is not a directory root. The cursor holds its directory descriptor until `port.close`, or until its task scope exits. A cursor opened through a stage, or through a descendant of a stage, also closes when the stage is sealed.", .primitive = openList },
+    .{ .name = "next-entry", .effect = "cursor -- entry", .doc = "Return the next entry as a `{name string kind symbol}` dictionary, or `{}` after the last entry; every later call also returns `{}`. The kinds are `` `file ``, `` `directory ``, `` `symlink ``, and `` `other ``. The `.` and `..` entries are omitted, and a symlink is described without following it. Names must be valid UTF-8. The host filesystem decides the order of the entries and whether concurrent changes to the directory are visible, because the cursor does not take a snapshot of the directory. Concurrent calls receive distinct entries, although they may complete out of order. Each result keeps its name after later calls and after the cursor closes. A closed cursor raises `` `io ``. The cursor does not load the whole directory, and the total limits of `list` do not apply, so a caller can stop and close the cursor at any entry.", .primitive = nextEntry },
+    .{ .name = "stage-dir", .effect = "root destination -- stage", .doc = "Create a private sibling directory of `destination`, and return it as a directory resource that the calling task scope owns. The parent of `destination` must exist. Filesystem words accept the stage as a root. `port.close`, or the exit of the task scope, closes the stage's descendant resources, removes the staged tree recursively, and waits for both to finish; nothing is published at the destination. The staging directory uses mode `0700` under the process umask.", .primitive = stageDirectory },
+    .{ .name = "commit-dir", .effect = "stage --", .doc = "Seal the stage: reject further operations on it, close its descendant resources, and wait for the operations already accepted. Then atomically publish the stage at the destination, which must be absent. If any entry exists at the destination, `commit-dir` fails with `` `io `` and leaves that entry unchanged. After a failure, the sealed stage remains, and `port.close` removes it and waits for cleanup. On success, `commit-dir` waits until the descriptors are closed, and the published tree stays in place even if the task is cancelled afterward. The publication is atomic in the namespace, but the durability of directory entries across a host crash is not promised.", .primitive = commitDirectory },
+    .{ .name = "mkdirs", .effect = "root path --", .doc = "Create every missing directory on `path`, including the final one. Existing directories are kept, including directories reached through a symlink within the root. `.` does nothing. Every component is resolved by the ordinary confined resolution. After a failure or cancellation, the directories created before that point may remain.", .primitive = makeDirectories },
+    .{ .name = "remove-tree", .effect = "root path --", .doc = "Remove a directory and all of its contents. The final entry must be a directory, and `.` is rejected. A symlink inside the tree is removed, and its target is not followed. The removal proceeds in steps and can be cancelled. After a failure, partly removed contents may remain under temporary entry names. The removal uses a bounded number of descriptors, and it does not allocate after it has opened the selected directory.", .primitive = removeTree },
+    .{ .name = "lock", .effect = "root path -- lock", .doc = "Acquire an exclusive advisory lock on a regular file, and create an empty file if `path` does not exist. Existing contents are kept. A final symlink, or an entry that is not a regular file, is rejected. While another holder has the lock, the task parks between attempts, and the wait can be cancelled. The returned port holds the lock until `port.close`, or until the task scope that owns it exits. A lock is not a directory resource. The lock file remains after the lock is released. Applications that coordinate through the lock must keep its directory entry in place, because replacing or deleting the file creates a different lock. An advisory lock coordinates only the applications that use it, and it does not prevent other access to the file.", .primitive = advisoryLock },
+    .{ .name = "open-dir", .effect = "host-path -- directory", .doc = "Open the directory at an absolute host path, subject to operating-system permissions, and return it as a directory resource that the calling task scope owns. Host symlinks may be followed while this root is opened. A relative path is rejected. `port.close` closes the resource and waits for cleanup, and the exit of the task scope does the same. A directory that is closing rejects new operations with `` `io ``. Closing first waits until the operations already accepted have released the descriptors they hold, and then it waits for the backend's cleanup.", .primitive = openDirectory },
+    .{ .name = "child-dir", .effect = "root path -- directory", .doc = "Open a directory beneath an existing root as a separate directory resource. Resolution, including a final symlink, is confined to that root. The new directory becomes the containment boundary for paths beneath it. Closing an ordinary parent directory resource does not close the child. However, a child of a stage, and every further descendant, closes when the stage is sealed or closed, even after ownership of the child has been transferred to another task. `.` opens the root itself.", .primitive = childDirectory },
+    .{ .name = "read-bytes", .effect = "root path -- bytes", .doc = "Read one regular file, following a final link within the root, and return its exact bytes as an integer list. The word reads as many bytes as the file had when it was opened. If the file grows or shrinks during the read, the word fails with `` `io `` and reason `` `changed ``. A directory fails with `` `io `` and reason `` `is-directory ``; an object that is not a regular file fails with `` `io `` and reason `` `not-regular ``; a file larger than the transfer limit raises `` `overflow ``.", .primitive = readBytes },
+    .{ .name = "read-text", .effect = "root path -- string", .doc = "Read one regular file as `read-bytes` does, and decode it as UTF-8. Invalid UTF-8 fails with `` `io `` and reason `` `invalid-utf8 ``.", .primitive = readText },
+    .{ .name = "create-bytes", .effect = "root path bytes --", .doc = "Atomically create a regular file that contains exactly `bytes`; the file must not exist yet. Every element of `bytes` is validated before anything is created on the filesystem. An existing regular file, directory, symlink (including a dangling one), or other entry fails with `` `io `` and reason `` `already-exists ``; a missing parent fails with `` `io `` and reason `` `not-found ``.", .primitive = createBytes },
     .{ .name = "create-text", .effect = "root path string --", .doc = "Atomically create an absent regular file holding the string as UTF-8, with the same collision contract as `create-bytes`.", .primitive = createText },
-    .{ .name = "replace-bytes", .effect = "root path bytes --", .doc = "Atomically replace an existing regular file with exact bytes. The final entry must be observed as a regular file without following: absence fails with `` `io `` and reason `` `not-found ``, and a symlink, directory, or other entry fails with `` `io `` and reason `` `not-regular ``. The replacement is a new inode published by an atomic exchange; the word never becomes create-or-replace.", .primitive = replaceBytes },
+    .{ .name = "replace-bytes", .effect = "root path bytes --", .doc = "Atomically replace an existing regular file with exactly `bytes`. The final entry, checked without following a symlink, must be a regular file. An absent entry fails with `` `io `` and reason `` `not-found ``, and a symlink, directory, or other entry fails with `` `io `` and reason `` `not-regular ``. The replacement is a new inode, published by an atomic exchange. `replace-bytes` never creates a file that does not exist.", .primitive = replaceBytes },
     .{ .name = "replace-text", .effect = "root path string --", .doc = "Replace an existing regular file with UTF-8 text under the `replace-bytes` contract.", .primitive = replaceText },
-    .{ .name = "publish-bytes", .effect = "root path bytes --", .doc = "Atomically publish complete file contents, creating an absent destination or replacing one that exists. An entry observed before staging must be a regular file; a symlink, directory, or other entry is `` `not-regular ``. Use the observed file's permissions, or host defaults on first creation. Publication replaces the final directory entry without following it; concurrent publications each succeed and the last commit wins. An intervening directory causes failure. A failed operation preserves its destination, and cancellation before commit removes staging. Cancellation after commit does not roll back publication. Visibility is atomic; directory-entry durability across a crash is not promised.", .primitive = publishBytes },
+    .{ .name = "publish-bytes", .effect = "root path bytes --", .doc = "Atomically publish complete file contents: create the destination if it does not exist, or replace it if it does. An entry that exists before staging must be a regular file; a symlink, a directory, or another entry fails with reason `` `not-regular ``. The published file keeps the permissions of the file it replaces, or it uses the host defaults when it is created. Publication replaces the final directory entry without following it. When several publications run concurrently, each one succeeds, and the last commit determines the contents. A directory that appears at the destination in the meantime causes a failure. A failed operation leaves its destination unchanged, and cancellation before the commit removes the staged contents. Cancellation after the commit does not undo the publication. The new contents become visible atomically, but the durability of directory entries across a crash is not promised.", .primitive = publishBytes },
     .{ .name = "publish-text", .effect = "root path string --", .doc = "Publish UTF-8 text under the `publish-bytes` contract.", .primitive = publishText },
     .{ .name = "stat", .effect = "root path -- metadata", .doc = "Follow the path, including a final link within the root, and describe the object reached with the same shapes as `lstat`. A dangling link fails with `` `io `` and reason `` `not-found ``.", .primitive = stat },
     .{ .name = "lstat", .effect = "root path -- metadata", .doc = "Describe the final entry without following it: `{kind file size n}` for a regular file, `{kind directory}`, `{kind symlink}`, or `{kind other}`. An absent entry fails with `` `io `` and reason `` `not-found ``.", .primitive = lstat },
-    .{ .name = "exists?", .effect = "root path -- bool", .doc = "Return 1 when the final entry exists and 0 when it is definitely absent, without following a final link: a dangling link is 1. Malformed paths, unknown roots, denial, traversal failures such as a missing or escaping intermediate component, and host failures are errors rather than 0.", .primitive = exists },
-    .{ .name = "list", .effect = "root path -- entries", .doc = "Follow the path to a directory and return its children as `{name string kind file}`, `{name string kind directory}`, `{name string kind symlink}`, or `{name string kind other}`, classified without following, excluding `.` and `..`, and sorted by Unicode scalar order of `` `name ``. A child name that is not valid UTF-8, an entry that vanishes or cannot be classified, or an exceeded listing limit fails the whole listing; nothing is silently omitted.", .primitive = listDirectory },
-    .{ .name = "mkdir", .effect = "root path --", .doc = "Create exactly one absent directory beneath an existing parent. There is no recursive parent creation; an existing entry of any kind fails with `` `io `` and reason `` `already-exists ``.", .primitive = mkdir },
-    .{ .name = "copy", .effect = "source-root source-path destination-root destination-path --", .doc = "Copy a regular file, following a final source link within its root, into an absent destination entry; the roots may differ. The copy is staged and published atomically without replacing; an existing destination of any kind fails with `` `io `` and reason `` `already-exists ``, a non-regular source fails with `` `io `` and reason `` `not-regular `` or `` `is-directory ``, and the copy keeps the source file's permissions.", .primitive = copy },
-    .{ .name = "rename", .effect = "root source-path destination-path --", .doc = "Rename an entry within one root without replacing. The source may be a regular file, symlink, or directory and is not followed; an existing destination fails with `` `io `` and reason `` `already-exists ``, and a destination on another device fails with `` `io `` and reason `` `cross-device `` rather than an emulated copy.", .primitive = rename },
+    .{ .name = "exists?", .effect = "root path -- bool", .doc = "Return 1 when the final entry exists, and 0 when it is definitely absent. A final link is not followed, so a dangling link returns 1. A malformed path, an unknown root, denied access, a traversal failure such as a missing or escaping intermediate component, and a host failure raise an error instead of returning 0.", .primitive = exists },
+    .{ .name = "list", .effect = "root path -- entries", .doc = "Follow the path to a directory, and return its children as `{name string kind file}`, `{name string kind directory}`, `{name string kind symlink}`, or `{name string kind other}` dictionaries. Each child is classified without following it, `.` and `..` are excluded, and the children are sorted by the Unicode scalar order of `` `name ``. A child name that is not valid UTF-8, an entry that vanishes or cannot be classified, or a listing that exceeds a limit fails the whole listing, so no child is ever omitted silently.", .primitive = listDirectory },
+    .{ .name = "mkdir", .effect = "root path --", .doc = "Create one directory, which must not exist yet, beneath an existing parent. `mkdir` does not create missing parents. An existing entry of any kind fails with `` `io `` and reason `` `already-exists ``.", .primitive = mkdir },
+    .{ .name = "copy", .effect = "source-root source-path destination-root destination-path --", .doc = "Copy a regular file to a destination entry that does not exist yet. A final link at the source is followed within the source root, and the two roots may differ. The copy is staged and then published atomically, and it never replaces an existing entry. An existing destination of any kind fails with `` `io `` and reason `` `already-exists ``. A source that is not a regular file fails with `` `io `` and reason `` `not-regular `` or `` `is-directory ``. The copy keeps the source file's permissions.", .primitive = copy },
+    .{ .name = "rename", .effect = "root source-path destination-path --", .doc = "Rename an entry within one root, without replacing an existing entry. The source may be a regular file, a symlink, or a directory, and it is not followed. An existing destination fails with `` `io `` and reason `` `already-exists ``. A destination on another device fails with `` `io `` and reason `` `cross-device ``; `rename` does not fall back to a copy.", .primitive = rename },
     .{ .name = "remove-file", .effect = "root path --", .doc = "Remove one non-directory entry, including a symlink itself, without following it. A directory fails with `` `io `` and reason `` `is-directory ``.", .primitive = removeFile },
     .{ .name = "remove-dir", .effect = "root path --", .doc = "Remove one empty directory without following a final link. A nonempty directory fails with `` `io `` and reason `` `not-empty ``; a file or symlink fails with `` `io `` and reason `` `not-directory ``.", .primitive = removeDir },
 };
@@ -481,7 +487,8 @@ fn removeDir(fiber: *Fiber) MachineError!void {
     return begin(fiber, .remove_dir);
 }
 
-/// The owned argument values, retained for error provenance until retirement.
+/// The argument values that the driver owns. The driver keeps them until
+/// retirement, so that a failure can report them in its data.
 const Inputs = struct {
     root: Value,
     path: Value,
@@ -622,8 +629,9 @@ fn begin(fiber: *Fiber, operation: Operation) MachineError!void {
     fiber.adoptDriver(driver);
 }
 
-/// Interned spellings a failure or result needs, resolved before the driver
-/// exists so later steps never allocate for a name.
+/// The interned names that a failure or a result needs. They are interned
+/// before the driver is created, so that later steps never allocate for a
+/// name.
 const Symbols = struct {
     operation: u32,
     kind: u32,
@@ -696,7 +704,8 @@ const Listed = struct {
     name: []u8,
     kind: fsport.EntryKind,
 
-    /// Names are valid UTF-8, so byte order is Unicode scalar order.
+    /// Whether `left` sorts before `right`. Names are valid UTF-8, so byte
+    /// order is the same as Unicode scalar order.
     fn lessThan(left: *const Listed, right: *const Listed) bool {
         return std.mem.order(u8, left.name, right.name) == .lt;
     }
@@ -730,8 +739,9 @@ const Driver = struct {
     admission: fsport.Admission = .{},
     resolved: ?fsport.Resolved = null,
     second: ?fsport.Resolved = null,
-    /// Listing storage handed from a build state to the value-release
-    /// retirement steps, freed after every built value is released.
+    /// The listing entries that the build state passes to the retirement
+    /// steps that release values. They are freed after every built value has
+    /// been released.
     pending_entries: ?EntryList = null,
     state: State,
 
@@ -806,14 +816,17 @@ const Driver = struct {
         commit: fsport.StagedFile,
         copy: Copy,
         complete,
-        /// Retirement-only: free listing entries one per step.
+        /// A state used only during retirement: frees the listing entries, one
+        /// per step.
         cleanup_entries: struct { entries: EntryList, iterator: EntryList.Iterator },
-        /// Retirement-only: release built values one per step.
+        /// A state used only during retirement: releases the built values, one
+        /// per step.
         cleanup_values: struct { values: []Value, built: usize, index: usize },
         cleanup_done,
     };
 
-    /// Polls while its operation runs; its cleanup must finish under cancellation.
+    /// The driver handles its own cancellation: it polls while its operation
+    /// runs, and its cleanup must finish even after the fiber is cancelled.
     pub const cancellation: machine.DriverCancellation = .own;
 
     pub fn advance(fiber: *Fiber, self: *Driver) MachineError!machine.WorkProgress {
@@ -947,8 +960,9 @@ const Driver = struct {
         }
     }
 
-    /// Grammar, root lookup, and quota checks happen before any
-    /// host object is opened.
+    /// Checks the path grammar and the transfer limit, waits for an operation
+    /// slot, and acquires the root. All of these steps happen before any host
+    /// object is opened.
     fn authorize(self: *Driver, fiber: *Fiber) MachineError!driver_completion.Progress {
         if (self.operation == .open_dir) {
             const dir = switch (fsport.openHostDirectory(self.access, self.path.?)) {
@@ -968,9 +982,10 @@ const Driver = struct {
         if (self.payload) |*payload| {
             if (payload.slice().len > self.limits.max_transfer_bytes) return self.fail(fiber, .limit);
         }
-        // Queued work holds no root lease, so waiting never delays a
-        // directory's closure. Re-entry after the wake repeats the checks
-        // above, which are pure.
+        // A queued operation does not hold its root yet, so its wait never
+        // delays the closing of a directory. After the wake, the driver runs
+        // this function again and repeats the checks above, which have no
+        // side effects.
         switch (self.admission.poll(self.access)) {
             .admitted => {},
             .queued => |source| {
@@ -989,9 +1004,10 @@ const Driver = struct {
             self.state = .act;
             return .yielded;
         }
-        // Built into a local first: writing `try` straight into the union
-        // could tag the state before the payload exists, and retirement would
-        // then retire a resolver that was never constructed.
+        // The resolver is built in a local first. If the `try` wrote straight
+        // into the union, the state could be tagged before the payload
+        // exists, and retirement would then retire a resolver that was never
+        // constructed.
         var resolver = fsport.Resolver.init(
             self.allocator,
             self.io,
@@ -1136,8 +1152,10 @@ const Driver = struct {
             .file => |file| file,
             .failed => |reason| return self.fail(fiber, reason),
         };
-        // Contention can last as long as another holder wants, and that
-        // holder may need a slot of its own before it releases the lock.
+        // The wait for a contended lock lasts as long as the other holder
+        // keeps the lock, and that holder may need an operation slot before
+        // it releases the lock. Therefore this driver releases its slot
+        // before it waits.
         self.admission.release();
         self.state = .{ .waiting_lock = file };
         return .yielded;
@@ -1149,8 +1167,9 @@ const Driver = struct {
             return .yielded;
         }
         const scope = fiber.scheduling().scope;
-        // Adoption consumes the descriptor even on failure. Retirement cannot
-        // close it again once the resource factory owns it.
+        // `adoptLock` takes ownership of the descriptor even when it fails.
+        // The state is set to complete first, so that retirement does not
+        // close the descriptor a second time.
         self.state = .complete;
         const result = fsport.adoptLock(self.access, scope, file) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1161,9 +1180,10 @@ const Driver = struct {
 
     // -- reads --------------------------------------------------------------
 
-    /// `open-reader`: the file is opened as `read-bytes` opens it, but is
-    /// adopted by the calling scope as a resource whose endpoint is the
-    /// result. There is no size limit: the stream is read a chunk at a time.
+    /// Opens the file for `open-reader`. The file is opened as `read-bytes`
+    /// opens it, but the calling task scope adopts it as a resource, and the
+    /// result is that resource's endpoint. There is no size limit, because the
+    /// stream is read one chunk at a time.
     fn openReaderEndpoint(self: *Driver, fiber: *Fiber) MachineError!driver_completion.Progress {
         const entry = switch (self.resolved.?) {
             .directory => return self.fail(fiber, .is_directory),
@@ -1181,7 +1201,8 @@ const Driver = struct {
             .regular => {},
         }
         const scope = fiber.scheduling().scope;
-        // Adoption consumes the descriptor on either outcome.
+        // `adoptReader` takes ownership of the descriptor whether it succeeds
+        // or fails, so the state is set to complete first.
         self.state = .complete;
         const result = directory.adoptReader(self.access, scope, file) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1359,8 +1380,8 @@ const Driver = struct {
         return .yielded;
     }
 
-    /// Ordering draws on the fiber's budget; only the completed cursor yields
-    /// the sorted pointers.
+    /// Sorts the listed entries, charging the fiber's work budget. The sorted
+    /// pointers are available only after the sort cursor has completed.
     fn orderEntries(self: *Driver, fiber: *Fiber, ordering: *Ordering) MachineError!driver_completion.Progress {
         if (ordering.orderer.advance(fiber.workBudget()) == .pending) return .stepped;
         const values = try self.allocator.alloc(Value, ordering.entries.count);
@@ -1430,8 +1451,9 @@ const Driver = struct {
         };
     }
 
-    /// The listing retains its element dictionaries, so the construction
-    /// inputs release one per step before the result is published.
+    /// Releases the values used to build the listing, one per step, before
+    /// the result is published. The listing holds its own references to its
+    /// element dictionaries, so these values are no longer needed.
     fn releaseEntries(self: *Driver, fiber: *Fiber, release: *Release) MachineError!driver_completion.Progress {
         const work = fiber.workBudget();
         while (release.index != release.built and work.spend()) {
@@ -1443,8 +1465,8 @@ const Driver = struct {
         self.allocator.free(release.sorted);
         const result = release.result;
         const entries = release.entries;
-        // Entry names use the same bounded cleanup cursor before completion
-        // and after abandoned execution; nothing else remains to build.
+        // The same bounded cleanup states free the entry names, whether the
+        // listing completed or was abandoned. Nothing else remains to build.
         self.state = .{ .cleanup_entries = .{ .entries = entries, .iterator = entries.iterator() } };
         return .{ .output = result };
     }
@@ -1549,8 +1571,8 @@ const Driver = struct {
             error.FileNotFound => null,
             else => return self.fail(fiber, fsport.reasonForError(err)),
         };
-        // A replaced file keeps its permissions through the exchange; a
-        // created one gets the host default.
+        // A replaced file keeps its permissions through the exchange, and a
+        // created file receives the host default.
         const permissions: std.Io.File.Permissions = switch (mode) {
             .create => if (existing != null) return self.fail(fiber, .already_exists) else .default_file,
             .replace, .publish => permissions: {
@@ -1595,11 +1617,12 @@ const Driver = struct {
         return .yielded;
     }
 
-    /// Publication is its own step so cancellation is observed after the
-    /// last write and before the one commit syscall.
+    /// Commits the staged file. Publication is a separate step, so that the
+    /// driver checks for cancellation after the last write and before the
+    /// single commit system call.
     fn commitStep(self: *Driver, fiber: *Fiber, staged: *fsport.StagedFile) MachineError!driver_completion.Progress {
-        // A copy publishes into its destination entry; every other staged
-        // word publishes into the primary one.
+        // A copy publishes into its destination entry, and every other staged
+        // word publishes into its primary entry.
         const entry = if (self.operation == .copy) self.second.?.entry else self.resolved.?.entry;
         const failed: ?fsport.Reason = switch (self.operation) {
             .replace_bytes, .replace_text => staged.commitExchange(entry.name),
@@ -1607,9 +1630,10 @@ const Driver = struct {
             else => staged.commitNoReplace(entry.name),
         };
         if (failed) |reason| return self.fail(fiber, reason);
-        // After an exchange the displaced original sits under the staging
-        // name; the mutation has committed either way, so disposal failure is
-        // not reported as operation failure.
+        // After an exchange, the displaced original file has the staging
+        // name. The mutation has committed in either case, so a failure to
+        // dispose of the original is not reported as a failure of the
+        // operation.
         if (staged.displaced) staged.dispose();
         self.state = .complete;
         return .completed;
@@ -1643,7 +1667,7 @@ const Driver = struct {
             file.close(self.io);
             return err;
         };
-        // The copy carries the source file's permissions, as `cp` does.
+        // The copy receives the source file's permissions, as `cp` does.
         const staged = switch (fsport.StagedFile.create(self.io, destination.parent.dir, source_info.permissions)) {
             .failed => |reason| {
                 file.close(self.io);
@@ -1673,7 +1697,8 @@ const Driver = struct {
             self.state = .{ .commit = staged };
             return .yielded;
         }
-        // One transfer chunk per step, charged a unit per byte.
+        // Each step copies at most one transfer chunk, and it charges one unit
+        // of work per byte.
         const end = copying.offset + fiber.workBudget().take(@min(fsport.transfer_quantum, copying.size - copying.offset));
         if (end == copying.offset) return .yielded;
         const chunk = copying.buffer[0 .. end - copying.offset];
@@ -1688,9 +1713,10 @@ const Driver = struct {
 
     // -- retirement ---------------------------------------------------------
 
-    /// Terminal cleanup, one bounded step per call. Handles close, an
-    /// unpublished staging entry is unlinked, listing storage is freed one
-    /// entry per step, and the quota slot is released last.
+    /// Performs one bounded step of the driver's final cleanup per call. The
+    /// cleanup closes handles, unlinks a staging entry that was not published,
+    /// frees the listing storage one entry per step, and releases the
+    /// operation slot last.
     pub fn advanceRetirement(
         releases: *heap.ReleaseDomain,
         allocator: std.mem.Allocator,

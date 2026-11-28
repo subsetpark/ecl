@@ -1,13 +1,14 @@
-//! Shared behavioral test helpers for M5 kernel families.
+//! Shared behavioral test helpers for the kernel families.
 //!
 //! Every case here builds and tears down a whole session, so these helpers
-//! run on the traceless `test_heap.SessionHeap` — leaks still fail, without
-//! an allocation site. That is safe only because these helpers pass nothing
-//! but source strings to the session. A helper added here that hands the
-//! session a host-built value (define, pushOwned) would free across
-//! allocators; put such a test in `definition_test` or `module_test`, which
-//! stay on `std.testing.allocator`. See `test_heap.zig` for the full policy
-//! and for which suite each kind of memory assertion belongs in.
+//! run on the traceless `test_heap.SessionHeap`. A leak still fails the test,
+//! but the failure reports no allocation site. This is safe only because these
+//! helpers pass nothing but source strings to the session. A helper that gave
+//! the session a value built by the host (through `define` or `pushOwned`)
+//! would free that value with a different allocator than the one that
+//! allocated it. Put such a test in `definition_test` or `module_test`, which
+//! use `std.testing.allocator`. `test_heap.zig` states the full policy and
+//! which suite each kind of memory assertion belongs in.
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
 const value = @import("../value.zig");
@@ -18,9 +19,10 @@ const intern = @import("../intern.zig");
 const printer = @import("../print.zig");
 const test_heap = @import("test_heap.zig");
 
-/// Strings and comparisons stay on the tracing allocator: the volume is small
-/// and an allocation site is worth having. Only the per-case session, which
-/// replays the whole prelude bootstrap, moves to the traceless heap.
+/// Strings and comparisons use the tracing allocator, because they allocate
+/// little and an allocation site is useful when one leaks. Only the per-case
+/// session, which runs the whole prelude bootstrap again, uses the traceless
+/// heap.
 const allocator = std.testing.allocator;
 
 pub const StackCase = struct {
@@ -192,8 +194,8 @@ fn stringBytes(item: value.Value) ![]u8 {
     return result.toOwnedSlice(allocator);
 }
 
-/// `text` repeated `count` times, at compile time: the array-repetition
-/// operator's job for literals of more than one byte.
+/// Returns `text` repeated `count` times, computed at compile time. This does
+/// the job of the array-repetition operator for literals longer than one byte.
 pub inline fn repeated(comptime text: []const u8, comptime count: usize) *const [text.len * count]u8 {
     comptime {
         @setEvalBranchQuota(count * 2 + 1000);

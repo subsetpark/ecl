@@ -360,8 +360,9 @@ test "native: media pipeline drains output and diagnostics concurrently under pr
 test "native: input finish preserves an accepted writer through its final byte" {
     // Repeat root readiness handoffs while the other pool workers are idle.
     // A root completion must not compete with their queue notifications.
-    // The loop body refers to what it set earlier in the same body, which binding
-    // cannot resolve before the body runs, so it looks each one up explicitly.
+    // The loop body refers to names that it set earlier in the same body. Those
+    // names cannot resolve before the body runs, so the body looks each one up
+    // explicitly.
     for ([_]u32{ 1, 8 }) |workers| try expectPortProgram(workers, 4, "0 (dup 32 <) (portprobe.reset " ++
         "portprobe.factory [] port.open `p set `p execute portprobe.echo [] port.begin `x set " ++
         "`x execute portprobe.input port.endpoint `w set `x execute portprobe.output port.endpoint `r set " ++
@@ -595,8 +596,9 @@ test "native: Session shutdown joins active controllers before releasing images"
             defer runtime.deinit();
             try expectOk(&runtime, "portprobe.counter [] port.open (portprobe.counter-block 1 port.call) cons @spawn pop 1 portprobe.await-blocked");
         }
-        // A second Session pins the same fixture image solely to observe the
-        // first Session's completed cleanup through an ordinary native word.
+        // A second Session holds the same fixture image only so that it can
+        // check, through an ordinary native word, that the first Session's
+        // cleanup completed.
         try expectOk(&observer, "portprobe.cleaned");
         try std.testing.expectEqual(@as(i64, 1), observer.stackItems()[0].int);
     }
@@ -1363,9 +1365,9 @@ test "native: only exact completion mutates the operand stack" {
 
 test "native: the static transport publishes a linked descriptor through the same path" {
     var host = heap.HostOwner.init(std.testing.allocator);
-    // Until the Owner exists, each object releases itself if a later
-    // creation fails, newest first; from then on the block below owns the
-    // whole teardown, whose order the Owner's closing dictates.
+    // Until the Owner exists, each object releases itself if a later creation
+    // fails, newest first. After the Owner exists, the block below owns the
+    // whole teardown, in the order that closing the Owner requires.
     var torn_down_together = false;
     var environment = try env.Env.init(&host);
     errdefer if (!torn_down_together) environment.deinit();
@@ -1379,8 +1381,8 @@ test "native: the static transport publishes a linked descriptor through the sam
     defer {
         const closing = owner.closeCalls();
         registry.deinit();
-        // Images retire as deferred work, so this drain must finish before
-        // the Env frees the scopes they refer to.
+        // Images are retired as deferred work, so this drain must finish
+        // before the Env frees the root records that the images refer to.
         host.cleanup().drain();
         environment.deinit();
         const settled = closing.settle();
@@ -1452,8 +1454,9 @@ test "native: cooperative slices let another unit progress at one worker" {
         .ecl_path = native_fixture.directory,
     }), .{ .worker_pool = 1 }, .evaluate);
     defer runtime.deinit();
-    // Measure interleaved execution after module loading; a cold await-any
-    // lookup can otherwise let the native task finish before observing it.
+    // Measure interleaved execution after module loading. Otherwise the first
+    // lookup of await-any can let the native task finish before await-any
+    // starts waiting on it.
     try expectOk(&runtime, "`task (await await-any) import 0 sample.increment pop");
     try expectOk(
         &runtime,
@@ -1532,7 +1535,7 @@ test "native: call scratch survives yields and is released when the call ends" {
         .native_instances = &.{.{ .name = "sample", .memory_limit = 1 << 20 }},
     }), .{ .worker_pool = 1 }, .evaluate);
     defer runtime.deinit();
-    // Long enough that reading and building each span many turns.
+    // Long enough that reading and building each take many turns.
     try expectOk(&runtime, "\"héllo wörld ✓ \" 60000 take dup sample.scratch-reverse swap reverse match?");
     try expectOk(&runtime, "\"\" sample.scratch-reverse \"\" match?");
     try expectOk(&runtime, "1048576 sample.scratch-grant 1048577 sample.scratch-grant 1048576 sample.scratch-grant");
@@ -1722,9 +1725,10 @@ test "native: message builders preserve nested scalars and capability identity" 
 }
 
 test "native: a NaN float is rejected at every native boundary" {
-    // ECL has no NaN value. A native call's scalar or bulk float and a port
-    // message's float are the only ways outside bits become floats, and each
-    // rejects a NaN as invalid, exactly as it rejects a non-scalar codepoint.
+    // ECL has no NaN value. A native call's scalar or bulk float, and a port
+    // message's float, are the only ways for outside bits to become floats.
+    // Each of them rejects a NaN as invalid, exactly as it rejects a codepoint
+    // that is not a Unicode scalar.
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
     var diagnostics = std.Io.Writer.Allocating.init(std.testing.allocator);
@@ -3077,7 +3081,8 @@ test "native: instance work quanta preserve bounds across callback and construct
             "resource port.close instanceprobe.work-retired {d} = {{kind user msg \"resource retirement grant\"}} assert", .{ amount, amount, amount, amount });
         defer std.testing.allocator.free(source);
         try expectOk(&runtime, source);
-        // Construction must progress even after the callback spends its grant.
+        // Construction must progress even after the callback spends its
+        // budget.
         try expectOk(&runtime, "instanceprobe.cooperative [] port.open dup instanceprobe.seal 0 port.call 42 = {kind user msg \"one-credit finalizer progress\"} assert port.close");
     }
 }

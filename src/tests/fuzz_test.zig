@@ -22,8 +22,8 @@ fn fuzzMovedRenderCursor(_: void, smith: *std.testing.Smith) !void {
     const number = smith.value(i64);
     var cursor = try print.RenderCursor.init(std.testing.allocator, .{ .int = number });
     var moved = cursor;
-    // SAFETY: `moved` owns the cursor's action stack now; the copied-from
-    // local is never observed or deinitialized again.
+    // SAFETY: `moved` now owns the cursor's action stack, and the local that
+    // was copied from is never read or deinitialized again.
     cursor = undefined;
     defer moved.deinit();
 
@@ -102,8 +102,8 @@ test "fuzz: formatter is idempotent for every accepted source" {
             "# comment\n(foo [bar] {baz})",
             "\"raw\n  string\" \\space",
             "(value -- value : \"documentation\") (dup) `same def",
-            // The `### module` header path: bare, commented, and with a stale header
-            // the formatter must rewrite from the registration itself.
+            // The `### module` header cases: no header, a comment, and a stale
+            // header that the formatter must rewrite from the registration.
             "((1) `x def) `stats @defm",
             "# counter\n((1 +) `tick def) `counter @defm",
             "### module wrong\n# attached\n((1) `x def) `stats @defm",
@@ -125,8 +125,9 @@ fn isSizeField(comptime name: []const u8) bool {
     return std.mem.eql(u8, name, "size") or std.mem.endsWith(u8, name, "_size");
 }
 
-/// Keep malformed-record coverage closed over the ABI record definitions:
-/// every present and future integer size field is discovered from type info.
+/// Varies every integer size field of an ABI record. The fields are found from
+/// type info, so the malformed-record coverage includes every present and
+/// future size field.
 fn varyWireSizes(smith: *std.testing.Smith, record: anytype) void {
     const Pointer = @TypeOf(record);
     const T = @typeInfo(Pointer).pointer.child;
@@ -220,16 +221,17 @@ test "fuzz: native descriptor metadata never escapes validation" {
 }
 
 const over_limit_edit: [line_editor.max_line_bytes + 1]u8 = @splat('x');
-/// Byte length of the scalar starting at `index`, or one byte when the
-/// sequence there is malformed or truncated.
+/// Returns the byte length of the scalar that starts at `index`, or one when
+/// the sequence there is malformed or truncated.
 fn modelScalarAt(bytes: []const u8, index: usize) usize {
     if (index == bytes.len) return 0;
     const declared = std.unicode.utf8ByteSequenceLength(bytes[index]) catch return 1;
     return if (modelDecodable(bytes, index, declared)) declared else 1;
 }
 
-/// Byte length of the scalar ending at `index`, found by trying every length
-/// that could end there. At most one can decode, so the two directions agree.
+/// Returns the byte length of the scalar that ends at `index`. The function
+/// tries every length that could end there. At most one length can decode, so
+/// this function and `modelScalarAt` agree.
 fn modelScalarBefore(bytes: []const u8, index: usize) usize {
     if (index == 0) return 0;
     var length: usize = 1;
@@ -246,8 +248,9 @@ fn modelDecodable(bytes: []const u8, index: usize, length: usize) bool {
     return true;
 }
 
-/// The position a cursor must occupy after landing at `position`: never
-/// inside a scalar, because a splice can form one across either seam.
+/// Returns the position a cursor must occupy after it moves to `position`. The
+/// result is never inside a scalar, because a splice can form a scalar across
+/// either edge of the splice.
 fn modelAligned(bytes: []const u8, position: usize) usize {
     var back: usize = 1;
     while (back != 4 and back <= position) : (back += 1) {
@@ -361,8 +364,9 @@ fn expectEditInvariant(buffer: line_editor.EditBuffer, model: *const EditModel) 
         try std.testing.expect(std.unicode.utf8ValidateSlice(actual[0..cursor]));
         try std.testing.expect(std.unicode.utf8ValidateSlice(actual[cursor..]));
     }
-    // Independent of well-formedness elsewhere: a cursor never sits inside a
-    // scalar, because every mutation re-derives it from the resulting bytes.
+    // Whether or not the rest of the line is well-formed, the cursor is never
+    // inside a scalar, because every mutation computes the cursor again from
+    // the resulting bytes.
     try std.testing.expectEqual(cursor, modelAligned(actual, cursor));
 }
 
@@ -388,9 +392,9 @@ fn modelDisplay(out: *std.ArrayList(u8), bytes: []const u8) !void {
     }
 }
 
-/// The window the console must select, derived independently. Both walks
-/// start at the cursor and are bounded by the row budget and by one scalar
-/// per cell.
+/// Returns the window that the console must select, computed independently of
+/// the console. Both scans start at the cursor, and each is bounded by the row
+/// width and by one scalar per cell.
 fn modelWindow(
     columns: u16,
     prompt: console.Prompt,
@@ -427,11 +431,11 @@ fn modelBoundedCells(bytes: []const u8, index: usize, length: usize) usize {
     return if (bytes[index] < 0x7f) 1 else 2;
 }
 
-/// Compare the exact bytes the console writes for a redraw with an
-/// independently produced expectation. Checking that the output "looks
-/// printable" is not enough: the framing the console owns contains control
-/// bytes, so only an exact comparison can tell a legitimate erase sequence
-/// from one that came out of the buffer.
+/// Compares the exact bytes that the console writes for a redraw with an
+/// expectation produced independently. A check that the output "looks
+/// printable" is not enough, because the console's own framing contains
+/// control bytes. Only an exact comparison can distinguish a legitimate erase
+/// sequence from one that came out of the buffer.
 fn expectRedraw(
     columns: u16,
     prompt: console.Prompt,
@@ -448,10 +452,10 @@ fn expectRedraw(
     try expected.appendSlice(std.testing.allocator, prompt.text());
     try modelDisplay(&expected, window.before);
 
-    // Sized from the expectation and one byte larger, so writing more than
+    // The buffer is one byte larger than the expectation, so writing more than
     // expected overflows and fails rather than being skipped. A fixed buffer
-    // with a `catch return` would pass silently on exactly the wide rows this
-    // campaign exists to cover.
+    // with a `catch return` would pass silently on exactly the wide rows that
+    // this fuzz campaign exists to cover.
     const rendered = try std.testing.allocator.alloc(u8, expected.items.len + 1);
     defer std.testing.allocator.free(rendered);
     var writer = std.Io.Writer.fixed(rendered);
@@ -460,9 +464,9 @@ fn expectRedraw(
     try sink.redraw(@fromBackingInt(@intCast(columns)), prompt, view);
     try std.testing.expectEqualSlices(u8, expected.items, writer.buffered());
 
-    // Whatever was selected fits the row it was planned for, so the redraw
-    // cannot wrap and put the rewritten prefix on another line. A row with no
-    // space beyond the prompt shows nothing at all rather than overflowing.
+    // The selected window fits the row it was chosen for, so the redraw cannot
+    // wrap and put the rewritten prefix on another line. A row with no space
+    // beyond the prompt shows nothing rather than overflowing.
     const shown = console.boundedCells(window.before) + console.boundedCells(window.after);
     if (columns <= prompt.text().len + 1)
         try std.testing.expectEqual(@as(usize, 0), shown)
@@ -557,8 +561,9 @@ fn fuzzEditActions(_: void, smith: *std.testing.Smith) !void {
             },
             14 => {
                 // A replacement that aliases the storage it rewrites. The
-                // splice has to own it before touching the buffer, or an
-                // interior cursor makes the copy overlap itself.
+                // splice must copy the replacement before it changes the
+                // buffer. Otherwise a cursor in the middle of the line makes
+                // the copy overlap itself.
                 const aliased = buffer.bytes();
                 try buffer.insert(aliased);
                 const copy = try std.testing.allocator.dupe(u8, model.bytes.items);
@@ -615,9 +620,9 @@ test "fuzz: editor action traces preserve scalar boundaries and ownership" {
     } });
 }
 
-/// A pending submission must accumulate exactly the lines appended to it, keep
-/// its lexical state describing those bytes, and survive a caller appending a
-/// line borrowed from the submission's own source.
+/// Checks that a pending submission holds exactly the lines appended to it,
+/// that its lexical state describes those bytes, and that it stays correct
+/// when a caller appends a line that points into the submission's own source.
 fn fuzzPendingSubmission(_: void, smith: *std.testing.Smith) !void {
     var pending = try reader.PendingSubmission.init(std.testing.allocator);
     defer pending.deinit();
@@ -636,9 +641,9 @@ fn fuzzPendingSubmission(_: void, smith: *std.testing.Smith) !void {
                 try appendBoth(pending, &expected, &joined, &lines, line);
             },
             1 => {
-                // A line borrowed from the submission's own storage. Growing
-                // the submission can move that storage, so the append has to
-                // own its input before it grows.
+                // A line that points into the submission's own storage.
+                // Growing the submission can move that storage, so the append
+                // must copy its input before it grows.
                 const borrowed = pending.source();
                 try appendBoth(pending, &expected, &joined, &lines, borrowed);
             },
@@ -654,8 +659,8 @@ fn fuzzPendingSubmission(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expectEqual(expected.items.len == 0, pending.isEmpty());
 
         // Scanning the same source in one pass must reach the same state as
-        // scanning it a line at a time, which is the whole claim the
-        // incremental checkpoint makes.
+        // scanning it one line at a time. That equality is the whole claim of
+        // the incremental checkpoint.
         var single = try reader.PendingSubmission.init(std.testing.allocator);
         defer single.deinit();
         if (lines != 0) try single.appendLine(joined.items);
@@ -663,7 +668,7 @@ fn fuzzPendingSubmission(_: void, smith: *std.testing.Smith) !void {
         var probe: [64]u8 = undefined;
         const prefix = probe[0..smith.slice(&probe)];
         try std.testing.expectEqual(pending.contextAfter(prefix), single.contextAfter(prefix));
-        // Asking observes without mutating.
+        // The query does not change the submission.
         try std.testing.expectEqualSlices(u8, expected.items, pending.source());
     }
 }

@@ -1,4 +1,5 @@
-//! Inert declaration inspection shares the reader's discovery rule.
+//! Inspection of the declarations in ECL source, without evaluating the
+//! source. The inspection uses the same discovery rule as the reader.
 const env = @import("../env.zig");
 const heap = @import("../heap.zig");
 const list = @import("../list.zig");
@@ -16,7 +17,7 @@ pub const doc =
 pub const words = [_]env.BuiltinWord{.{
     .name = "declarations",
     .effect = "quotation -- list",
-    .doc = "Inspect parsed source without executing it. Return the symbols immediately preceding top-level `@defm` words, in source order. Preserve duplicate names and report literal spellings without validating namespace or export policy. Ignore computed names and declarations inside quotations, lists, dictionaries, strings, or comments.",
+    .doc = "Inspect parsed source without executing it, and return the symbols that immediately precede top-level `@defm` words, in source order. Duplicate names are kept, and each name is reported as it is spelled, without checking the namespace or export rules. Computed names, and declarations inside quotations, lists, dictionaries, strings, or comments, are ignored.",
     .primitive = declarations,
 }};
 
@@ -32,7 +33,7 @@ const DeclarationsDriver = struct {
     scan: reader.DeclarationScan = .{},
     index: usize = 0,
     count: usize = 0,
-    // The counting pass fixes the allocation size before materialization.
+    // The counting pass determines the allocation size before materialization.
     output: ?heap.Owned(heap.OwnedValueBuffer) = null,
 
     pub fn advance(fiber: *machine.Fiber, self: *DeclarationsDriver) machine.MachineError!machine.WorkProgress {

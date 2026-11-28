@@ -1,25 +1,28 @@
-//! Build-time conventions for checked-in ECL sources.
+//! A build-time check of two conventions for checked-in ECL sources.
 //!
-//! Two rules, both about text the repository treats as a contract rather than
-//! as implementation detail. Neither is expressible in the type system, and
-//! neither belongs in a runtime test: the first is about a documented artifact
-//! format, the second about a source spelling that has no observable behavior
-//! of its own.
+//! Both rules concern text that the repository treats as a contract instead of
+//! as an implementation detail. The type system cannot express either rule,
+//! and neither belongs in a runtime test. The first rule concerns a documented
+//! output format, and the second concerns a source spelling that has no
+//! observable behavior of its own.
 //!
-//! Both walk directories rather than lists, so a new module or fixture cannot
-//! evade them.
+//! Both checks walk directories instead of fixed lists, so a new module or
+//! fixture cannot escape them.
 const std = @import("std");
 const ecl = @import("ecl-internal");
 
-/// Every checked-in ECL source, wherever it lives, is canonically formatted.
+/// The directories whose ECL sources must all be canonically formatted. Every
+/// checked-in ECL source lies under one of them.
 const format_roots = [_][]const u8{ "src", "test", "apps" };
 
-/// The parser fixture is deliberately invalid input, so it has no canonical
-/// form and the formatter is expected to reject it.
+/// The sources exempt from the formatting check. The parser fixture is
+/// deliberately invalid input, so it has no canonical form, and the formatter
+/// is expected to reject it.
 const format_exempt = [_][]const u8{"acceptance/load-parse-error.ecl"};
 
-/// Maintained library and application module sources end in `@defm`.
-/// Application entry scripts live outside these module directories.
+/// The directories whose module sources must end in `@defm`: the maintained
+/// library and application modules. Application entry scripts are outside
+/// these directories.
 const module_roots = [_][]const u8{ "src/stdlib", "apps/pkg/src" };
 
 const registration_word = "@defm";
@@ -31,9 +34,10 @@ pub fn main(init: std.process.Init) !void {
     if (failed) return error.EclSourceCheckFailed;
 }
 
-/// `ecl fmt` output is a documented artifact contract, so a checked-in source
-/// that is not already its own formatter output is a defect: the next person to
-/// run the formatter gets an unrelated diff.
+/// Checks that every checked-in source is already in canonical form, and
+/// returns whether any check failed. The output of `ecl fmt` is a documented
+/// contract, so a checked-in source that differs from its formatter output is a
+/// defect: the next person to run the formatter would get an unrelated diff.
 fn checkFormatting(init: std.process.Init) !bool {
     var failed = false;
     var checked: usize = 0;
@@ -77,15 +81,15 @@ fn checkFormatting(init: std.process.Init) !bool {
     return failed;
 }
 
-/// A standard module's terminal form must use the single `@defm` form.
-/// The two are observably equivalent, so nothing at runtime can hold this rule;
-/// what it buys is one spelling for one thing across the checked-in corpus, and
-/// a navigable `### module` header, which the formatter synthesizes only for the
-/// combined form.
+/// Checks that every standard module ends with the single `@defm` form, and
+/// returns whether any check failed. The rule makes the registration the last
+/// form of every module source, and it gives each module a `### module`
+/// navigation header, which the formatter creates only for the fixed
+/// `(body) 'name @defm` shape.
 ///
-/// The check reads the real parser's top-level forms rather than matching
-/// bytes. A suffix match would accept a bare body followed by a `# @defm`
-/// comment, or a multiline string whose last line happens to end that way.
+/// The check reads the parser's top-level forms instead of matching bytes. A
+/// suffix match would accept a bare body followed by a `# @defm` comment, or a
+/// multiline string whose last line happens to end the same way.
 fn checkModuleRegistration(init: std.process.Init) !bool {
     var failed = false;
     var checked: usize = 0;
@@ -128,9 +132,9 @@ fn checkModuleRegistration(init: std.process.Init) !bool {
     return failed;
 }
 
-/// The spelling of the source's last top-level form when that form is a word,
-/// and null for anything else — including a source the reader rejects, which is
-/// itself a failure for a module.
+/// Returns the spelling of the source's last top-level form when that form is
+/// a word, and null otherwise. It also returns null for a source that the
+/// reader rejects, which is itself a failure for a module.
 fn terminalWord(
     init: std.process.Init,
     root: []const u8,

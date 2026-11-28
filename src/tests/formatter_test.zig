@@ -58,8 +58,9 @@ fn expectParseEquivalent(source: []const u8) !void {
 }
 
 test "formatter keeps a module annotation with its registration" {
-    // The annotation claims the registration's header and stands on its own
-    // line above the operands; the operands after it claim no second header.
+    // The annotation belongs under the registration's header, and it stays on
+    // its own line above the operands. The operands after it do not get a
+    // second header.
     const annotated = "(: \"Doc.\") ((1) `x def) `stats @defm\n";
     try expectFormat(
         annotated,
@@ -76,8 +77,9 @@ test "formatter keeps a module annotation with its registration" {
 }
 
 test "formatter leaves a non-documentation list before a module registration as data" {
-    // `@defm` reads only `(: "text")` as documentation, so a stack-effect
-    // annotation with a docstring is caller data whose string must survive.
+    // `@defm` reads only `(: "text")` as documentation. Therefore a stack-effect
+    // annotation with a docstring is ordinary data, and the formatter must
+    // keep its string unchanged.
     try expectParseEquivalent("(x -- y : \"a\\n  b\") () `m @defm\n");
 }
 
@@ -345,7 +347,8 @@ test "formatter reflows only structurally recognized documentation" {
         "`square-doc def\n";
     try expectFormat(square_source, square_expected);
 
-    // A nested effect is a slot, so the annotation stays recognized.
+    // A nested effect may appear as one element of an effect, so the formatter
+    // still recognizes the annotation.
     const nested_source =
         "(list (a -- bool) (then: -- ...) -- bool : \"This documentation contains enough ordinary prose to " ++
         "exceed the configured width beside its nested quotation effects.\")\n" ++
@@ -505,20 +508,22 @@ test "formatter handles the reader's maximum nesting without host recursion" {
 }
 
 test "formatter synthesizes and normalizes module navigation headers" {
-    // A registration earns a header on the same terms a definition does, and
-    // the body keeps the definition headers it already earns inside.
+    // A registration gets a header under the same rules as a definition, and
+    // the body keeps the definition headers that its own definitions get.
     const registration = "((1) `x def) `stats @defm\n";
     const headed = "### module stats\n(\n ### def x\n (1) `x def) `stats @defm\n";
     try expectFormat(registration, headed);
-    // A stale header is rewritten from the registration itself, never trusted.
+    // The formatter does not trust a stale header. It rewrites the header from
+    // the registration itself.
     try expectFormat("### module wrong\n" ++ registration, headed);
     // An attached comment stays below the header exactly as it does for a
     // definition.
     const commented = "# a counter\n((1 +) `tick def) `counter @defm\n";
     try expectFormat(commented, "### module counter\n# a counter\n(\n ### def tick\n (1 +) `tick def) `counter @defm\n");
     // A body built with `cat` is ordinary composition rather than a
-    // registration, so it earns no module navigation header and formats as
-    // the independent forms the program actually evaluates.
+    // registration. Therefore it gets no module navigation header, and the
+    // formatter formats it as the independent forms that the program
+    // evaluates.
     const composed = "[1] ((1) `x def) cat `legacy @defm\n";
     try expectFormat(
         composed,
@@ -529,10 +534,10 @@ test "formatter synthesizes and normalizes module navigation headers" {
         "((1) `x def) chosen-name @defm\n",
         "(\n ### def x\n (1) `x def) chosen-name @defm\n",
     );
-    // A header is synthesized and rewritten only where a registration is
-    // recognized, so above any other expression the text stays an ordinary
-    // comment rather than becoming a navigation header the file has no
-    // definition for.
+    // The formatter creates or rewrites a header only where it recognizes a
+    // registration. Above any other expression, the text stays an ordinary
+    // comment. It does not become a navigation header for a definition that
+    // the file does not contain.
     try expectFormat(
         "### module stats\n((1) `x def) @attempt\n",
         "### module stats\n(\n ### def x\n (1) `x def) @attempt\n",

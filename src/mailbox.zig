@@ -1,13 +1,16 @@
-//! A task's mailbox: the only thing an address points to.
+//! A task's mailbox. A mailbox is the only object that an address refers to.
 //!
-//! Every task owns one mailbox, created with its cell and closed when the
-//! cell's fiber becomes terminal. An address value holds a reference to the
-//! mailbox and nothing else, so an address can travel through any mailbox
-//! without closing a reference cycle: the mailbox never points back at the
-//! cell, the cell's result, or any value that could hold an address. The
-//! mailbox is a readiness cell in the sense of `external.WaitList`: a
-//! receiver waits on `.receive`, a sender under pressure waits on `.space`,
-//! and closing wakes both, so no wait outlives the task it watches.
+//! Every task record owns one mailbox. The mailbox is created with the task
+//! record, and it is closed when the task's fiber finishes. An address value
+//! holds a reference to the mailbox and nothing else. Because the mailbox never
+//! points back at the task record, at the task's result, or at any value that
+//! could hold an address, an address can be sent through any mailbox without
+//! creating a reference cycle.
+//!
+//! The mailbox is a readiness object in the sense of `external.WaitList`. A
+//! receiver waits on `.receive`, and a sender waits on `.space` when the
+//! mailbox is full. Closing the mailbox wakes both kinds of waiter, so no wait
+//! outlives the task that it waits on.
 
 const std = @import("std");
 const value = @import("value.zig");
@@ -19,23 +22,24 @@ const dict = @import("dict.zig");
 
 const Value = value.Value;
 
-/// The readiness predicates one mailbox exposes. They are distinct keys of
-/// one wait list, so a sender and a receiver can wait on the same mailbox at
-/// once and a message or a closed mailbox wakes only the waits it satisfies.
+/// The readiness conditions of one mailbox. Each condition is a distinct key
+/// in the mailbox's one wait list. As a result, a sender and a receiver can
+/// wait on the same mailbox at the same time, and a new message or the closing
+/// of the mailbox wakes only the waits whose condition it satisfies.
 pub const Key = enum(u64) {
     receive = 0,
     space = 1,
 };
 
-/// One queued message. The runtime fills `from` with nothing; a composed
-/// caller that wants a reply puts the address to reply to in the value it
-/// sends.
+/// One queued message. The runtime does not record a sender. A caller that
+/// wants a reply puts the address to reply to in the value that it sends.
 pub const Message = struct {
     value: Value,
 };
 
-/// Queue depth. A sender parks when the ring is full, so this bounds the
-/// values a mailbox holds for a receiver that has not asked for them.
+/// The maximum number of queued messages. A sender parks when the queue is
+/// full, so this constant bounds the number of values that a mailbox holds for
+/// a receiver that has not yet asked for them.
 pub const capacity: usize = 16;
 
 pub const EnqueueResult = enum { accepted, full, closed };
@@ -43,8 +47,9 @@ pub const EnqueueResult = enum { accepted, full, closed };
 pub const Mailbox = struct {
     allocator: std.mem.Allocator,
     identity: u64,
-    /// One reference for the owning task record, one per address value, one
-    /// per registered readiness wait or source.
+    /// The reference count: one reference for the owning task record, one for
+    /// each address value, and one for each registered readiness wait or
+    /// readiness source.
     refs: std.atomic.Value(usize) = .init(1),
     mutex: std.Io.Mutex = .init,
     waits: external.WaitList(Mailbox) = .{},
@@ -64,17 +69,18 @@ pub const Mailbox = struct {
         _ = self.refs.fetchAdd(1, .monotonic);
     }
 
-    /// The final release destroys the mailbox. By then it holds no message:
-    /// a mailbox that was ever open was closed and drained by its task before
-    /// the cell released it, and an address keeps the drained shell alive.
+    /// Releases one reference, and destroys the mailbox when the last
+    /// reference is released. At that point the mailbox holds no message,
+    /// because its task closed and emptied it before the task record released
+    /// its reference. An address may keep the empty mailbox alive after that.
     pub fn release(self: *Mailbox) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         std.debug.assert(self.length == 0);
         self.allocator.destroy(self);
     }
 
-    /// Closes the mailbox: every queued value is released, and every waiting
-    /// receiver and sender wakes to observe the closed phase.
+    /// Closes the mailbox. Every queued value is released, and every waiting
+    /// receiver and sender is woken and then finds the mailbox closed.
     pub fn close(self: *Mailbox, releases: *heap.ReleaseDomain) void {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
@@ -89,7 +95,7 @@ pub const Mailbox = struct {
         self.waits.notifyLocked(self);
     }
 
-    /// Mints an address value holding one reference to this mailbox.
+    /// Creates an address value that holds one reference to this mailbox.
     pub fn createAddress(self: *Mailbox, allocator: std.mem.Allocator) error{OutOfMemory}!Value {
         self.retain();
         errdefer self.release();
@@ -100,13 +106,14 @@ pub const Mailbox = struct {
         self.release();
     }
 
-    /// The mailbox an address value points to.
+    /// Returns the mailbox that an address value refers to.
     pub fn fromAddress(address: Value) *Mailbox {
         return @ptrCast(@alignCast(heap.addressTarget(address.address)));
     }
 
-    /// Queues a message the caller owns. Ownership moves only on `accepted`;
-    /// a full or closed mailbox leaves it with the caller.
+    /// Queues a message that the caller owns. The mailbox takes ownership of the
+    /// message only when the result is `accepted`. When the mailbox is full or
+    /// closed, the caller still owns the message.
     pub fn enqueue(self: *Mailbox, message: Message) EnqueueResult {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
@@ -118,7 +125,8 @@ pub const Mailbox = struct {
         return .accepted;
     }
 
-    /// Takes the oldest message, waking a sender parked for space.
+    /// Removes and returns the oldest message, or null if the mailbox is empty.
+    /// It wakes a sender that is parked waiting for space.
     pub fn dequeue(self: *Mailbox) ?Message {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
@@ -134,7 +142,8 @@ pub const Mailbox = struct {
         return external.readinessSource(Mailbox, self, @backingInt(key));
     }
 
-    // The readiness-cell contract `external.WaitList` requires.
+    // The functions below are the interface that `external.WaitList` requires
+    // of a readiness object.
 
     pub fn retainReadiness(self: *Mailbox) void {
         self.retain();
@@ -161,11 +170,13 @@ pub const Mailbox = struct {
     }
 };
 
-/// Refuses a payload holding a task handle anywhere, in slices of a lent
-/// work budget. Only generic spines and dicts are entered: a flat specialized
-/// list holds scalars by construction, so it is accepted in one step however
-/// long it is. Addresses and ports pass; a handle would let the receiver
-/// reach a task's cached result and close a reference cycle.
+/// A cursor that rejects a message value if it contains a task handle at any
+/// depth. It works in bounded steps against the caller's work budget. It
+/// descends only into generic lists and dicts. A flat specialized list can
+/// hold only scalars, so the cursor accepts it in one step, whatever its
+/// length. Addresses and ports are allowed. A task handle is rejected because
+/// it would let the receiver reach the task's stored result, which could
+/// create a reference cycle.
 pub const HandleCheck = struct {
     pub const owned_disposal: heap.OwnedDisposal = .retire;
     const Frame = union(enum) {

@@ -21,7 +21,7 @@
   `kind swap pair dict.from-kvs) `new def
 
  ### def with-message
- (error message -- error : "Set the `` ` ``message field on `error` to `message`.")
+ (error message -- error : "Return `error` with its `` `msg `` field set to `message`.")
  (|failure message|
   failure checked pop
   message text?

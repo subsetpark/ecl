@@ -801,7 +801,7 @@ comptime {
 
 /// The capability to write the cells of one `Env`. The registry claims it
 /// once, through `Env.claimCells`. The cells cache what words resolve to in
-/// that registry's directories. The registry calls every method while it
+/// that registry's snapshots. The registry calls every method while it
 /// holds its writer lock, and that lock keeps two cell writes from happening
 /// at the same time.
 pub const CellPublisher = enum(usize) {
@@ -879,7 +879,7 @@ pub const Place = struct {
 ///
 /// `definition` is the definition that the word's place currently resolves
 /// to, or null. Null means that the cache is empty, and the word must be
-/// resolved by a lookup in the registry's directories. `primitive` holds the
+/// resolved by a lookup in the registry's snapshots. `primitive` holds the
 /// primitive when the definition is a builtin that does not belong to a
 /// module, and null otherwise. Dispatch calls a primitive found there
 /// directly, without loading the definition.
@@ -898,9 +898,9 @@ pub const Place = struct {
 /// cells, provided that every load and store of a cell field is sequentially
 /// consistent. The proof relies on two pairs of operations:
 ///
-/// 1. In one critical section, the registry replaces a directory and stores
+/// 1. In one critical section, the registry replaces a snapshot and stores
 ///    into a cell. Later, an epoch flip loads the reader counts to decide
-///    whether superseded directories can be reclaimed.
+///    whether superseded snapshots can be reclaimed.
 /// 2. A turn increments its epoch's reader count. Later, the turn loads a
 ///    definition from a cell.
 ///

@@ -1,4 +1,5 @@
-//! Unicode text kernels: core `str`, and the `str.core` split, join, and format.
+//! Unicode text kernels: the core word `str`, and the `str.core` words
+//! `split`, `join`, and `format`.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -113,7 +114,7 @@ const StrDriver = struct {
     }
 };
 
-/// `str.split`, exported by `str.core` and re-exported by `str`.
+/// Implements `str.split`, which `str.core` exports and `str` re-exports.
 pub fn splitPrimitive(fiber: *Fiber) MachineError!void {
     try fiber.require(2);
     var separator = try fiber.popValue();
@@ -123,15 +124,17 @@ pub fn splitPrimitive(fiber: *Fiber) MachineError!void {
     if (!text.borrow().isString() or !separator.borrow().isString()) return fiber.typeError("two strings");
     const text_len: usize = @intCast(text.borrow().list.length());
     const separator_len: usize = @intCast(separator.borrow().list.length());
-    // The scan has one position per comparison it may make: each candidate
-    // start costs up to one comparison per separator codepoint. An empty
-    // separator makes every codepoint a part, one position each.
+    // The scan has one position for each comparison it may make, because each
+    // candidate start costs up to one comparison per separator codepoint. With
+    // an empty separator, every codepoint becomes a part, and the scan has one
+    // position per codepoint.
     const scan_length = if (separator_len == 0)
         text_len
     else if (separator_len > text_len)
         0
     else
-        // No two allocatable strings overflow this.
+        // This product does not overflow for any two strings that could be
+        // allocated.
         std.math.mul(usize, text_len - separator_len + 1, separator_len) catch
             return error.OutOfMemory;
     const text_kind = text.borrow().list.kind();
@@ -153,14 +156,20 @@ pub fn splitPrimitive(fiber: *Fiber) MachineError!void {
 
 const char_leaf_kinds = [_]value.HeapKind{ .leaf_char1, .leaf_char2, .leaf_char4 };
 
-/// `split` of a one-byte-wide string at a one-byte-wide separator: the
-/// common case (`"\n"` on ASCII text), and the one where no part can be
-/// narrower than the text, so no part needs profiling. Two phases: a count
-/// of the separators, which sizes the result spine exactly, and a fill that
-/// finds each separator again and copies the part before it straight into a
-/// one-byte-wide leaf. Both searches are the standard library's vectorized
-/// ones; no bounds table is kept. The scan length is the text's length; the
-/// fill charges one unit per part plus one per codepoint copied.
+/// The kernel for `split` of a one-byte-wide string at a one-byte-wide
+/// separator. This is the common case, such as splitting ASCII text at
+/// `"\n"`. It is also the case in which no part can be narrower than the text,
+/// so no part needs profiling. The kernel runs in two phases:
+///
+/// 1. The count phase counts the separators, which sizes the result list
+///    exactly.
+/// 2. The fill phase finds each separator again, and it copies the part
+///    before the separator directly into a one-byte-wide leaf.
+///
+/// Both searches use the standard library's vectorized search, and the kernel
+/// keeps no table of part bounds. The count phase has one position per
+/// codepoint of the text. The fill phase charges one unit per part plus one
+/// unit per codepoint copied.
 const NarrowSplitKernel = struct {
     pub const arity = 2;
     pub const Params = void;
@@ -168,11 +177,12 @@ const NarrowSplitKernel = struct {
         phase: enum { count, fill } = .count,
         text_len: usize,
         separator_len: usize,
-        /// Count: the first position a search may start at, so a separator
-        /// straddling a chunk boundary is counted once. Fill: where the next
-        /// part starts.
+        /// In the count phase, the first position at which a search may
+        /// start, so that a separator that crosses a range boundary is counted
+        /// once. In the fill phase, the position where the next part starts.
         cursor: usize = 0,
-        /// Count: separators seen. After the count: parts to emit.
+        /// In the count phase, the number of separators found. After the
+        /// count phase, the number of parts to emit.
         part_count: usize = 0,
         emitted: usize = 0,
         spine: ?heap.OwnedValueBuffer = null,
@@ -215,15 +225,16 @@ const NarrowSplitKernel = struct {
         return output.spine.?.takeList();
     }
 
-    /// The next separator at or after `from`, or the text's end.
+    /// Returns the position of the next separator at or after `from`, or the
+    /// text's length when there is none.
     fn find(text: []const u8, separator: []const u8, from: usize) usize {
         if (separator.len == 1) return std.mem.indexOfScalarPos(u8, text, from, separator[0]) orelse text.len;
         return std.mem.indexOfPos(u8, text, from, separator) orelse text.len;
     }
 
-    /// Counts the separators whose start lies in `range`. A match may run
-    /// past the range's end; the cursor then keeps the next chunk from
-    /// starting inside it.
+    /// Counts the separators whose start lies in `range`. A match may extend
+    /// past the end of the range. In that case, the cursor stops the next
+    /// range from starting a search inside the match.
     fn count(output: *Output, text: []const u8, separator: []const u8, range: kernel_flat.Chunk) void {
         var position = @max(output.cursor, range.start);
         const visible = text[0..@min(text.len, range.end + separator.len - 1)];
@@ -236,9 +247,10 @@ const NarrowSplitKernel = struct {
         output.cursor = @max(position, range.end);
     }
 
-    /// Emits whole parts while `units` last: one unit to begin a part, one
-    /// per codepoint copied. The part that exhausts the budget is still
-    /// emitted whole, so a part is never left half built across steps.
+    /// Emits whole parts while `units` remain, and charges one unit to begin
+    /// a part and one unit per codepoint copied. The part that exhausts the
+    /// units is still emitted whole, so a part is never left partly built
+    /// between steps.
     fn fill(output: *Output, fiber: *Fiber, text: []const u8, separator: []const u8, units: usize) error{OutOfMemory}!void {
         var remaining = units;
         while (remaining != 0 and output.emitted != output.part_count) {
@@ -254,10 +266,15 @@ const NarrowSplitKernel = struct {
     }
 };
 
-/// Splits a string at every occurrence of a separator, in three phases: the
-/// scan records each part's bounds, the profile finds each part's widest
-/// codepoint, and the fill writes each part at exactly that width into the
-/// result spine. Operand 0 is the text, operand 1 the separator.
+/// Returns the kernel that splits a string at every occurrence of a
+/// separator. The kernel runs in three phases:
+///
+/// 1. The scan phase records the bounds of each part.
+/// 2. The profile phase finds the widest codepoint of each part.
+/// 3. The fill phase writes each part, at exactly that width, into the result
+///    list.
+///
+/// Operand 0 is the text, and operand 1 is the separator.
 fn SplitKernel(comptime text_kind: value.HeapKind, comptime separator_kind: value.HeapKind) type {
     const Part = struct { start: usize, end: usize, max_codepoint: u32 = 0 };
     return struct {
@@ -268,15 +285,18 @@ fn SplitKernel(comptime text_kind: value.HeapKind, comptime separator_kind: valu
             phase: enum { scan, profile, fill } = .scan,
             text_len: usize,
             separator_len: usize,
-            /// Room for every part's bounds, at most one more than the
-            /// text's length; the first `part_count` are recorded.
+            /// Space for the bounds of every part. The number of parts is at
+            /// most one more than the text's length. The first `part_count`
+            /// entries are recorded.
             parts: []Part,
             part_count: usize = 0,
-            /// Where the part being scanned starts, and the first candidate
-            /// start not inside a separator already matched.
+            /// `part_start` is the position where the part being scanned
+            /// starts. `next_candidate` is the first candidate start that does
+            /// not lie inside a separator that already matched.
             part_start: usize = 0,
             next_candidate: usize = 0,
-            /// The part a profile or fill is in, and how far into it.
+            /// `part` is the part that the profile or fill phase is in, and
+            /// `offset` is the position within that part.
             part: usize = 0,
             offset: usize = 0,
             writer: ?kernel_flat.CodepointWriter = null,
@@ -328,8 +348,8 @@ fn SplitKernel(comptime text_kind: value.HeapKind, comptime separator_kind: valu
                     output.part = 0;
                     output.offset = 0;
                     output.phase = .fill;
-                    // A part also costs one position to begin, so an empty
-                    // part is not free.
+                    // Each part also costs one position to begin, so an empty
+                    // part still costs work.
                     return partCodepoints(output) + output.part_count;
                 },
                 .fill => return null,
@@ -341,7 +361,8 @@ fn SplitKernel(comptime text_kind: value.HeapKind, comptime separator_kind: valu
             return output.spine.?.takeList();
         }
 
-        /// What the parts hold: the text less every matched separator.
+        /// Returns the number of codepoints in all the parts: the text's
+        /// length minus the codepoints of every matched separator.
         fn partCodepoints(output: *const Output) usize {
             if (output.separator_len == 0) return output.text_len;
             return output.text_len - (output.part_count - 1) * output.separator_len;
@@ -388,8 +409,9 @@ fn SplitKernel(comptime text_kind: value.HeapKind, comptime separator_kind: valu
             }
         }
 
-        /// Spends `units` on the fill: one to begin each part, then one per
-        /// codepoint written; a part is appended to the spine once full.
+        /// Spends `units` on the fill: one unit to begin each part, then one
+        /// unit per codepoint written. A part is appended to the result list
+        /// once it is complete.
         fn fill(output: *Output, fiber: *Fiber, text: anytype, units: usize) error{OutOfMemory}!void {
             var remaining = units;
             while (true) {
@@ -443,8 +465,9 @@ const AnyCharReader = union(enum) {
         };
     }
 
-    /// The representation switch happens once per bounded range, outside the
-    /// copy loop; every loop body reads one monomorphic typed slice.
+    /// Copies codepoints from position `start` into `destination`. The switch
+    /// on representation happens once per bounded range, outside the copy
+    /// loop, so every loop body reads one monomorphic typed slice.
     fn copyCodepoints(self: *const AnyCharReader, start: usize, destination: []u32) void {
         switch (self.*) {
             inline else => |*reader| for (reader.slice()[start..][0..destination.len], destination) |codepoint, *out| {
@@ -460,7 +483,7 @@ const AnyCharReader = union(enum) {
     }
 };
 
-/// `str.join`, exported by `str.core` and re-exported by `str`.
+/// Implements `str.join`, which `str.core` exports and `str` re-exports.
 pub fn joinPrimitive(fiber: *Fiber) MachineError!void {
     try fiber.require(2);
     var separator = try fiber.popValue();
@@ -477,7 +500,8 @@ pub fn joinPrimitive(fiber: *Fiber) MachineError!void {
 }
 
 const JoinDriver = struct {
-    /// One string built from a list, then it publishes.
+    /// The driver may use the fiber's inline driver slot, because it is
+    /// short-lived: it builds one string from a list and then returns it.
     pub const inline_driver = true;
     pub const ownership: heap.DriverOwnership = .fields;
     parts: heap.Owned(Value),
@@ -592,7 +616,7 @@ const JoinDriver = struct {
     }
 };
 
-/// `str.format`, exported by `str.core` and re-exported by `str`.
+/// Implements `str.format`, which `str.core` exports and `str` re-exports.
 pub fn formatPrimitive(fiber: *Fiber) MachineError!void {
     try fiber.require(2);
     var template = try fiber.popValue();
@@ -620,7 +644,8 @@ pub fn formatPrimitive(fiber: *Fiber) MachineError!void {
 const RenderedReplacement = struct { text: Value };
 
 const FormatDriver = struct {
-    /// One rendering, then it publishes.
+    /// The driver may use the fiber's inline driver slot, because it is
+    /// short-lived: it renders one template and then returns the result.
     pub const inline_driver = true;
     values: heap.Owned(Value),
     template: heap.Owned(Value),

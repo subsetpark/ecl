@@ -13,10 +13,10 @@ context Mailboxes.
 >
 > It abstracts over evaluator steps, scheduling policy, elapsed time, I/O
 > interleaving, handle storage and lexical scope, and the selection algorithms
-> used by `task.await-any`, sequential awaits, and `@each`. The surrounding language
-> specification governs those operations. A conforming scheduler may run
-> runnable tasks serially; the model promises lifetime and result semantics,
-> without promising simultaneous progress or fairness.
+> used by `task.await-any`, sequential awaits, and `@each`. The surrounding
+> language specification governs those operations. A conforming scheduler may
+> run runnable tasks serially, because the model promises lifetime and result
+> semantics but promises neither simultaneous progress nor fairness.
 > Task capabilities are immutable ECL values and may be shared. The mutable
 > evaluation state of each task remains confined to its attached unit.
 >
@@ -24,8 +24,8 @@ context Mailboxes.
 > task. A spawn is owned by the task whose attached unit is executing it, or
 > by the session root when no task is executing. Nested units, such as
 > `@attempt`, `@load`, and module construction, are stack transactions and
-> never owners: a task spawned inside one belongs to
-> the enclosing scope and is unaffected by that unit's success or failure.
+> never owners. A task spawned inside one of them belongs to the enclosing task
+> scope, and that unit's success or failure does not affect the task.
 > The session root closes only at `exit` or session end, which this model
 > leaves outside its actions.
 >
@@ -33,7 +33,7 @@ context Mailboxes.
 > the session root or by one other task. Its capability is an ECL value of the
 > task kind. No two task identities attach to the same unit or expose the same
 > capability value. `task-owner` is meaningful only for a task that is not
-> root-owned; every proposition that reads it is guarded accordingly.
+> root-owned, so every proposition that reads it has a guard for that case.
 Task.
 {Concurrency} task-created? task: Task => Bool.
 {Concurrency} task-unit task: Task => Unit.
@@ -44,8 +44,9 @@ task-capability task: Task => Value.
 > A message is created by `task.send` addressed to one task and is queued
 > until that task receives it or its mailbox closes. Message payloads,
 > capacity and parking, per-sender order, and the handle check on send are
-> governed by the surrounding specification; the model carries only
-> existence, target, and the queued/received/discarded lifecycle.
+> governed by the surrounding specification. The model represents only a
+> message's existence, its target, and its lifecycle of queued, received, and
+> discarded.
 Message.
 {Mailboxes} message-created? message: Message => Bool.
 {Mailboxes} message-target message: Message => Task.
@@ -80,9 +81,9 @@ all left: Task, right: Task,
   left = right.
 
 > A created message addresses a created task and is in at most one terminal
-> state. A message is queued when it is created and neither received nor
-> discarded; a queued message's target is still active, because closing a
-> mailbox discards everything it holds.
+> state. A message is queued when it has been created and has been neither
+> received nor discarded. The target of a queued message is still active,
+> because closing a mailbox discards every message it holds.
 message-created? message ->
   task-created? (message-target message) and
   ~(received? message and discarded? message).
@@ -141,9 +142,9 @@ some task: Task, child: Unit,
 
 where
 
-> `Spawn task under root` is the same boundary when no task is executing:
-> code at the root, including a stack transaction there, spawns into the
-> session root scope.
+> `Spawn task under root` is the same boundary when no task is executing.
+> Code that runs outside every task, including a stack transaction there,
+> spawns into the session's root task scope.
 Units, Concurrency ~> Spawn task under root.
 ---
 some task: Task, child: Unit,
@@ -177,10 +178,10 @@ some task: Task, child: Unit,
 where
 
 > A task's terminal result is a single immutable ECL value. A successful
-> attached unit yields the exact ordered terminal stack in an `'ok` envelope;
-> a failed attached unit yields its unchanged error value in an `'err`
+> attached unit yields the exact ordered terminal stack in an `'ok` envelope,
+> and a failed attached unit yields its unchanged error value in an `'err`
 > envelope. Because `task-result` is immutable, every observation of a
-> terminal task produces the same value.
+> terminal task's result produces the same value.
 task-result task: Task => Value.
 ---
 > Successful tasks have successful result envelopes.
@@ -222,10 +223,9 @@ all owner: Task,
 where
 
 > `Send` is the formal `task.send`: it creates one message addressed to an
-> active task. Sending to a task whose
-> attached unit is terminal fails and creates nothing; the surrounding
-> specification specifies that failure. Parking under pressure is outside the
-> model.
+> active task. Sending to a task whose attached unit is terminal fails and
+> creates nothing, and the surrounding specification defines that failure.
+> Parking under pressure is outside the model.
 Mailboxes ~> Send @ target: Task, task-created? target, unit-active? (task-unit target).
 ---
 some message: Message, ~message-created? message |
@@ -353,10 +353,11 @@ all message: Message |
 
 where
 
-> `Await task` observes only a terminal attached unit and leaves both unit and
-> task state unchanged. It yields `task-result task`; repeating the action is
-> therefore safe and produces the cached result again. Parking and resumption
-> before the terminal observation are scheduling details outside the model.
+> `Await task` applies only to a task whose attached unit is terminal, and it
+> leaves both the unit state and the task state unchanged. It yields
+> `task-result task`. Repeating the action is therefore safe, and it produces
+> the cached result again. Parking and resumption before the await observes
+> the terminal unit are scheduling details outside the model.
 Concurrency ~> Await task @ observer: Unit, task: Task, unit-active? observer, task-created? task, unit-succeeded? (task-unit task) or unit-failed? (task-unit task).
 ---
 all candidate: Task |
@@ -370,10 +371,11 @@ all candidate: Task |
 where
 
 > `Await task until deadline expires` is the timeout branch of `task.await-for`.
-> It is available only while the attached unit is active, yields a value
-> satisfying `timeout-result?`, and leaves the task and attached unit unchanged. A
-> terminal task therefore wins over deadline expiry, including at a zero
-> deadline. Deadline measurement and parking are outside the model.
+> It is available only while the attached unit is active. It yields a value
+> that satisfies `timeout-result?`, and it leaves the task and the attached
+> unit unchanged. A terminal task therefore takes precedence over deadline
+> expiry, including at a zero deadline. Deadline measurement and parking are
+> outside the model.
 Concurrency ~> Await task until deadline expires @ observer: Unit, task: Task, unit-active? observer, task-created? task, unit-active? (task-unit task).
 ---
 all candidate: Task |
@@ -387,9 +389,9 @@ all candidate: Task |
 where
 
 > `Cancel active task` is ordinary unit failure with a cancellation error. The
-> unit becomes terminal only after the task's
-> own descendants are quiescent and every unit nested in its attached unit has
-> failed, which no nested boundary reifies.
+> unit becomes terminal only after two conditions hold: the task's own
+> descendants are quiescent, and every unit nested in its attached unit has
+> failed. No nested boundary reifies that failure.
 Units, Concurrency, Mailboxes ~> Cancel active task @ task: Task, error: Value, task-created? task, unit-active? (task-unit task), cancelled-error? error, (all child: Task, task-created? child, ~root-owned? child, task-owner child = task | unit-succeeded? (task-unit child) or unit-failed? (task-unit child)), (all nested: Unit, unit-nested? nested, unit-parent nested = task-unit task | ~unit-active? nested).
 ---
 ~unit-active?' (task-unit task).

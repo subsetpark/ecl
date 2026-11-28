@@ -1,26 +1,26 @@
-//! Post-state characterization for the typed flat-leaf kernel seam.
+//! A benchmark of the typed kernels over flat leaves.
 //!
-//! This tool measures the interpreter through its public surface — one
-//! `Session` per case, one `runUnit` per workload — and reports two very
-//! different kinds of number:
+//! This tool measures the interpreter through its public interface, with one
+//! `Session` per case and one `runUnit` per workload. It reports two very
+//! different kinds of numbers:
 //!
-//!   * **Deterministic counters** (allocation count, live bytes at peak, kernel
-//!     safe points) are properties of the implementation. They are reproducible
-//!     on any machine and are the durable content of the checked-in report.
-//!   * **Timing** is a property of the machine, the toolchain, and the day. It
-//!     is context for reading the counters, never evidence on its own, and is
-//!     always re-measured rather than trusted from a file.
+//!   * **Deterministic counters** (allocation count, live bytes at peak, and
+//!     kernel safe points) are properties of the implementation. They are the
+//!     same on any machine, and they are the lasting content of the checked-in
+//!     report.
+//!   * **Timing** is a property of the machine, the toolchain, and the
+//!     conditions of the run. It is context for reading the counters and never
+//!     evidence on its own, so it is always measured again instead of read from
+//!     a file.
 //!
-//! It is deliberately not a before/after harness. The boxed flat route it
-//! replaced no longer exists to measure, and the qualitative before-shape — one
-//! boxed cell and one frame per element, then a profiling pass to recover a
-//! representation the dispatch already knew — is recorded in the workstream's
-//! verified-current-state inventory instead.
+//! The tool deliberately does not compare the current implementation with an
+//! earlier one, because only the current implementation exists to measure.
 const std = @import("std");
 const ecl = @import("ecl-internal");
 
-/// Wraps the session allocator to count what the run actually asked for. The
-/// counters are the point: they do not vary with the machine.
+/// An allocator that wraps the session allocator and counts the allocations
+/// that the run requested. These counters matter most, because they do not
+/// vary with the machine.
 const CountingAllocator = struct {
     backing: std.mem.Allocator,
     allocations: usize = 0,
@@ -97,14 +97,14 @@ const CountingAllocator = struct {
 const Case = struct {
     class: []const u8,
     name: []const u8,
-    /// Source run once for setup, left on the stack.
+    /// Source that runs once for setup and leaves its results on the stack.
     setup: []const u8,
-    /// The measured workload, applied to whatever setup left.
+    /// The measured workload, which runs on the values that setup left.
     workload: []const u8,
 };
 
-/// One case per operation class the workstream lists, each paired with a ragged
-/// or boxed case in the same class as the comparison floor.
+/// One case for each operation class. Each class also has a ragged or boxed
+/// case, which serves as the baseline for comparison.
 const cases = [_]Case{
     .{ .class = "explicit SIMD", .name = "checked i64 add", .setup = "1000000 range", .workload = "1 + len" },
     .{
@@ -134,8 +134,9 @@ const cases = [_]Case{
     .{ .class = "copy and gather", .name = "take cyclic", .setup = "1000 range", .workload = "1000000 take len" },
     .{ .class = "copy and gather", .name = "gather", .setup = "1000000 range", .workload = "dup at len" },
     .{ .class = "copy and gather", .name = "boxed spine floor", .setup = "50000 range (wrap) each", .workload = "reverse len" },
-    // A mask permits only Boolean counts: `where` repeats each index by its count, so
-    // a count vector of 1..n would ask for a result of quadratic size.
+    // The mask holds only Boolean counts, because `where` repeats each index by
+    // its count, so a count vector of 1..n would request a result of quadratic
+    // size.
     .{ .class = "index vectors", .name = "where mask", .setup = "1000000 range 2 mod", .workload = "where len" },
     .{ .class = "index vectors", .name = "range", .setup = "0", .workload = "pop 1000000 range len" },
     .{ .class = "order", .name = "grade", .setup = "100000 range reverse", .workload = "grade len" },
@@ -184,8 +185,8 @@ fn measure(io: std.Io, case: Case) !Measurement {
         .incomplete => return error.SetupFailed,
     }
 
-    // The measured window starts after setup so the counters describe the
-    // workload rather than the input it was handed.
+    // The measured window starts after setup, so the counters describe the
+    // workload and not the creation of its input.
     counting.allocations = 0;
     counting.peak = counting.live;
     const started = std.Io.Timestamp.now(io, .awake);
@@ -208,9 +209,10 @@ fn measure(io: std.Io, case: Case) !Measurement {
     };
 }
 
-/// The stored classes a numeric operand can have, each as source that builds a
-/// leaf of `n` elements of that class. The values keep every operation in the
-/// matrix clear of faults, so each case times its loop rather than a replay.
+/// The storage classes that a numeric operand can have. Each entry is source
+/// that builds a leaf of `n` elements of that class. The values cause no
+/// faults in any operation of the matrix, so each case times its loop and not
+/// a replay after a fault.
 const MatrixClass = struct { name: []const u8, leaf: []const u8 };
 
 const matrix_classes = [_]MatrixClass{
@@ -227,24 +229,26 @@ const matrix_scalars = [_]MatrixClass{
     .{ .name = "real scalar", .leaf = "2.5" },
 };
 
-/// One operation per loop policy: infallible vector arithmetic, checked vector
-/// arithmetic, a 0/1 result, and a selection.
+/// One operation for each kind of loop: vector arithmetic that cannot fail,
+/// checked vector arithmetic, a 0/1 result, and a selection.
 const matrix_operations = [_][]const u8{ "+%", "+", "=", "max" };
 
-/// One size whose operands and result stay in the first-level cache, and one
-/// whose streams go to memory.
+/// Two sizes: one whose operands and result fit in the first-level cache, and
+/// one whose data streams to and from memory.
 const matrix_sizes = [_]usize{ 4_096, 4_194_304 };
 
-/// Elements per timed run, so that both sizes run long enough to time.
+/// The number of elements per timed run, chosen so that both sizes run long
+/// enough to time.
 const matrix_elements_per_run: usize = 1 << 25;
 const matrix_repeats = 5;
 
-/// Reductions over one leaf, each phrase leaving the stack as it found it.
+/// Reductions over one leaf. Each phrase leaves the stack as it found it.
 const matrix_reductions = [_][]const u8{ "dup 0 (+) fold pop", "dup 0 (+) scan pop", "dup 0 (max) fold pop" };
 
-/// Times `phrase` per element through a Session: the minimum over
-/// `matrix_repeats` runs of a loop that applies it to what `setup` left. Null
-/// when the phrase fails.
+/// Returns the time per element of `phrase`, measured through a Session. The
+/// result is the minimum over `matrix_repeats` runs of a loop that applies
+/// `phrase` to the values that `setup` left. Returns null when the phrase
+/// fails.
 fn measureMatrixCase(io: std.Io, setup: []const u8, phrase: []const u8, size: usize) !?f64 {
     var output = std.Io.Writer.Discarding.init(&.{});
     const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", std.heap.smp_allocator);
@@ -290,10 +294,10 @@ fn measureMatrixCase(io: std.Io, setup: []const u8, phrase: []const u8, size: us
     return @as(f64, @floatFromInt(best.?)) / @as(f64, @floatFromInt(iterations * size));
 }
 
-/// Every stored class against every stored class and both scalar classes, for
-/// each operation and size, and each reduction over each class: the evidence
-/// for which class pairs earn a loop of their own. Compare two builds'
-/// tables; the counters above do not apply here.
+/// Times every storage class against every storage class and both scalar
+/// classes, for each operation and size, and times each reduction over each
+/// class. The results show which class pairs justify a loop of their own.
+/// Compare the tables of two builds. The counters above do not apply here.
 fn classMatrix(io: std.Io, out: *std.Io.Writer) !void {
     try out.print("{s: <36} {s: >9} {s: >10}\n", .{ "case", "n", "ns/elem" });
     try out.flush();
@@ -318,8 +322,8 @@ fn classMatrix(io: std.Io, out: *std.Io.Writer) !void {
                 }
             }
         }
-        // A scalar on the left reaches the mirrored plans, which the leaf
-        // pairs above never run.
+        // A scalar on the left uses the mirrored plans, which the leaf pairs
+        // above never run.
         for (matrix_operations) |operation| {
             inline for (matrix_scalars) |left_scalar| {
                 inline for (matrix_classes) |right_class| {

@@ -1,8 +1,8 @@
 module ECL_VALUES.
 
-> This model is normative for the closed value-kind universe; immutable scalar
-> and aggregate content; whole-value matching; dictionary key identity;
-> recursive readability; and hash congruence. It abstracts over concrete
+> This model is normative for the closed set of value kinds, immutable scalar
+> and aggregate content, whole-value matching, dictionary key identity,
+> recursive readability, and hash congruence. It abstracts over concrete
 > storage, float encoding, source grammar, printing, pervasion, and the
 > operations that construct or consume values.
 >
@@ -22,7 +22,7 @@ port-type => ValueType.
 address-type => ValueType.
 kind-name kind: ValueType => String.
 ---
-> The value-kind universe is closed: every value has one of these nine kinds.
+> The set of value kinds is closed: every value has one of these nine kinds.
 value-type value = int-type or
 value-type value = float-type or
 value-type value = char-type or
@@ -52,9 +52,9 @@ where
 > respective kinds. Numeric magnitude separately determines mathematical
 > matching across int and float, so distinct float payloads such as positive
 > and negative zero may still match. A list's contents are finite and ordered.
-> A dictionary maps keys to values, and whole-value matching is its key
-> identity. The model says nothing of how many entries a dictionary holds or
-> in what order.
+> A dictionary maps keys to values, and two keys are the same key exactly when
+> they match as whole values. The model says nothing of how many entries a
+> dictionary holds or in what order.
 >
 NumericMagnitude.
 FloatPayload.
@@ -254,9 +254,8 @@ where
 
 > `matches?` is the equivalence exposed by `match?` and used for dictionary-key
 > identity. Lists match recursively by position. Dictionaries match by their
-> key-value pairs. Task and port values match
-> only themselves. Resolution context, source spans, provenance, and
-> storage identity are absent from these rules and therefore cannot affect
-> matching or hashing.
+> key-value pairs. Task and port values match only themselves. Resolution
+> context, source spans, provenance, and storage identity are absent from
+> these rules and therefore cannot affect matching or hashing.
 matches? left: Value, right: Value => Bool.
 ---

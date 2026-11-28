@@ -1,17 +1,17 @@
-//! The internal `json` module: RFC 8259 over `std.json`.
+//! The internal `json` module: RFC 8259 JSON, built on `std.json`.
 //!
-//! This is a builtin-backed module rather than an SDK one because the SDK
-//! deliberately withholds what a JSON parser needs — an allocator, and state
-//! that can outlive a yield without fitting in a fixed POD record. Holding
-//! that authority is also what lets the parsing half be `std.json.Scanner`
-//! instead of a hand-written grammar.
+//! The module is implemented with builtin primitives instead of the native
+//! SDK, because the SDK does not provide, on purpose, what a JSON parser
+//! needs: an allocator, and state that lasts across a yield without fitting
+//! in a fixed plain-data record. Because the module has an allocator, the
+//! parser can use `std.json.Scanner` instead of a hand-written grammar.
 //!
-//! Value mapping. Objects become dicts with string keys, arrays become lists,
-//! and integral in-range numbers become ints while everything else numeric
-//! becomes a float. JSON's three literals become the ordinary symbols `'null`,
-//! `'true`, and `'false` as data symbols. They introduce neither language nil
-//! nor language booleans, so a
-//! document round-trips instead of collapsing into 0 and 1.
+//! Value mapping: an object becomes a dict with string keys, and an array
+//! becomes a list. An integral number in range becomes an int, and every other
+//! number becomes a float. The three JSON literals become the ordinary data
+//! symbols `'null`, `'true`, and `'false`. They do not add a nil value or
+//! booleans to the language, so a document round-trips instead of collapsing
+//! the literals into 0 and 1.
 const std = @import("std");
 const value = @import("../value.zig");
 const heap = @import("../heap.zig");
@@ -27,7 +27,7 @@ const MachineError = machine.MachineError;
 
 /// The module's documentation, which `module-doc` reflects.
 pub const doc =
-    \\RFC 8259 JSON. `parse` reads JSON text into ECL values and `emit` renders a value as JSON
+    \\RFC 8259 JSON. `parse` reads JSON text into ECL values, and `emit` renders a value as JSON
     \\text.
 ;
 
@@ -41,7 +41,7 @@ pub const words = [_]env.BuiltinWord{
     .{
         .name = "emit",
         .effect = "value -- text",
-        .doc = "Render an ECL value as RFC 8259 JSON. Dict keys must be strings or symbols; the only emitted symbol values are `` `null ``, `` `true ``, and `` `false ``.",
+        .doc = "Render an ECL value as RFC 8259 JSON. Dict keys must be strings or symbols. The only symbols that may appear as values are `` `null ``, `` `true ``, and `` `false ``.",
         .primitive = emit,
     },
 };
@@ -57,8 +57,8 @@ fn parse(fiber: *Fiber) MachineError!void {
     });
 }
 
-/// One partly built container. The values are host-side scratch, which is
-/// exactly the state an SDK module could not keep across a yield.
+/// One partly built container. The values are temporary host storage, which
+/// is the kind of state that an SDK module cannot keep across a yield.
 const Frame = struct {
     kind: enum { array, object },
     values: std.ArrayList(Value) = .empty,
@@ -77,12 +77,14 @@ const ParseDriver = struct {
     scanner: ?std.json.Scanner = null,
     frames: std.ArrayList(Frame) = .empty,
     root: ?Value = null,
-    /// Set while a container or string is being materialized in bounded steps.
+    /// The materialization in progress, or null. It is set while a container
+    /// or a string is being materialized in bounded steps.
     building: ?Building = null,
 
-    /// A materialization in progress. The materializers *retain* what they
-    /// copy, so the collected values stay owned here and are released once the
-    /// container exists — on the success path and on teardown alike.
+    /// A materialization in progress. The materializers take their own
+    /// references to the values they copy, so the driver still owns the
+    /// collected values. The driver releases them after the container exists,
+    /// both on success and on teardown.
     const Building = struct {
         target: union(enum) {
             values: list.ValueMaterializer,
@@ -161,18 +163,18 @@ const ParseDriver = struct {
         self.building = .{ .target = .{ .text = .init(self.allocator, text) } };
     }
 
-    /// Closes the innermost container by handing its collected values to the
-    /// ordinary resumable materializer, so a large array or object is built in
-    /// bounded steps like every other aggregate.
+    /// Closes the innermost container by passing its collected values to the
+    /// ordinary resumable materializer, so that a large array or object is
+    /// built in bounded steps like every other aggregate.
     fn closeFrame(
         self: *ParseDriver,
         releases: *heap.ReleaseDomain,
     ) error{OutOfMemory}!void {
         if (self.frames.items.len == 0) return error.OutOfMemory;
         var frame = self.frames.pop().?;
-        // Cleanup is explicit rather than an errdefer: both arms hand the
-        // collected values to storage that outlives the list, after which the
-        // list itself is spent and must not be walked again.
+        // Cleanup is explicit instead of an errdefer, because both arms move
+        // the collected values to storage that outlives the list. After the
+        // move, the list is empty and must not be walked again.
         switch (frame.kind) {
             .array => {
                 const values = frame.values.toOwnedSlice(self.allocator) catch |err| {
@@ -249,7 +251,8 @@ const ParseDriver = struct {
         return built;
     }
 
-    /// Releases the values a finished or abandoned materialization borrowed.
+    /// Releases the collected values of a finished or abandoned
+    /// materialization.
     fn releaseCollected(self: *ParseDriver, releases: *heap.ReleaseDomain) void {
         const building = &self.building.?;
         if (building.values) |values| {
@@ -266,12 +269,13 @@ const ParseDriver = struct {
         self.building = null;
     }
 
-    /// Installs one finished value as an object key, an object value, an array
-    /// element, or the document root. The value is owned on entry, so a failed
-    /// append releases it rather than stranding it.
+    /// Stores one finished value as an object key, an object value, an array
+    /// element, or the document root. The caller passes ownership of the value,
+    /// so a failed append releases the value instead of leaking it.
     fn place(self: *ParseDriver, fiber: *Fiber, item: Value) error{OutOfMemory}!void {
-        // A parsed `null`, `true`, or `false` is a symbol value entering a list
-        // or a dict: data, like every value a word stores.
+        // A parsed `null`, `true`, or `false` is a symbol value that is stored
+        // in a list or a dict. Therefore it is data, like every value that a
+        // word stores.
         const stored = value.datum(item);
         if (self.frames.items.len == 0) {
             self.root = stored;
@@ -317,7 +321,8 @@ const ParseDriver = struct {
     }
 };
 
-/// Integral in-range numbers become ints; everything else becomes a float.
+/// Returns an int for an integral number in range, and a float for every
+/// other number.
 fn numberValue(fiber: *Fiber, text: []const u8) MachineError!Value {
     if (std.json.isNumberFormattedLikeAnInteger(text)) {
         if (std.fmt.parseInt(i64, text, 10)) |number| {
@@ -338,23 +343,24 @@ fn emit(fiber: *Fiber) MachineError!void {
     });
 }
 
-/// One position in the value being rendered. Objects sit on the stack across
-/// their key and value sub-renders, so nesting costs stack depth rather than
-/// native recursion.
+/// One position in the value being rendered. An object stays on the frame
+/// stack while its keys and values are rendered, so nesting uses this stack
+/// instead of native recursion.
 const EmitFrame = union(enum) {
     /// A value whose rendering has not started.
     value: Value,
-    /// Elements of an array, `[` already written.
+    /// The elements of an array, after `[` has been written.
     array: struct { item: Value, index: u64 },
-    /// Entries of an object, `{` already written.
+    /// The entries of an object, after `{` has been written.
     object: struct {
         item: Value,
         index: u64,
         part: enum { key, colon, value } = .key,
     },
-    /// Characters of a string, the opening quote already written.
+    /// The characters of a string, after the opening quote has been written.
     text: struct { item: Value, index: u64 },
-    /// Bytes of a symbol rendered as a JSON string, opening quote written.
+    /// The bytes of a symbol rendered as a JSON string, after the opening
+    /// quote has been written.
     name: struct { id: u32, index: usize },
 };
 
@@ -457,8 +463,8 @@ const EmitDriver = struct {
                     try self.out.append(self.allocator, '"');
                     return;
                 }
-                // Interned names are valid UTF-8, so a byte at a time is safe
-                // for everything an escape does not touch.
+                // Interned names are valid UTF-8, so copying one byte at a time
+                // is safe for every byte that does not need an escape.
                 const byte = bytes[cursor.index];
                 cursor.index += 1;
                 if (byte < 0x80) try self.appendEscaped(fiber, byte) else try self.out.append(self.allocator, byte);
@@ -466,8 +472,8 @@ const EmitDriver = struct {
         }
     }
 
-    /// Starts rendering one value, writing scalars outright and pushing a
-    /// cursor for anything user-sized.
+    /// Starts rendering one value. A scalar is written at once, and a value
+    /// whose size the user controls gets a frame on the frame stack.
     fn begin(self: *EmitDriver, fiber: *Fiber, item: Value) MachineError!void {
         switch (item) {
             .int => |number| {
@@ -521,7 +527,8 @@ const EmitDriver = struct {
         }
     }
 
-    /// Object names are the one place a symbol renders as a string.
+    /// Starts rendering an object key. An object key is the only place where
+    /// a symbol is rendered as a string.
     fn beginKey(self: *EmitDriver, fiber: *Fiber, key: Value) MachineError!void {
         if (key.isString()) {
             try self.out.append(self.allocator, '"');

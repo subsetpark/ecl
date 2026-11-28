@@ -1,4 +1,5 @@
-//! Stack/control primitives and the installer for the closed kernel surface.
+//! The stack and control primitives, and the installer for the closed set of
+//! kernel words.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -88,21 +89,28 @@ fn pop(fiber: *Fiber) MachineError!void {
     var item = try fiber.popValue();
     item.deinit();
 }
-/// Requires its operand without touching it: over a soft floor the check
-/// admits the value, which is all the word does.
+/// Implements `id`, which requires its operand without changing it. Over a
+/// soft floor the check admits the value, and that is all the word does.
 fn identity(fiber: *Fiber) MachineError!void {
     try fiber.require(1);
 }
-/// `retain` checks its counts, takes one value per count off the stack, and
-/// pushes each back as many times as its count, the deepest first. All three
-/// passes are user-sized, so each advances only as far as the turn's budget
-/// allows; a mask the budget covers finishes where the word is invoked.
+/// Implements `retain`, which works in three passes:
+///
+/// 1. It checks its counts.
+/// 2. It takes one value per count off the stack.
+/// 3. It pushes each value back as many times as its count, the deepest
+///    first.
+///
+/// All three passes are user-sized, so each advances only as far as the
+/// turn's work budget allows. When the budget covers the whole mask, the
+/// word finishes where it is invoked.
 fn retain(fiber: *Fiber) MachineError!void {
     var counts = try fiber.popValue();
     defer counts.deinit();
     if (counts.borrow() != .list) return fiber.typeError("a list of counts");
     const count: usize = @intCast(counts.borrow().list.length());
-    // Checked before the buffer is sized by it, and without paging.
+    // The count is checked before it sizes the buffer, and the check admits
+    // no values.
     try floor.requireReachable(fiber, count);
     const buffer = try heap.OwnedValueBuffer.init(fiber.releases, count);
     var state: RetainDriver = .{
@@ -121,21 +129,24 @@ fn retain(fiber: *Fiber) MachineError!void {
 
 const RetainDriver = struct {
     counts: heap.Owned(*value.ListHandle),
-    /// The values the counts apply to, the top of the stack first.
+    /// The values that the counts apply to, with the top of the stack
+    /// first.
     taken: heap.Owned(heap.OwnedValueBuffer),
     count: usize,
     word: intern.TraceWord,
     index: usize = 0,
-    /// Copies of the value at `index` already pushed.
+    /// The number of copies of the value at `index` already pushed.
     copies: usize = 0,
     phase: enum { validate, take, keep } = .validate,
 
-    /// Marks its word active before it polls, so a cancellation is attributed to it.
+    /// The driver marks its word active before it checks for cancellation, so
+    /// a cancellation is attributed to that word.
     pub const cancellation: machine.DriverCancellation = .own;
     pub const ownership: heap.DriverOwnership = .fields;
 
-    /// Whether the word has finished. Nothing is taken until every count has
-    /// been checked, so a bad count leaves the stack as it was.
+    /// Advances the work, and returns whether the word has finished. Nothing
+    /// is taken until every count has been checked, so a bad count leaves the
+    /// stack as it was.
     fn work(self: *RetainDriver, fiber: *Fiber) MachineError!bool {
         const budget = fiber.workBudget();
         const counts: Value = .{ .list = self.counts.borrow() };
@@ -172,8 +183,8 @@ const RetainDriver = struct {
                     }
                     self.copies += granted;
                     if (self.copies != wanted) return false;
-                    // Moving to the next value costs a unit of its own, so a
-                    // mask of zeros is bounded like any other.
+                    // Moving to the next value costs its own unit, so a mask
+                    // of zeros is bounded like any other mask.
                     if (budget.take(1) == 0) return false;
                     self.copies = 0;
                     self.index += 1;
@@ -214,9 +225,9 @@ fn rolldown(fiber: *Fiber) MachineError!void {
     std.mem.rotate(Value, top, 1);
 }
 
-/// A retained, bottom-to-top copy of the visible operand window. Capturing is
-/// chunked because the window is user-sized, and the exact backing allocation
-/// never relocates while a later cursor borrows it.
+/// A retained, bottom-to-top copy of the visible operand window. The copy is
+/// captured in chunks, because the window is user-sized. The exact backing
+/// allocation never moves while a later cursor borrows it.
 const StackSnapshot = struct {
     values: heap.OwnedValueBuffer,
     depth: usize,
@@ -233,8 +244,8 @@ const StackSnapshot = struct {
     fn advanceCapture(self: *StackSnapshot, fiber: *Fiber) bool {
         std.debug.assert(fiber.available() == self.depth);
         const end = self.index + fiber.workBudget().take(self.depth - self.index);
-        // The snapshot is a list built from stack values, so each enters as
-        // data (`value.datum`), as `cons` would store it.
+        // The snapshot is a list built from stack values, so each value enters
+        // it as data (`value.datum`), as `cons` would store it.
         while (self.index != end) : (self.index += 1)
             self.values.appendBorrowed(value.datum(fiber.visibleOperandBorrowed(self.index)));
         return self.index == self.depth;
@@ -291,9 +302,10 @@ fn match(fiber: *Fiber) MachineError!void {
     defer right.deinit();
     var left = try fiber.popValue();
     defer left.deinit();
-    // Only a list against a list or a dict against a dict has structure to
-    // walk; every other pair is one comparison, which the cursor would reach
-    // after allocating a worklist and a driver to hold it.
+    // Only a list compared with a list, or a dict compared with a dict, has
+    // structure to walk. Every other pair needs one comparison, which the
+    // cursor would reach only after allocating a worklist and a driver to
+    // hold it.
     if (equal.matchWithoutStructure(left.borrow(), right.borrow())) |matches| {
         return fiber.pushOwned(.{ .int = @intFromBool(matches) });
     }
@@ -338,7 +350,8 @@ fn execute(fiber: *Fiber) MachineError!void {
     var item = try fiber.popValue();
     defer item.deinit();
     const word = switch (item.borrow()) {
-        // `execute` runs the word a symbol denotes, quoted occurrence or not.
+        // `execute` runs the word that a symbol refers to, whether or not the
+        // occurrence is quoted.
         .symbol => |word| value.Symbol{ .name = word.name, .link = env.unquoted(word.link) },
         else => return fiber.typeError("a symbol"),
     };
@@ -388,12 +401,14 @@ pub const NumericParseTarget = enum {
 
 // ── Kind conversions ────────────────────────────────────────────────────────
 //
-// Each word identifies its target kind and accepts the documented source kinds;
-// anything else is `'type`. Toward text one polymorphic word suffices
-// (chars), because every source has one text content. Away from text the
-// target must be stated (int, float, char, symbol, bytes), because a
-// string alone does not say what it should become. `str` stays the readable
-// representation and `parse` the reader; neither is a conversion.
+// Each word identifies its target kind and accepts the documented source
+// kinds, and it fails with `'type` for anything else. For conversion to
+// text, one polymorphic word (`chars`) is enough, because every source has
+// one text content. For conversion from text, the target must be stated
+// (`int`, `float`, `char`, `symbol`, `bytes`), because a string alone does
+// not determine what it should become. `str` remains the readable
+// representation and `parse` remains the reader, and neither is a
+// conversion.
 
 const chars_expected = "a string, symbol, word, char, or byte list";
 
@@ -418,8 +433,9 @@ fn chars(fiber: *Fiber) MachineError!void {
     }
 }
 
-/// Spellings are process-lifetime bytes validated as UTF-8 when interned, so
-/// the driver borrows them and owns only the string it builds.
+/// Starts building the string of an interned spelling. Spellings are bytes
+/// that live for the whole process and are validated as UTF-8 when they are
+/// interned, so the driver borrows them and owns only the string it builds.
 fn startSpellingChars(fiber: *Fiber, id: u32) MachineError!void {
     try fiber.startDriver(SpellingCharsDriver{
         .text = .init(.init(fiber.allocator, intern.get(id))),
@@ -508,9 +524,9 @@ fn bytesPredicate(fiber: *Fiber) MachineError!void {
     try fiber.startDriver(BytesPredicate{ .source = .init(item.take()) });
 }
 
-/// `bytes?` over an int or generic list, a block at a time. An int leaf is
-/// judged by its block's minimum and maximum; a generic list element by
-/// element.
+/// The work driver for `bytes?` over an int list or a generic list, one
+/// block at a time. An int leaf is checked by each block's minimum and
+/// maximum, and a generic list is checked element by element.
 const BytesPredicate = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     source: heap.Owned(Value),
@@ -574,8 +590,10 @@ const StringBytesDriver = struct {
     }
 };
 
-/// A byte list is already bytes; the driver only proves it is one before
-/// handing the same value back, so `bytes` is idempotent like `chars`.
+/// The work driver for `bytes` over a list that may already be a byte list.
+/// A byte list is already bytes, so the driver only checks that the list is
+/// one before it returns the same value. Therefore `bytes` is idempotent,
+/// like `chars`.
 const ByteListIdentityDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     source_value: heap.Owned(Value),
@@ -624,10 +642,12 @@ fn startSymbolConversion(fiber: *Fiber, mode: SymbolConversion) MachineError!voi
     }
 }
 
-/// `symbol` and `intern` differ only in the final cursor: lookup answers
-/// absence with `domain, insertion grows the process-lifetime table. Either
-/// way the symbol links to the root of the activation that built it, as one
-/// written there would: a symbol built from a string is lexical, not dynamic.
+/// The work driver for `symbol` and `intern`, which differ only in the final
+/// cursor. A lookup fails with `'domain` when the name is absent, and an
+/// insertion grows the intern table, which lives for the whole process. In
+/// both cases the symbol is linked in the root of the activation that built
+/// it, as a symbol written there would be. In other words, a symbol built
+/// from a string is linked lexically, not dynamically.
 const SymbolConversionDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     source_value: heap.Owned(Value),
@@ -740,11 +760,12 @@ fn charWord(fiber: *Fiber) MachineError!void {
     }
 }
 
-/// `char` over a list: the string whose chars are the list's codepoints. The
-/// way back from arithmetic, and the one place a string's width is chosen
-/// from the values it will hold: a profiling pass finds the widest, then a
-/// fill pass writes the writer that width selects. Each pass charges one
-/// unit per element.
+/// The work driver for `char` over a list, which returns the string whose
+/// chars are the list's codepoints. This is how a program converts the
+/// result of arithmetic back to a string, and it is the only place where a
+/// string's width is chosen from the values that it will hold. A profiling
+/// pass first finds the widest codepoint, and then a fill pass writes into
+/// the writer that width selects. Each pass charges one unit per element.
 const CodepointsDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     source: heap.Owned(Value),
@@ -769,11 +790,11 @@ const CodepointsDriver = struct {
         };
     }
 
-    /// The widest codepoint of a block of ints, validated as a block: the
-    /// range test is a min and a max over the block, and only a block that
-    /// fails it, or that reaches the surrogate range, is walked to find the
-    /// faulting element. An int leaf is what arithmetic on a string produces,
-    /// so this is the usual input.
+    /// Returns the widest codepoint of a block of ints, and validates the
+    /// block as a whole. The range test is a minimum and a maximum over the
+    /// block, and only a block that fails the test, or that reaches the
+    /// surrogate range, is walked to find the faulting element. Arithmetic on
+    /// a string produces an int leaf, so this is the usual input.
     fn profileInts(fiber: *Fiber, numbers: []const i64) MachineError!u32 {
         var low: i64 = std.math.maxInt(i64);
         var high: i64 = std.math.minInt(i64);
@@ -891,7 +912,8 @@ const NumericParseDriver = struct {
     }
 };
 
-/// What a classified string converts to for `target`, or the word's fault.
+/// Returns the value that a classified string converts to for `target`, or
+/// fails as the conversion word does.
 fn numericParseResult(fiber: *Fiber, classification: lexer.Classification, target: NumericParseTarget) MachineError!Value {
     return switch (classification) {
         .int => |number| switch (target) {
@@ -909,12 +931,12 @@ fn numericParseResult(fiber: *Fiber, classification: lexer.Classification, targe
         },
     };
 }
-/// `(int) each` and `(float) each`: the conversion of every element of the
-/// list beneath the quotation, written straight into the typed result. Each
-/// element converts exactly as its word converts it alone, and a fault is
-/// that word's, with no list position, as the quotation applied per element
-/// reports it. The caller's stack holds the list and quotation until the
-/// result is published.
+/// Starts `(int) each` or `(float) each`, which converts every element of
+/// the list beneath the quotation and writes the results directly into the
+/// typed result. Each element converts exactly as its word converts it
+/// alone. A fault is reported as that word's fault, with no list position,
+/// as the quotation applied to each element would report it. The caller's
+/// stack holds the list and the quotation until the result is pushed.
 pub fn startConversionEach(fiber: *Fiber, target: NumericParseTarget) MachineError!void {
     const items = fiber.stack.items;
     const input = items[items.len - 2];
@@ -940,7 +962,7 @@ fn ConversionEachDriver(comptime target: NumericParseTarget) type {
         input: Value,
         writer: heap.Owned(heap.LeafWriter(kind)),
         index: usize = 0,
-        /// The string element being read, across turns.
+        /// The cursor that reads the current string element, across turns.
         classifier: ?lexer.ClassifyCursor = null,
 
         pub fn advance(fiber: *Fiber, self: *Self) MachineError!machine.WorkProgress {
@@ -973,8 +995,8 @@ fn ConversionEachDriver(comptime target: NumericParseTarget) type {
             self.index += 1;
         }
 
-        /// A non-string element's conversion, null for a string, or the
-        /// word's own type error.
+        /// Returns a non-string element's conversion, or null for a string.
+        /// Fails with the word's own type error for any other element.
         fn atom(fiber: *Fiber, item: Value) MachineError!?heap.LeafElement(kind) {
             return switch (target) {
                 .integer => switch (item) {
@@ -1002,9 +1024,10 @@ fn ConversionEachDriver(comptime target: NumericParseTarget) type {
     };
 }
 
-/// Whether `primitive` runs code a stack summary cannot see or changes
-/// definitions, so no summary may rest on its declared effect: the words
-/// the summary read could mean something else by the time they run.
+/// Whether `primitive` runs code that a stack summary cannot read, or changes
+/// definitions. No summary may depend on such a primitive's declared effect,
+/// because the words that the summary read could refer to something else by
+/// the time they run.
 pub fn unsummarizable(primitive: env.PrimitiveImpl) bool {
     return primitive == &attempt or module_prims.reshapesWords(primitive) or task_prims.starts(primitive);
 }
@@ -1023,8 +1046,9 @@ fn helper(fiber: *Fiber) MachineError!void {
 fn raise(fiber: *Fiber) MachineError!void {
     try startErrorShape(fiber, .raise);
 }
-/// `error.core.valid?`: report, without raising, whether `raise` would accept
-/// the value as an error dict. Sharing the driver keeps one schema.
+/// Implements `error.core.valid?`, which reports, without raising, whether
+/// `raise` would accept the value as an error dict. The two words share the
+/// driver, so there is one definition of the schema.
 pub fn errorValid(fiber: *Fiber) MachineError!void {
     try startErrorShape(fiber, .report);
 }
@@ -1044,8 +1068,9 @@ fn startErrorShape(fiber: *Fiber, outcome: ErrorShapeDriver.Outcome) MachineErro
     };
     try fiber.startDriver(ErrorShapeDriver{ .raised = .init(raised.take()), .keys = keys, .outcome = outcome });
 }
-/// The error-dict schema: a symbol at `kind`, and when present a string at
-/// `msg`, a symbol at `word`, a list of symbols at `trace`, a dict at `data`.
+/// The work driver that checks the error-dict schema: a symbol at `kind`,
+/// and, when they are present, a string at `msg`, a symbol at `word`, a list
+/// of symbols at `trace`, and a dict at `data`.
 const ErrorShapeDriver = struct {
     const Outcome = enum { raise, report };
 
@@ -1108,7 +1133,8 @@ const ErrorShapeDriver = struct {
             .report => .{ .output = .{ .int = 0 } },
         };
     }
-    /// The schema violation in the current field, if any.
+    /// Returns the schema violation in the current field, or null when there
+    /// is none.
     fn invalidField(self: *ErrorShapeDriver, found: ?Value) ?[]const u8 {
         switch (self.field_index) {
             0 => if (found == null or found.? != .symbol)
@@ -1214,8 +1240,8 @@ const StackDisplayDriver = struct {
         }
 
         const text = self.rendered.?.borrow();
-        // Console output is written in chunks of at most 256 bytes, each
-        // charged a unit per byte, so a large display spans turns.
+        // Console output is written in chunks of at most 256 bytes, and each
+        // byte is charged one unit, so a large display spans several turns.
         const end = self.written + fiber.workBudget().take(@min(256, text.len - self.written));
         const complete = end == text.len;
         try writeStackDisplayChunk(fiber, text[self.written..end], complete);
@@ -1279,9 +1305,10 @@ const PrinDriver = struct {
         };
     }
 };
-/// Reads one variable from the immutable session environ snapshot. An unset
-/// variable raises an error because absence has no empty-string representation;
-/// `@attempt`/`result.or-default` is the defaulting idiom.
+/// Reads one variable from the session's immutable snapshot of the host
+/// environment. An unset variable raises an error, because absence has no
+/// empty-string representation. The idiom for a default value is `@attempt`
+/// with `result.or-default`.
 fn getenv(fiber: *Fiber) MachineError!void {
     var name_value = try fiber.popValue();
     defer name_value.deinit();

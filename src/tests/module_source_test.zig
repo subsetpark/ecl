@@ -1,17 +1,18 @@
 //! Module behavior driven entirely through session source.
 //!
-//! These tests hand a `Session` nothing but source strings, so they take the
-//! traceless session heap from `test_heap.zig` rather than
-//! `std.testing.allocator`: leak and invalid-free detection without a stack
-//! trace on every allocation. That is not a cosmetic choice. The same-home TCO
-//! walk below drives twenty thousand activations, and tracing every allocation
-//! along the way cost 15.4s against 4.2s untraced — most of this file's former
-//! runtime, spent recording provenance no assertion here reads.
+//! These tests give a `Session` nothing but source strings. Therefore they use
+//! the traceless session heap from `test_heap.zig` rather than
+//! `std.testing.allocator`. The traceless heap detects leaks and invalid frees
+//! without recording a stack trace for every allocation. This choice matters
+//! for run time: the tail-call walk within one module below runs twenty
+//! thousand activations, and tracing every allocation along the way took
+//! 15.4s instead of 4.2s, recording provenance that no assertion here reads.
 //!
-//! Its sibling `module_test.zig` keeps the tests whose allocator is
-//! load-bearing: the ones that build a value on the host and publish it into a
-//! session, where value and session must agree, and the ones that own a
-//! counting allocator to state a memory bound.
+//! The related file `module_test.zig` holds the tests whose correctness
+//! depends on their allocator: the ones that build a value on the host and
+//! publish it into a session, where the value and the session must use the
+//! same allocator, and the ones that own a counting allocator in order to
+//! state a memory bound.
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
 const intern = @import("../intern.zig");
@@ -36,7 +37,7 @@ test "search: project files supply modules under any filename, several to a file
     try std.testing.expectEqual(@as(i64, 10), runtime.stackItems()[0].int);
     try std.testing.expectEqual(@as(i64, 42), runtime.stackItems()[1].int);
     try std.testing.expectEqual(@as(i64, 7), runtime.stackItems()[2].int);
-    // A loaded file is not executed again, even after removal.
+    // A loaded file is not executed again, even after the file is removed.
     try dir.deleteFile(std.testing.io, "pair.ecl");
     try expectOk(&runtime, "direct.answer sibling.answer");
     // The search path is scanned once per Session.
@@ -201,10 +202,13 @@ test "loader: a found file's load registers only the modules it declares" {
     var runtime = try session.Session.init(backing.allocator(), &.{}, fixture.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
 
-    // A computed registration during the load fails it before its export.
+    // During the load, a registration under a name that the file does not
+    // declare (here, a computed name) makes the load fail before the file's
+    // export is registered.
     try expectErrorContains(&runtime, "root.foo.answer", &.{ "kind domain", "module `root.foo.hidden` is not declared by its source file `", "foo.ecl`" });
-    // Outside the load, a word the file defines registers as the code that
-    // runs it.
+    // Outside the load, a word that the file defines registers with the
+    // registrant of the code that runs it, so it can register a module that
+    // the file does not declare.
     try expectOk(&runtime, "root.bar.register baz.answer root.bar.answer");
     try std.testing.expectEqual(@as(i64, 7), runtime.stackItems()[0].int);
     try std.testing.expectEqual(@as(i64, 2), runtime.stackItems()[1].int);
@@ -240,15 +244,16 @@ fn containsCandidate(items: []const []const u8, expected: []const u8) bool {
     return false;
 }
 
-/// Reflective name listings are sorted and duplicate-free wherever they are
-/// observed, so both module suites state it the same way.
+/// Checks that a reflective name listing is sorted and has no duplicates.
+/// Every listing has this property, so both module suites check it the same
+/// way.
 fn expectSortedUnique(items: []const []const u8) !void {
     for (items[1..], items[0..items.len -| 1]) |current, previous| {
         try std.testing.expect(std.mem.order(u8, previous, current) == .lt);
     }
 }
 
-/// Observation must not intern a name it merely looked for.
+/// Checks that reflection does not intern a name that it only looked up.
 fn expectInternMissing(bytes: []const u8) !void {
     var lookup = intern.lookupCursor(bytes);
     while (true) switch (lookup.advance()) {
@@ -390,9 +395,9 @@ test "module: hot reload commit failure and a word that reloads its own module" 
         "( -- n ) ((2 `x setp ( -- n ) (x) `get def) `m @defm x) `probe def " ++
         "( -- n ) (x) `get def) `m @defm m.probe m.get");
     // `probe` reloads its own module and then reads `x`. A word written in a
-    // module resolves in the module as registered when it is reached, so the
-    // read lands in the registration `probe` just made, as the fresh `m.get`
-    // afterwards does.
+    // module resolves in the module as it is registered when the word is
+    // reached. Therefore the read finds the registration that `probe` just
+    // made, as the new `m.get` afterwards does.
     try std.testing.expectEqual(@as(i64, 2), runtime.stackItems()[0].int);
     try std.testing.expectEqual(@as(i64, 2), runtime.stackItems()[1].int);
     try expectErrorContains(&runtime, "(3 `x setp missing) `m @defm", &.{"kind undefined-word"});
@@ -410,8 +415,8 @@ test "module: effect shape cross-home contract and same-home TCO" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // A module word may omit its annotation entirely; only a malformed
-    // recognized annotation is 'domain.
+    // A module word may omit its annotation entirely. Only a malformed
+    // annotation that is recognized as one raises 'domain.
     try expectOk(&runtime, "((dup) `f def) `fine @defm");
     try expectErrorContains(&runtime, "((a -- b -- c) (dup) `f def) `bad @defm", &.{"kind domain"});
     try expectErrorContains(&runtime, "((a 1 -- b) (dup) `f def) `bad @defm", &.{"kind domain"});
@@ -441,12 +446,14 @@ test "module: import explicitly replaces requested bindings and preserves metada
         .ecl_path = null,
     }), .default, .evaluate);
     defer runtime.deinit();
-    // `average` and `count` share no core word's name, so replacing them is silent.
+    // `average` and `count` do not share a name with any core word, so
+    // replacing them produces no warning.
     try expectOk(&runtime, "(3 `average set ( -- n : \"Count.\") (4) `count def 5 `other set) `stats @defm " ++
         "1 `average set `stats (average count) import average count " ++
         "`count doc \"Count.\" match? `count see");
     try std.testing.expectEqualStrings("", diagnostics.written());
-    // An import is a name alias: reflection shows the definition it selects.
+    // An import creates an alias, and reflection shows the definition that
+    // the alias selects.
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "(-- n : \"Count.\") (4)\n") != null);
     try std.testing.expectEqual(@as(i64, 3), runtime.stackItems()[0].int);
     try std.testing.expectEqual(@as(i64, 4), runtime.stackItems()[1].int);
@@ -490,12 +497,11 @@ test "module: import inside a module body binds module-locally" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // `import` used to reach for top-level publication unconditionally, so a
-    // module root aborted the process on an `unreachable` inside the scope's
-    // publication method. It now takes the same module sink `def` takes there.
+    // Inside a module construction, `import` stores its alias in the module's
+    // image, in the same way that `def` stores a definition there.
     try expectOk(&runtime, "((1) `x def) `src @defm (`src (x) import) `holder @defm holder.x");
     try std.testing.expectEqual(@as(i64, 1), runtime.stackItems()[0].int);
-    // The binding landed exclusively in the image built by `@defm`.
+    // The alias is stored only in the image built by `@defm`.
     try expectErrorContains(&runtime, "x", &.{ "kind undefined-word", "word x" });
 }
 
@@ -515,7 +521,7 @@ test "module: importp binds a module-private forwarding word" {
     // An empty request is refused after construction too.
     try expectOk(&runtime, "((`src () importp) `late def) `later @defm");
     try expectErrorContains(&runtime, "later.late", &.{ "kind domain", "word importp" });
-    // A private import of a missing attribute fails where its word is reached.
+    // A private import of a missing name fails where its word is reached.
     try expectOk(&runtime, "(`src (missing) importp (missing) `y def) `bad @defm");
     try expectErrorContains(&runtime, "bad.y", &.{ "kind undefined-word", "word missing", "trace (`missing `bad.y)" });
 }
@@ -528,13 +534,14 @@ test "scope: an undefined word reports the chain it searched" {
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
     try expectErrorContains(&runtime, "nope", &.{"scope session"});
-    // A module cannot see the session, and says so rather than leaving the
-    // reader to work out why a name they just defined is missing.
+    // A module cannot reach the session, and the error states that, rather
+    // than leaving the reader to work out why a name they just defined is
+    // missing.
     try expectErrorContains(&runtime, "(1) `base def ((base) `r def) `m @defm m.r", &.{
         "scope module",
         "word base",
     });
-    // A dotted reference searched only the registry.
+    // A dotted reference searches only the registry.
     try expectErrorContains(&runtime, "((7) `answer def) `named @defm named.nope", &.{"scope qualified"});
     try expectErrorContains(&runtime, "no.such.word", &.{"scope qualified"});
 }
@@ -546,8 +553,9 @@ test "module: a construction sees only its parameters its own definitions and co
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // A module body's chain is its own definitions then core. A session name
-    // is not in it, however recently it was defined.
+    // A module body's words resolve in the module's own definitions and then
+    // in core. They never resolve to a session definition, however recently
+    // it was defined.
     try expectOk(&runtime, "(1) `base def");
     try expectErrorContains(&runtime, "((base) `read def) `unparameterized @defm unparameterized.read", &.{
         "kind undefined-word",
@@ -556,9 +564,9 @@ test "module: a construction sees only its parameters its own definitions and co
     // Core stays reachable.
     try expectOk(&runtime, "((2 3 +) `go def) `core-only @defm core-only.go");
     try std.testing.expectEqual(@as(i64, 5), runtime.stackItems()[0].int);
-    // This is about the module's own chain only. A homeless word the module
-    // calls — a primitive or an embedded prelude definition — still resolves
-    // against the lexical chain it was defined in.
+    // This applies only to words written in the module. A word that the module
+    // calls but that belongs to no module, such as a primitive or an embedded
+    // prelude definition, still resolves in the root that it was written in.
 }
 
 test "module: a construction body cannot reach session words" {
@@ -568,10 +576,11 @@ test "module: a construction body cannot reach session words" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // Purity comes from the unit-constructor boundary itself: `@defm` runs
-    // the construction body in the image's chain whatever scope its text was
-    // written in, so a bare `k` inside the body is undefined however recently
-    // the session defined one, and the module's construction fails.
+    // The isolation comes from the unit-constructor boundary itself. `@defm`
+    // relinks the construction body to the image's root, whatever root its
+    // text was written in. Therefore a bare `k` inside the body is undefined,
+    // however recently the session defined one, and the module's construction
+    // fails.
     try expectErrorContains(&runtime, "(3) `k def (k `scale set) `body-dep @defm", &.{
         "kind undefined-word",
         "word k",
@@ -700,8 +709,8 @@ test "loader: @load is one isolated unit and preserves file provenance" {
     try std.testing.expectEqual(@as(i64, 7), runtime.stackItems()[1].int);
     try expectOk(&runtime, "loaded.answer");
     try std.testing.expectEqual(@as(i64, 8), runtime.stackItems()[2].int);
-    // The file's stack starts empty and ends empty; the caller's stack is
-    // neither visible to it nor disturbed.
+    // The file's stack starts empty and ends empty. The file can neither read
+    // nor change the caller's stack.
     try expectOk(&runtime, "\"test/acceptance/load-stack.ecl\" @load");
     try std.testing.expectEqual(@as(usize, 3), runtime.stackItems().len);
     try expectErrorContains(&runtime, "\"test/acceptance/load-underflow.ecl\" @load", &.{ "kind underflow", "found 0\"" });
@@ -728,7 +737,7 @@ test "search: ECL_PATH entries supply modules, and a name two entries declare is
     defer runtime.deinit();
     try expectOk(&runtime, "(`attempted (answer) import answer) @attempt pop attempted.answer");
     try std.testing.expectEqual(@as(i64, 3), runtime.stackItems()[0].int);
-    // The import inside the @attempt bound `answer` in the session.
+    // The import inside the @attempt defined the alias `answer` in the session.
     try expectOk(&runtime, "answer");
     try std.testing.expectEqual(@as(i64, 3), runtime.stackItems()[1].int);
     try expectErrorContains(&runtime, "`stats (answer) import answer", &.{ "kind domain", "path-first/stats.ecl` and `", "path-second/stats.ecl`" });
@@ -749,9 +758,9 @@ test "modules: module set and setp publish unannotated constants" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{ .output = &output.writer }), .default, .evaluate);
     defer runtime.deinit();
-    // Registration succeeding is itself the proof that a module definition
-    // may carry no effect at all: `set` publishes the bare capture,
-    // so constants need no value exception and no synthesized metadata.
+    // The successful registration proves that a module definition may have no
+    // effect at all. `set` publishes the bare capture, so constants need no
+    // special case and no synthesized metadata.
     try expectOk(&runtime, "(7 `x set 8 `h setp (-- n) (h) `peek def) `m @defm");
     try expectOk(&runtime, "m.x m.peek");
     try std.testing.expectEqual(@as(i64, 7), runtime.stackItems()[0].int);
@@ -770,22 +779,22 @@ test "modules: cross-home constant references cross unchecked while declared eff
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // A constant reached across a home boundary declares no effect, so no
-    // check frame is installed at all: qualified access, imported access, and
-    // module-internal access agree without one.
+    // A constant reached across a module boundary declares no effect, so no
+    // effect-check frame is installed. Qualified access, imported access, and
+    // access from inside the module all agree without one.
     try expectOk(&runtime, "(7 `x set 8 `h setp (-- n) (h) `peek def) `m @defm");
     try expectOk(&runtime, "m.x `m (x) import x m.peek");
     try std.testing.expectEqual(@as(usize, 3), runtime.stackItems().len);
     try std.testing.expectEqual(@as(i64, 7), runtime.stackItems()[0].int);
     try std.testing.expectEqual(@as(i64, 7), runtime.stackItems()[1].int);
     try std.testing.expectEqual(@as(i64, 8), runtime.stackItems()[2].int);
-    // The frame is a real contract for `(-- value)` declarations: a module
-    // word declaring it and leaving two values is a contract violation.
+    // The frame still checks `(-- value)` declarations: a module word that
+    // declares that effect and leaves two values violates its contract.
     try expectErrorContains(
         &runtime,
         "((-- value) (1 2) `two def) `liar @defm liar.two",
-        // Seeded/observed are absolute stack depths, so assert the parts that
-        // do not depend on what this session left on the stack.
+        // The error reports absolute stack depths, so the test asserts only
+        // the parts that do not depend on what this session left on the stack.
         &.{ "kind contract", "word liar.two", "declared (0 -- 1)" },
     );
 }
@@ -817,8 +826,7 @@ test "module: a module word runs a caller's quotation in the caller's chain" {
     // the activation applying it belongs to the module.
     try expectOk(&runtime, "((|q| 2 q apply) `invoke def) `m @defm (1 +) `bump def (bump) m.invoke");
     try std.testing.expectEqual(@as(i64, 3), runtime.stackItems()[0].int);
-    // The stdlib higher-order words are the same case, and the second of
-    // ticket ecl#4's two reproductions.
+    // The stdlib higher-order words are the same case.
     try expectOk(&runtime, "[1] result.ok (bump) result.map pop");
 }
 
@@ -829,10 +837,11 @@ test "module: every container the reader built inside a body is the module's tex
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // Three spellings of one thing. A quotation the reader built inside the
-    // body refers to the image whatever container holds it, so all three reach the
-    // module's own private rather than the session's binding. The dict literal
-    // is the one that used to disagree, because the restamp stopped at dicts.
+    // Three spellings of one thing. A quotation that the reader built inside
+    // the body refers to the image whatever container holds it. Therefore all
+    // three reach the module's own private definition rather than the
+    // session's definition. The dict literal checks that relinking continues
+    // into dicts.
     try expectOk(&runtime, "(10) `k def");
     try expectOk(&runtime, "((99) `k defp [(k)] `d setp ( -- n ) (d first apply) `go def) `l @defm l.go");
     try std.testing.expectEqual(@as(i64, 99), runtime.stackItems()[0].int);
@@ -840,7 +849,8 @@ test "module: every container the reader built inside a body is the module's tex
     try std.testing.expectEqual(@as(i64, 99), runtime.stackItems()[1].int);
     try expectOk(&runtime, "((99) `k defp (a) ((k)) dict.zip `d setp ( -- n ) (d `a at apply) `go def) `td @defm td.go");
     try std.testing.expectEqual(@as(i64, 99), runtime.stackItems()[2].int);
-    // And with no private to find, the session binding is still not reachable.
+    // When the module has no private definition, the session definition is
+    // still not reachable.
     try expectErrorContains(
         &runtime,
         "({a (k)} `d setp ( -- n ) (d `a at apply) `go def) `leak @defm leak.go",
@@ -855,10 +865,10 @@ test "module: an undefined word reports the chain its own scope searched" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // The reported chain comes from the word's own scope independently of the
-    // running activation. A caller's quotation applied by a module word searched the
-    // caller, and saying `'module` there would point to the one place it did not
-    // look.
+    // The reported search comes from the word's own root, independently of
+    // the running activation. A caller's quotation applied by a module word
+    // searched the caller's root, so reporting `'module` there would point to
+    // the one place the search did not look.
     try expectOk(&runtime, "((|q| q apply) `invoke def) `m @defm");
     try expectErrorContains(&runtime, "(nope) m.invoke", &.{ "word nope", "scope session" });
     try expectErrorContains(&runtime, "((missing) `f def) `own @defm own.f", &.{ "word missing", "scope module" });
@@ -872,8 +882,7 @@ test "module: a session quotation still resolves in the session" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // Unchanged by the label rule: the session wrote these, so the session is
-    // where they resolve.
+    // The session wrote these words, so they resolve in the session.
     try expectOk(&runtime, "(7) `mine def [1 2] (pop mine) each first");
     try std.testing.expectEqual(@as(i64, 7), runtime.stackItems()[0].int);
     try expectOk(&runtime, "(pop pop 42) `+ def [1 2 3] 0 (+) fold");
@@ -887,16 +896,17 @@ test "module: a construction body's own words resolve in the current registratio
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // What a body stages is invisible until the module is registered, so on
-    // a first registration the body's own words see core alone.
+    // The names that a body stages cannot be reached until the module is
+    // registered. Therefore, on a first registration, the body's own words
+    // resolve only in core.
     try expectErrorContains(&runtime, "((1) `k def k `seen set) `staged @defm", &.{
         "kind undefined-word",
         "word k",
         "scope module",
     });
     try expectOk(&runtime, "((1) `k def) `staged @defm");
-    // During a reload they see the registration being replaced: `k` here is
-    // the previous definition, not the one the body has just staged.
+    // During a reload, they resolve in the registration being replaced: `k`
+    // here is the previous definition, not the one the body has just staged.
     try expectOk(&runtime, "((2) `k def k `seen set) `staged @defm staged.seen staged.k");
     try std.testing.expectEqual(@as(i64, 1), runtime.stackItems()[0].int);
     try std.testing.expectEqual(@as(i64, 2), runtime.stackItems()[1].int);
@@ -1049,8 +1059,8 @@ test "module source: construction refusal reaches helper words and nested attemp
         "(((1) @spawn) `start def start) `helper @defm",
         &.{ "kind undefined-word", "word start" },
     );
-    // An `@attempt` inside the body observes the refusal as data; construction
-    // then completes without having started a task.
+    // An `@attempt` inside the body receives the refusal as data, and the
+    // construction then completes without having started a task.
     try expectOk(&runtime, "(((1) @spawn) @attempt `err at `kind at `k set) `nested @defm nested.k task.pending len");
     var stack = try runtime.stackDisplay();
     defer stack.deinit();
@@ -1067,8 +1077,9 @@ test "module: core-qualified words link to core's slot wherever they are written
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // A module that shadows `first` still quotes: a quote pushes its symbol
-    // without running any `first`, and `core.first` is core's wherever written.
+    // A module that shadows `first` can still quote, because a quote pushes
+    // its symbol without running any `first`. `core.first` refers to core's
+    // `first` wherever it is written.
     try expectOk(&runtime, "((pop 99) `first def (`k) `go def ((1 2) core.first) `head def) `shadow @defm");
     try expectOk(&runtime, "shadow.go `k match? shadow.head 1 = and (7 8) shadow.first 99 = and " ++
         "{kind user msg \"core-qualified words resolve in core\"} assert");

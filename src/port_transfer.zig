@@ -1,4 +1,7 @@
-//! Shared scope transfers and bounded byte transfers for every port backend.
+//! Code that every port backend uses: transfers of a port between task
+//! scopes, resource allocation with a capacity quota, and bounded byte reads
+//! and writes. In this file, the type parameter `Record` is a port's state
+//! record.
 const std = @import("std");
 const heap = @import("heap.zig");
 const list = @import("list.zig");
@@ -8,9 +11,9 @@ const Value = @import("value.zig").Value;
 const external = @import("external.zig");
 const scheduler = @import("scheduler.zig");
 
-fn InitialPublication(comptime Cell: type, comptime ownership: fn (*Cell) *external.Ownership) type {
+fn InitialPublication(comptime Record: type, comptime ownership: fn (*Record) *external.Ownership) type {
     return struct {
-        cell: *Cell,
+        cell: *Record,
         pub fn lock(self: *@This()) void {
             std.Io.Threaded.mutexLockUncancelable(&self.cell.mutex);
         }
@@ -26,25 +29,29 @@ fn InitialPublication(comptime Cell: type, comptime ownership: fn (*Cell) *exter
     };
 }
 
-/// Publish membership and ownership atomically. The caller retains the cell
-/// and owns backend rollback on failure.
-pub fn publishScope(comptime Cell: type, cell: *Cell, scope: *scheduler.TaskScope, comptime ownership: fn (*Cell) *external.Ownership) error{ OutOfMemory, ScopeClosing }!void {
-    var publication: InitialPublication(Cell, ownership) = .{ .cell = cell };
+/// Adds the port record `cell` to `scope`, and records that ownership in the
+/// record, in one atomic step. On failure, the caller still owns the record
+/// and must roll back the backend.
+pub fn publishScope(comptime Record: type, cell: *Record, scope: *scheduler.TaskScope, comptime ownership: fn (*Record) *external.Ownership) error{ OutOfMemory, ScopeClosing }!void {
+    var publication: InitialPublication(Record, ownership) = .{ .cell = cell };
     var members: [16]?external.ScopeMember = @splat(null);
-    members[0] = external.scopeMember(Cell, cell);
+    members[0] = external.scopeMember(Record, cell);
     if (!try scope.scheduler.publishExternalBatch(scope, members, &publication)) return error.ScopeClosing;
 }
 
-/// The backend supplies only its locked lifetime predicate and ownership
-/// location. This boundary owns lock ordering, origin authorization, destination
-/// attachment, revalidation, and consuming rollback for every port kind.
+/// Returns the functions that move a port from one task scope to another. The
+/// backend supplies only `live`, which it evaluates under its lock, and
+/// `ownership`, which locates the ownership field. This code handles the rest
+/// for every kind of port: the lock order, the check that the origin scope
+/// owns the port, the attachment to the destination, the second check under
+/// the publication locks, and the rollback.
 pub fn ScopeTransfer(
-    comptime Cell: type,
-    comptime ownership: fn (*Cell) *external.Ownership,
-    comptime live: fn (*Cell) bool,
+    comptime Record: type,
+    comptime ownership: fn (*Record) *external.Ownership,
+    comptime live: fn (*Record) bool,
 ) type {
     return struct {
-        pub fn prepare(cell: *Cell, from: *heap.ScopeIdentity, to: *heap.ScopeIdentity) heap.PortTransferError!void {
+        pub fn prepare(cell: *Record, from: *heap.ScopeIdentity, to: *heap.ScopeIdentity) heap.PortTransferError!void {
             const destination = scheduler.TaskScope.fromIdentity(to);
             std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
             const rejected: ?heap.PortTransferError = if (!live(cell)) error.Closed else switch (ownership(cell).*) {
@@ -55,18 +62,19 @@ pub fn ScopeTransfer(
             std.Io.Threaded.mutexUnlock(&cell.mutex);
             if (rejected) |err| return err;
 
-            // Prepared storage grants no cancellation authority. Revalidate
-            // the origin under both publication locks before linking the
-            // destination: even a transient stale membership could cancel a
-            // resource that has already moved to another owner.
+            // The storage prepared so far grants no authority to cancel the
+            // port. The origin must be checked again under both publication
+            // locks before the destination is linked, because a stale
+            // membership, even briefly, could cancel a resource that has
+            // already moved to another owner.
             var publication: Publication = .{ .cell = cell, .origin = from };
             var incoming: [16]?external.ScopeMember = @splat(null);
-            incoming[0] = external.scopeMember(Cell, cell);
+            incoming[0] = external.scopeMember(Record, cell);
             if (!try destination.scheduler.publishExternalBatch(destination, incoming, &publication)) return error.Closed;
         }
 
         const Publication = struct {
-            cell: *Cell,
+            cell: *Record,
             origin: *heap.ScopeIdentity,
             pub fn lock(self: *@This()) void {
                 std.Io.Threaded.mutexLockUncancelable(&self.cell.mutex);
@@ -85,14 +93,14 @@ pub fn ScopeTransfer(
             }
         };
 
-        pub fn commit(cell: *Cell) void {
+        pub fn commit(cell: *Record) void {
             std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
             var detached = ownership(cell).commitTransfer();
             std.Io.Threaded.mutexUnlock(&cell.mutex);
             detached.detachAll();
         }
 
-        pub fn abort(cell: *Cell) void {
+        pub fn abort(cell: *Record) void {
             std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
             var detached = ownership(cell).abortTransfer();
             std.Io.Threaded.mutexUnlock(&cell.mutex);
@@ -101,30 +109,33 @@ pub fn ScopeTransfer(
     };
 }
 
-/// Factory-owned storage and capacity. Backend initialization cannot extract
-/// or duplicate quota authority; rollback returns it with the allocation.
+/// Returns the functions that allocate a port record together with one unit
+/// of its issuer's capacity quota. The factory owns the storage and the
+/// capacity. Backend initialization cannot take the capacity out or copy it,
+/// and a rollback returns the capacity together with the allocation.
 pub fn Resource(
-    comptime Cell: type,
+    comptime Record: type,
     comptime Issuer: type,
     comptime allocatorOf: fn (*Issuer) std.mem.Allocator,
     comptime reserve: anytype,
     comptime release: fn (*Issuer) void,
 ) type {
     return struct {
-        // Capacity lives in the allocation, never in a transferable value.
-        // Copies of a cell pointer cannot duplicate its capacity obligation.
+        // The capacity is recorded in the allocation, never in a value that
+        // can be passed around. As a result, copying a pointer to the record
+        // cannot duplicate the obligation to return the capacity.
         const Allocation = struct {
             issuer: *Issuer,
             allocator: std.mem.Allocator,
             capacity: enum { held, returned } = .held,
-            cell: Cell,
+            cell: Record,
         };
-        fn allocation(cell: *Cell) *Allocation {
+        fn allocation(cell: *Record) *Allocation {
             return @alignCast(@fieldParentPtr("cell", cell));
         }
         pub fn create(issuer: *Issuer, args: anytype, comptime initialize: anytype) (error{OutOfMemory} ||
             @typeInfo(@typeInfo(@TypeOf(reserve)).@"fn".return_type.?).error_union.error_set ||
-            @typeInfo(@typeInfo(@TypeOf(initialize)).@"fn".return_type.?).error_union.error_set)!*Cell {
+            @typeInfo(@typeInfo(@TypeOf(initialize)).@"fn".return_type.?).error_union.error_set)!*Record {
             try reserve(issuer);
             errdefer release(issuer);
             const allocator = allocatorOf(issuer);
@@ -133,14 +144,17 @@ pub fn Resource(
             owned.issuer = issuer;
             owned.allocator = allocator;
             owned.capacity = .held;
-            // Initialization owns its partial backend resources on failure;
-            // this factory owns storage and capacity on every exit path.
+            // If initialization fails, it releases the backend resources it
+            // created. This function releases the storage and the capacity on
+            // every failure path.
             try @call(.auto, initialize, .{ &owned.cell, issuer } ++ args);
             return &owned.cell;
         }
-        /// Called by terminal retirement under the resource's lifetime lock.
-        /// Retained metadata keeps its allocation, but no longer holds quota.
-        pub fn retire(cell: *Cell) void {
+        /// Returns the capacity to the issuer, if it has not already been
+        /// returned. Final retirement calls this function while it holds the
+        /// resource's lifetime lock. Afterward, the record keeps its allocation
+        /// but no longer holds any capacity.
+        pub fn retire(cell: *Record) void {
             const owned = allocation(cell);
             switch (owned.capacity) {
                 .held => {
@@ -150,8 +164,9 @@ pub fn Resource(
                 .returned => {},
             }
         }
-        /// Consumes final allocation ownership after backend destruction.
-        pub fn destroy(cell: *Cell) void {
+        /// Returns any remaining capacity and frees the allocation. The caller
+        /// must have destroyed the backend first.
+        pub fn destroy(cell: *Record) void {
             const owned = allocation(cell);
             const allocator = owned.allocator;
             retire(cell);
@@ -163,8 +178,10 @@ pub fn Resource(
 pub const ReadProgress = union(enum) { pending, eof, data: usize };
 pub const WriteProgress = union(enum) { pending, written: usize };
 
-/// A backend supplies read, readSource, and endRead. The caller transfers an
-/// active reader and its port value only after driver allocation succeeds.
+/// Returns a work driver that reads one chunk of bytes from a port. The
+/// backend supplies `read`, `readSource`, and `endRead`. The caller hands over
+/// its active read and its port value only after the driver has been
+/// allocated.
 pub fn ReadDriver(comptime Backend: type) type {
     return struct {
         const Self = @This();
@@ -214,12 +231,16 @@ pub fn ReadDriver(comptime Backend: type) type {
     };
 }
 
-/// The encoding and writing phases each own the reserved write ticket.
-/// Completion consumes the ticket and retains only the encoded buffer for
-/// cleanup. Failure leaves every resource owned by the driver.
-/// Backend.WritePermit is an owning capability value: write borrows it,
-/// while finish and cancel consume it. Typed backend unions need no extra
-/// allocation to participate in the common transfer state machine.
+/// Returns a work driver that writes a byte list to a port. The driver first
+/// encodes the list, then writes it. In both phases, the phase owns the
+/// writer's permit. On completion, the driver finishes the permit and keeps
+/// only the encoded buffer, for cleanup. On failure, the driver still owns
+/// every resource, and `deinit` releases them.
+///
+/// `Backend.WritePermit` is an owning value: `write` uses it without taking
+/// ownership, and `finish` and `cancel` take ownership of it. Because the
+/// permit is a typed value, a backend's tagged union of permits needs no extra
+/// allocation to use this common driver.
 pub fn WriteDriver(comptime Backend: type) type {
     return struct {
         const Self = @This();
@@ -282,14 +303,15 @@ pub fn WriteDriver(comptime Backend: type) type {
                 self.state = .{ .complete = bytes };
                 return .completed;
             }
-            // Encoding and I/O share this turn's allowance. Do not offer the
-            // backend bytes the remaining budget cannot pay for.
+            // Encoding and the write share the work budget of this turn, so
+            // the backend is given no more bytes than the remaining budget
+            // can pay for.
             const limit = @min(source.len - state.offset, fiber.workBudget().remaining);
             if (limit == 0) return .stepped;
             return switch (try self.backend.write(fiber, state.permit, source[state.offset..][0..limit])) {
                 .written => |count| progressed: {
                     state.offset += count;
-                    // A write is charged a unit per byte it moved.
+                    // A write is charged one unit for each byte it moved.
                     _ = fiber.workBudget().take(count);
                     break :progressed .stepped;
                 },

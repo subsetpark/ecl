@@ -1,5 +1,5 @@
-//! Task mailboxes as a program observes them: the `'address` value kind and
-//! the words that mint one. Every case runs whole source through a public
+//! Task mailboxes as a program uses them: the `'address` value kind and the
+//! words that create an address. Every case runs whole source through a public
 //! Session and compares the printed stack or the printed error.
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
@@ -65,9 +65,10 @@ test "mailbox: addresses identify a task mailbox and are opaque" {
     try expectStack(&runtime, "(1) @spawn dup task.address swap task.address match?", "1");
     try expectStack(&runtime, "(1) @spawn task.address (1) @spawn task.address match?", "0");
     try expectStack(&runtime, "(1) @spawn task.address type", "address");
-    // The address survives the task: it is derived after the result is in.
+    // An address remains valid after its task finishes. This case takes the
+    // address after the task's result is available.
     try expectStack(&runtime, "(1) @spawn dup task.await pop task.address type", "address");
-    // An address prints as an unreadable marker carrying the task's number.
+    // An address prints as an unreadable marker that contains the task's number.
     try expectStack(&runtime, "(1) @spawn dup task.address str 9 take swap str 6 take", "\"<address:\" \"<task:\"");
     try expectStack(&runtime, "(1) @spawn dup task.address str 9 drop swap str 6 drop match?", "1");
     try expectError(&runtime, "\"<address:1>\" parse", .{ .name = "address marker", .source = "", .kind = "parse" });
@@ -141,8 +142,9 @@ fn pressureCase(workers: usize) !void {
     defer inputs.deinit();
     var runtime = try openPool(&inputs, workers);
     defer runtime.deinit();
-    // The receiver is asleep while forty messages arrive, so the sender
-    // parks at the sixteenth and resumes as the receiver drains.
+    // The receiver sleeps while forty messages are sent. Therefore the sender
+    // parks at the sixteenth message, and it resumes as the receiver takes
+    // messages out of the mailbox.
     try expectStack(
         &runtime,
         "(20 clock.sleep 40 (task.receive) times 40 pack) @spawn dup task.address `box set " ++
@@ -179,8 +181,9 @@ test "mailbox: a composed request and reply round trip through a helper task" {
     defer inputs.deinit();
     var runtime = try openSession(&inputs);
     defer runtime.deinit();
-    // The caller spawns a helper whose address travels as 'from and whose
-    // result is the reply; the only bound is task.await-for.
+    // The caller spawns a helper. The caller sends the helper's address as
+    // 'from, and the helper's result is the reply. The only time limit is the
+    // one that task.await-for sets.
     try expectStack(
         &runtime,
         "(|a v| (task.receive) @spawn dup task.address {} `value v put `from rolldown put a swap task.send task.await `ok at first) `ask def " ++

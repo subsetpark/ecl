@@ -1,9 +1,9 @@
 //! Public behavior of unit constructor boundaries.
 //!
-//! A constructed unit starts on an empty stack, except that a `@give` child
-//! starts on the ports it was given. A caller that wants a unit to start on
-//! values builds them into the body, and underflow against the boundary says
-//! so.
+//! A constructed unit starts with an empty stack, except that a `@give` child
+//! starts with the ports it was given. A caller that wants a unit to start with
+//! values builds them into the body. When a body underflows at the boundary,
+//! the underflow error states that it did.
 //!
 //! Every test here goes through the ordinary `Session` interface. Nothing
 //! inspects interpreter representation.
@@ -25,8 +25,9 @@ fn expectOk(runtime: *session.Session, source: []const u8) !void {
     }
 }
 
-/// Run one source, assert the values it left, then drain them: the session
-/// stack persists across submissions, so every case starts and ends empty.
+/// Runs one source, checks the values it left, and then pops them. The session
+/// stack persists across submissions, so every case must start and end with an
+/// empty stack.
 fn expectStack(runtime: *session.Session, source: []const u8, expected: []const u8) !void {
     try expectOk(runtime, source);
     {
@@ -83,7 +84,8 @@ test "unit boundaries: initial values reach every unit constructor in list order
     try expectStack(&runtime, "(10 3 -) @attempt", "{ok [7]}");
     try expectStack(&runtime, "(10 3 -) @spawn task.await", "{ok [7]}");
     try expectStack(&runtime, "10 3 pair (-) cat @attempt", "{ok [7]}");
-    // The element is deepest in each child stack, beneath what the body pushes.
+    // In each child stack, the element is the deepest value, beneath the values
+    // that the body pushes.
     try expectStack(&runtime, "[1 2] (10 -) @each", "[-9 -8]");
     // The given ports are the child's whole initial stack.
     try expectStack(&runtime, "[] (stack) @give task.await", "{ok (())}");
@@ -97,7 +99,8 @@ test "unit boundaries: a constructed unit starts on an empty stack" {
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
 
-    // The caller's 9 is out of reach: the body underflows against its own floor.
+    // The body cannot reach the caller's 9, so it underflows at its own
+    // boundary.
     try expectStack(
         &runtime,
         "9 (1 +) @attempt nip `err at `msg at",
@@ -112,7 +115,8 @@ test "unit boundaries: a constructed unit starts on an empty stack" {
         "kind underflow",
         "+ needs 2 stack values, but found 1\"",
     });
-    // `@each` is prelude code over `@spawn`: each child holds only its element.
+    // `@each` is prelude code built on `@spawn`, so each child starts with only
+    // its element.
     try expectErrorContains(&runtime, "9 [1] (+) @each", &.{
         "kind underflow",
         "+ needs 2 stack values, but found 1\"",
@@ -126,16 +130,16 @@ test "unit boundaries: large bodies preserve order and postconditions" {
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
 
-    // 512 values built into a body arrive in list order, so folding pairwise
-    // from the top still reaches the deepest one.
+    // The 512 values built into a body are pushed in list order, so adding
+    // pairwise from the top still reaches the deepest value.
     try expectStack(&runtime, "512 range (511 (+) times) cat @attempt `ok at", "[130816]");
-    // One body initializes a whole fan-out identically.
+    // One body initializes every child of a fan-out in the same way.
     try expectStack(&runtime, "64 range (1 +) @each len", "64");
-    // More values than one scheduler step copies, so the list order has to
-    // survive the slice boundary: popping all but the deepest leaves the first
-    // element of the list.
+    // The body holds more values than one scheduler step copies, so the list
+    // order must be kept across the step boundary. Popping all values but the
+    // deepest leaves the first element of the list.
     try expectStack(&runtime, "300 range (299 (pop) times) cat @attempt `ok at", "[0]");
-    // And a child's element stays deepest beneath the 300 values its body
-    // pushes.
+    // A child's element also stays deepest, beneath the 300 values that its
+    // body pushes.
     try expectStack(&runtime, "[7] 300 range (300 (pop) times) cat @each", "[7]");
 }

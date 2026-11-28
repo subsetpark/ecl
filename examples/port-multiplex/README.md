@@ -2,9 +2,10 @@
 
 This deterministic ABI v5 fixture models independent message channels on one
 connection. Each channel is an opaque dependent resource with its own operation
-lane. Full output on one channel leaves sibling channels runnable. Cancelling a
-channel exchange permits another exchange on the same channel after its
-controller acknowledges cancellation.
+lane. When one channel's output is full, its sibling channels can still make
+progress. After a channel exchange is cancelled and its controller
+acknowledges the cancellation, another exchange can run on the same
+channel.
 
 From the repository root:
 
@@ -23,12 +24,13 @@ Expected output:
 'cancelled
 ```
 
-The disconnect operation reports a resource failure after accepting its final
-diagnostic. That exchange retains its buffered diagnostic and terminal error.
-The connection interrupts dependent channels, including those transferred to
-other task scopes. Closing the connection joins all channel cleanup. Retained
-channel identities remain opaque ports whose operations fail after closure.
+The disconnect operation accepts its final diagnostic, and then it reports a
+resource failure. That exchange keeps its buffered diagnostic and its terminal
+error. The connection interrupts its dependent channels, including channels
+that were transferred to other task scopes. Closing the connection joins the
+cleanup of every channel. A channel value that a program keeps remains an
+opaque port, and operations on it fail after the channel is closed.
 
-The [native SDK fixture](../../test/native/ports.zig) models the protocol without
-network access. It does not invoke the interpreter or implement automatic
-reconnection.
+The [native SDK fixture](../../test/native/ports.zig) models the protocol
+without network access. It does not call into the interpreter, and it does not
+implement automatic reconnection.

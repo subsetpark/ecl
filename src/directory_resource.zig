@@ -1,6 +1,9 @@
-//! Scope-owned filesystem handles share one fixed-size closure protocol.
-//! Directory operations acquire independent descriptors before leaving the
-//! lifetime lock; lock handles remain nominally distinct from directory roots.
+//! Filesystem handles that a task scope owns: directories, enumerations,
+//! staging directories, streamed files, readers, and locks. Every kind of
+//! handle closes through the same protocol, which uses fixed-size state. A
+//! directory operation opens its own descriptor before it releases the
+//! lifetime lock. A lock handle has a type distinct from a directory handle,
+//! so one cannot be used as the other.
 const std = @import("std");
 const heap = @import("heap.zig");
 const external = @import("external.zig");
@@ -256,8 +259,10 @@ pub fn isEnumeration(item: Value) bool {
     return resource.Resource.project(EnumerationRecord, item) != null;
 }
 
-/// Consumes dir on either outcome. A staging owner's closure also joins any
-/// enumeration opened through its roots or dependent descendants.
+/// Creates an enumeration resource for `dir`. This function takes ownership of
+/// `dir` on success and on failure. When `parent` is a staging directory or
+/// one of its dependent descendants, closing the staging directory also waits
+/// for this enumeration to close.
 pub fn adoptEnumeration(access: *external.FilesystemAccess, scope: *scheduler.TaskScope, dir: std.Io.Dir, parent: Value) error{ OutOfMemory, ScopeClosing }!Value {
     const group = dependentGroup(parent, scope) catch |err| {
         dir.close(fs.hostIo(access));
@@ -267,8 +272,9 @@ pub fn adoptEnumeration(access: *external.FilesystemAccess, scope: *scheduler.Ta
     return adoptHandle(Enumeration, access, scope, .{ .dir = dir, .iterator = dir.iterate() }, group);
 }
 
-/// Advances at most one directory entry. Names are copied before unlocking;
-/// callers own their result independently of later reads or resource closure.
+/// Reads at most one directory entry. The entry's name is copied before the
+/// lock is released, so the caller's result stays valid after later reads and
+/// after the resource closes.
 pub fn next(item: Value) Next {
     const cell = resource.Resource.project(EnumerationRecord, item) orelse return .closed;
     std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
@@ -289,8 +295,10 @@ pub fn next(item: Value) Next {
     return .{ .entry = result };
 }
 
-/// Consumes the directory on success and failure. The issuer survives escaped
-/// closed language values; operational scope membership ends only after close.
+/// Creates a directory resource for `dir`. This function takes ownership of
+/// `dir` on success and on failure. The issuer identity stays alive while a
+/// program still holds a closed resource value. The resource's task scope
+/// membership ends only after the resource closes.
 pub fn adopt(access: *external.FilesystemAccess, scope: *scheduler.TaskScope, dir: std.Io.Dir) error{ OutOfMemory, ScopeClosing }!Value {
     return adoptHandle(std.Io.Dir, access, scope, dir, null);
 }
@@ -301,11 +309,12 @@ pub fn adoptLock(access: *external.FilesystemAccess, scope: *scheduler.TaskScope
 
 const FileRecord = Handle(std.Io.File);
 
-/// A file opened for reading, as `fs.open-reader` returns it: the scope owns
-/// the file through a handle cell exactly as it owns a lock, and the value
-/// the program holds is a reader endpoint over that cell, so `stream.read` and
-/// the words over it apply unchanged and `port.close` closes the file. The
-/// scope closing closes it too; a read after that is `'io`.
+/// A file opened for reading, which `fs.open-reader` returns. The task scope
+/// owns the file through a handle record, in the same way that it owns a
+/// lock. The value that the program holds is a reader endpoint over that
+/// record. Therefore `stream.read` and the words built on it work without
+/// change, and `port.close` closes the file. When the task scope closes, it
+/// also closes the file, and a later read raises an `'io` error.
 pub const FileReader = struct {
     memory: std.mem.Allocator,
     cell: *FileRecord,
@@ -378,13 +387,15 @@ pub fn adoptReader(access: *external.FilesystemAccess, scope: *scheduler.TaskSco
     const issuer = fs.resourceIssuer(access);
     const reader = try issuer.allocator().create(FileReader);
     errdefer issuer.allocator().destroy(reader);
-    // The endpoint takes over the cell's creation reference, as a resource
-    // value would; the scope holds its own through publication.
+    // The endpoint takes over the reference that creating the record
+    // returned, as a resource value would. The task scope holds its own
+    // reference, which it took when the record was published.
     reader.* = .{ .memory = issuer.allocator(), .cell = cell, .io = fs.hostIo(access) };
     return try endpoints.Endpoint.create(FileReader, .reader, issuer.next(), reader);
 }
 
-// Consumes the object on either outcome.
+// Creates a resource value for `dir`. This function takes ownership of `dir`
+// on success and on failure.
 fn adoptHandle(comptime Object: type, access: *external.FilesystemAccess, scope: *scheduler.TaskScope, dir: Object, dependent: ?*scheduler.ExternalGroup) error{ OutOfMemory, ScopeClosing }!Value {
     const ResourceRecord = Handle(Object);
     const cell = try adoptRecord(Object, access, scope, dir, dependent);
@@ -395,10 +406,10 @@ fn adoptHandle(comptime Object: type, access: *external.FilesystemAccess, scope:
     };
 }
 
-/// The scope-owned cell behind every handle resource: created, published
-/// into the scope, and attached to its parent's group. The caller wraps it
-/// as a resource value or as an endpoint. Consumes the object on either
-/// outcome.
+/// Creates the handle record behind every handle resource, publishes it into
+/// `scope`, and attaches it to its parent's group. The caller wraps the record
+/// as a resource value or as an endpoint. This function takes ownership of
+/// `dir` on success and on failure.
 fn adoptRecord(comptime Object: type, access: *external.FilesystemAccess, scope: *scheduler.TaskScope, dir: Object, dependent: ?*scheduler.ExternalGroup) error{ OutOfMemory, ScopeClosing }!*Handle(Object) {
     const issuer = @import("filesystem_port.zig").resourceIssuer(access);
     const io = @import("filesystem_port.zig").hostIo(access);
@@ -430,7 +441,8 @@ pub fn isStage(item: Value) bool {
     return resource.Resource.project(StageRecord, item) != null;
 }
 
-/// Consumes the private stage on either outcome.
+/// Creates a resource for a private staging directory. This function takes
+/// ownership of `stage` on success and on failure.
 pub fn adoptStage(access: *external.FilesystemAccess, scope: *scheduler.TaskScope, stage: *Stage, parent: Value) error{ OutOfMemory, ScopeClosing }!Value {
     const group = dependentGroup(parent, scope) catch |err| {
         stage.retire();
@@ -440,8 +452,10 @@ pub fn adoptStage(access: *external.FilesystemAccess, scope: *scheduler.TaskScop
     return adoptHandle(*Stage, access, scope, stage, group);
 }
 
-/// Consumes dir on either outcome. Descendants of staging share its permanent
-/// dependency group even if their task ownership is transferred.
+/// Creates a resource for a child directory of `parent`. This function takes
+/// ownership of `dir` on success and on failure. A descendant of a staging
+/// directory stays in the staging directory's dependency group permanently,
+/// even if its task scope ownership is transferred.
 pub fn adoptChild(access: *external.FilesystemAccess, scope: *scheduler.TaskScope, dir: std.Io.Dir, parent: Value) error{ OutOfMemory, ScopeClosing }!Value {
     const group = dependentGroup(parent, scope) catch |err| {
         dir.close(fs.hostIo(access));
@@ -451,8 +465,10 @@ pub fn adoptChild(access: *external.FilesystemAccess, scope: *scheduler.TaskScop
     return adoptHandle(std.Io.Dir, access, scope, dir, group);
 }
 
-/// Consumes a stream on either outcome. Its root lease joins directory close;
-/// permanent staging dependency also survives a task transfer.
+/// Creates a resource for a streamed file. This function takes ownership of
+/// `stream` on success and on failure. Closing the parent directory waits for
+/// the stream's root selection to be released. The stream's dependency on a
+/// staging directory also stays in place after a task scope transfer.
 pub fn adoptStream(access: *external.FilesystemAccess, scope: *scheduler.TaskScope, stream: *Stream, parent: Value) error{ OutOfMemory, ScopeClosing }!Value {
     const group = dependentGroup(parent, scope) catch |err| {
         stream.retire();
@@ -540,7 +556,8 @@ pub const WriteClaim = opaque {
         owned.complete = true;
         return .written;
     }
-    /// Consumes the claim. Interrupted construction poisons future publication.
+    /// Destroys the claim. If the write did not complete, the stream is marked
+    /// as failed, so the file can never be published.
     pub fn deinit(self: *WriteClaim) void {
         const owned = self.state();
         const permit = owned.permit;
@@ -585,8 +602,11 @@ fn dependentGroup(parent: Value, scope: *scheduler.TaskScope) error{ OutOfMemory
 }
 
 pub const Commit = union(enum) { pending: external.ReadinessSource, failed: fs.Reason, committed, closed };
-/// Seals admission before waiting. Failure retains a sealed private stage;
-/// closing that value joins rollback. Success cannot subsequently roll back.
+/// Publishes a staging directory under its destination name. The function
+/// stops admitting new operations before it waits for existing ones. On
+/// failure, the value still holds the sealed private stage, and closing that
+/// value waits for the rollback. After success, the publication cannot be
+/// rolled back.
 pub fn commit(item: Value) Commit {
     const cell = resource.Resource.project(StageRecord, item) orelse return .closed;
     return commitCell(StageRecord, cell);
@@ -614,7 +634,8 @@ fn commitCell(comptime Record: type, cell: *Record) Commit {
         }
         return .{ .pending = external.readinessSource(Record, cell, 1) };
     }
-    // This fixed namespace operation is serialized with cancellation.
+    // The rename is a single fixed operation, and it runs under the lock, so
+    // it cannot interleave with cancellation.
     const failure = cell.phase.sealing.object.commit();
     std.Io.Threaded.mutexUnlock(&cell.mutex);
     if (failure) |reason| return .{ .failed = reason };

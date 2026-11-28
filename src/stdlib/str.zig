@@ -1,7 +1,8 @@
-//! Host primitives behind the `str` module, which imports them. `str?`
-//! answers in constant time for the representation every string producer
-//! uses, and scans only a generic list, whose elements may be anything.
-//! `format`, `split`, and `join` are the text kernels `str` re-exports.
+//! Host primitives for the `str` module, which imports them. `str?` returns
+//! in constant time for the storage representation that every string
+//! producer uses, and it scans only a generic list, whose elements may be of
+//! any type. `format`, `split`, and `join` are text primitives that `str`
+//! re-exports.
 const env = @import("../env.zig");
 const text = @import("../kernel_text.zig");
 const heap = @import("../heap.zig");
@@ -14,8 +15,8 @@ const Value = machine.Value;
 
 /// The module's documentation, which `module-doc` reflects.
 pub const doc =
-    \\Host kernels behind the `str` module, which validates their operands and composes them into
-    \\its public words, and re-exports `str?`, `format`, `split`, and `join`.
+    \\Host primitives for the `str` module. The `str` module validates their operands, builds its
+    \\public words from them, and re-exports `str?`, `format`, `split`, and `join`.
 ;
 
 pub const words = [_]env.BuiltinWord{
@@ -28,13 +29,13 @@ pub const words = [_]env.BuiltinWord{
     .{
         .name = "format",
         .effect = "values template -- string",
-        .doc = "Interpolate positional `{}` placeholders. Strings are rendered verbatim; other values are rendered with `str`. User `{{` and `}}` to emit literal braces.",
+        .doc = "Interpolate positional `{}` placeholders. Strings are rendered verbatim; other values are rendered with `str`. Use `{{` and `}}` to emit literal braces.",
         .primitive = text.formatPrimitive,
     },
     .{
         .name = "split",
         .effect = "string separator -- parts",
-        .doc = "Split `string` at every occurrence of `separator`. When `separator` is \"\", then `parts` will be a list of single-codepoint strings.",
+        .doc = "Split `string` at every occurrence of `separator`. When `separator` is \"\", `parts` is a list of single-codepoint strings.",
         .primitive = text.splitPrimitive,
     },
     .{
@@ -59,8 +60,9 @@ fn isString(fiber: *Fiber) MachineError!void {
     try fiber.pushOwned(.{ .int = @intFromBool(result) });
 }
 
-/// A generic list may hold chars, so its elements are examined one budget
-/// unit each until a non-char answers 0 or the end answers 1.
+/// The driver that checks a generic list, which may hold chars. It examines
+/// one element per unit of the work budget. It returns 0 at the first element
+/// that is not a char, and 1 when it reaches the end of the list.
 const ScanDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     pub const inline_driver = true;

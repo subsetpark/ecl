@@ -49,8 +49,9 @@ test "e2e: proc direct execution preserves argv cwd environment and policy" {
     defer result.deinit();
     try result.expect(.{ .exit_code = 0, .stdout = "1 1 1\n", .stderr = "" });
 
-    // The CLI's own environment still holds the probe, and `getenv` sees it,
-    // but a child receives only what its specification lists.
+    // The CLI's own environment still holds the probe, and `getenv` finds it.
+    // However, a child receives only the variables that its specification
+    // lists.
     const isolated = try std.fmt.allocPrint(
         allocator,
         "\"ECL_PROCESS_PROBE\" getenv " ++
@@ -114,8 +115,9 @@ test "e2e: proc ports stream binary data with backpressure and EOF" {
     defer large_result.deinit();
     try large_result.expect(.{ .exit_code = 0, .stdout = "100000 90000\n", .stderr = "" });
 
-    // A child may fill stderr before it ever makes stdout readable. Capture
-    // must wait on both pipes after stdin closes or this shape deadlocks.
+    // A child may fill stderr before it ever makes stdout readable. Therefore
+    // the capture must wait on both pipes after stdin closes. Otherwise this
+    // case deadlocks.
     const stderr_first = try std.fmt.allocPrint(
         allocator,
         "`proc (run) import {{executable \"{s}\" " ++
@@ -285,8 +287,9 @@ test "e2e: CLI net listen binds an ephemeral port and reports it" {
 
 test "e2e: CLI net accept, read, write, and close round-trip over loopback" {
     // The binary announces its listener on stdout, so stdout is piped and read
-    // line by line while the process runs; `cli.runOptions` collects output
-    // only after exit and cannot drive a live peer.
+    // line by line while the process runs. `cli.runOptions` cannot be used,
+    // because it collects output only after the process exits, and so it
+    // cannot drive a live peer.
     var child = try std.process.spawn(io, .{
         .argv = &.{
             build_options.ecl_exe,
@@ -299,10 +302,11 @@ test "e2e: CLI net accept, read, write, and close round-trip over loopback" {
         .stderr = .pipe,
     });
     // A failure before the round trip completes would leave the binary parked
-    // in accept forever; kill it on every early exit, and let the normal path
-    // reap it below. A stall inside one of the blocking reads never reaches
-    // that defer, so a watchdog kills the child after a bound; the main path
-    // disarms it before reaping.
+    // in accept forever. Therefore the test kills the child on every early
+    // exit, and the normal path reaps it below. A stall inside one of the
+    // blocking reads never reaches that defer, so a watchdog kills the child
+    // after a time bound. The main path disarms the watchdog before it reaps
+    // the child.
     var reaped = false;
     defer if (!reaped) child.kill(io);
     var watchdog: NetWatchdog = .{ .pid = child.id.? };
@@ -349,17 +353,17 @@ test "e2e: CLI net accept, read, write, and close round-trip over loopback" {
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
 }
 
-// PENDING: Patch 5 of gameplans/http-server.json: spawn the binary with piped
-// stdout serving a `/health` handler that answers `"ok"`, read the
-// `{'address "127.0.0.1" 'port N}` handshake line, connect a raw peer that
-// writes `GET /health HTTP/1.1\r\nHost: h\r\n\r\n`, and read `HTTP/1.1 200 OK`,
-// `Content-Length: 2`, `Connection: close`, the body `ok`, then EOF. The server
-// never stops on its own, so the test kills the child afterwards under the
-// `NetWatchdog` bound.
+// Spawns the binary with piped stdout, serving a handler that returns `"ok"`
+// for every request. The test reads the `{'address "127.0.0.1" 'port N}`
+// handshake line, connects a raw peer that writes
+// `GET /health HTTP/1.1\r\nHost: h\r\n\r\n`, and reads `HTTP/1.1 200 OK`,
+// `Content-Length: 2`, `Connection: close`, the body `ok`, and then EOF. The
+// server never stops on its own, so the test kills the child afterwards, under
+// the `NetWatchdog` time bound.
 test "e2e: CLI http server answers a loopback GET" {
-    // The binary announces its listener on stdout and then serves forever, so
-    // stdout is piped and read line by line while the process runs, and the
-    // child is killed once the round trip has been observed.
+    // The binary announces its listener on stdout and then serves forever.
+    // Therefore stdout is piped and read line by line while the process runs,
+    // and the child is killed after the round trip has completed.
     var child = try std.process.spawn(io, .{
         .argv = &.{
             build_options.ecl_exe,
@@ -413,17 +417,17 @@ test "e2e: CLI http server answers a loopback GET" {
         reply[0..reply_len],
     );
 
-    // The serving word never returns on its own; stderr must still be silent
-    // up to the moment the child is killed.
+    // The serving word never returns on its own. Stderr must still be empty up
+    // to the moment the child is killed.
     watchdog.disarm();
     child.kill(io);
     killed = true;
 }
 
-/// Kills a spawned child after a bound unless disarmed first. The child's pid
-/// is copied so the thread never touches `Child` state the test is using. The
-/// value lives on the test's stack and outlives its thread, which `disarm`
-/// joins.
+/// A watchdog that kills a spawned child after a time bound, unless it is
+/// disarmed first. The child's pid is copied, so that the thread never touches
+/// `Child` state that the test is using. The value lives on the test's stack
+/// and outlives its thread, because `disarm` joins the thread.
 const NetWatchdog = struct {
     done: std.Io.Event = .unset,
     pid: std.posix.pid_t,
@@ -442,8 +446,8 @@ const NetWatchdog = struct {
         };
     }
 
-    /// Idempotent: stops the timer if it is still armed and waits for the
-    /// thread to exit.
+    /// Stops the timer if it is still armed, and waits for the thread to exit.
+    /// A second call has no effect.
     fn disarm(self: *NetWatchdog) void {
         const thread = self.thread orelse return;
         self.thread = null;
@@ -772,10 +776,10 @@ test "soul test executes the installed artifact" {
     try result.expect(.{ .exit_code = 0, .stdout = "7\n", .stderr = "" });
 
     if (builtin.os.tag == .linux) {
-        // Hold the release binary at an explicit stdin pipe only after the
-        // soul result has been printed. /proc then observes the live process
-        // after Session execution began, proving the lazy scheduler did not
-        // create workers for an ordinary unit.
+        // The release binary blocks on an explicit stdin pipe only after the
+        // result of `3 4 +` has been printed. The test then reads /proc for
+        // the live process after Session execution began. This proves that
+        // the lazy scheduler did not create workers for an ordinary unit.
         var child = try std.process.spawn(io, .{
             .argv = &.{ build_options.ecl_exe, "-e", "3 4 + io.pp io.stdin pop" },
             .stdin = .pipe,
@@ -1141,8 +1145,8 @@ test "e2e: hot reload all access paths acceptance" {
 }
 
 test "e2e: module effect declaration acceptance" {
-    // An omitted effect is legal and adds no inferred check: the word runs
-    // across the home boundary exactly as written.
+    // An omitted effect is legal, and it adds no inferred check: the word runs
+    // across the module boundary exactly as written.
     var missing = try run(&.{ build_options.ecl_exe, "-e", "((dup +) `fine def) `m @defm 2 m.fine" });
     defer missing.deinit();
     try missing.expect(.{ .exit_code = 0, .stdout = "4\n", .stderr = "" });
@@ -1356,8 +1360,8 @@ test "e2e: cmp exactness and string-grade agreement" {
 }
 
 test "e2e: stdlib acceptance fixtures match their expected output" {
-    // Every fixture is a Definition-of-Done assertion: DoD-25a result,
-    // DoD-26 csv, DoD-25 json, DoD-27/28/29/30 table.
+    // Each fixture checks the documented behavior of one standard module:
+    // result, csv, json, and table.
     const fixtures = [_]struct { path: []const u8, expected: []const u8 }{
         .{ .path = "test/acceptance/result.ecl", .expected = @embedFile("acceptance/result.out") },
         .{ .path = "test/acceptance/csv.ecl", .expected = @embedFile("acceptance/csv.out") },
@@ -1483,9 +1487,9 @@ test "e2e: embedded prelude is independent of cwd and ECL_PATH" {
         .stderr = "",
     });
 
-    // The command line supplies its filesystem root, the startup
-    // working directory as `'cwd`; the same empty environment proves the
-    // capability words are ordinary vocabulary rather than ECL_PATH-dependent.
+    // The command line supplies its filesystem root: the startup working
+    // directory, as `'cwd`. The empty environment proves that the capability
+    // words are ordinary vocabulary and do not depend on ECL_PATH.
     var round_trip = try cli.runOptions(.{
         .argv = &.{
             "./ecl",
@@ -1523,7 +1527,7 @@ test "e2e: embedded prelude is independent of cwd and ECL_PATH" {
         },
     });
 
-    // Only the granted root exists; a path string never widens it.
+    // Only the granted root exists, and a path string never extends it.
     var other_root = try cli.runOptions(.{
         .argv = &.{ "./ecl", "-e", "`home \"absent.txt\" fs.exists?" },
         .cwd = .{ .dir = temporary.dir },
@@ -1579,7 +1583,8 @@ test "e2e: every stdlib module resolves with no ECL_PATH and no filesystem" {
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
 
-    // DoD-32, to the letter.
+    // An import of a standard module works from a copied binary, in an empty
+    // directory, with an empty environment.
     var dod32 = try cli.runOptions(.{
         .argv = &.{ "./ecl", "`str (upper) import \"hello\" upper io.pp" },
         .cwd = .{ .dir = temporary.dir },
@@ -1596,9 +1601,9 @@ test "e2e: every stdlib module resolves with no ECL_PATH and no filesystem" {
             .imported = "`dict (from-pairs) import [[a 1]] from-pairs io.pp",
             .qualified = "[[a 1]] dict.from-pairs io.pp",
         },
-        // The moved envelope words prove the whole point of the consolidation:
-        // `result.or-raise` needs no import at all under qualified-miss
-        // auto-load, with no `ECL_PATH` and no readable directory.
+        // `result.or-raise` needs no import, because a qualified reference to
+        // an unloaded module loads it automatically, with no `ECL_PATH` and no
+        // readable directory.
         .{
             .name = "result",
             .imported = "`result (or-raise) import (2 3 +) @attempt or-raise io.pp",
@@ -1655,8 +1660,8 @@ test "e2e: every stdlib module resolves with no ECL_PATH and no filesystem" {
         };
     }
 
-    // The network word reaches the network, and a refused connection is a
-    // value-level error rather than a crash (DoD-31's non-network half).
+    // The network word reaches the network, and a refused connection raises a
+    // language error rather than crashing the process.
     var refused = try cli.runOptions(.{
         .argv = &.{ "./ecl", "{method \"GET\" target \"http://127.0.0.1:1/nope\"} http.send" },
         .cwd = .{ .dir = temporary.dir },
@@ -1691,8 +1696,9 @@ test "e2e: stdin is data in -e mode and refuses to be read as program source" {
         .stderr = "",
     });
 
-    // A drained stream reads as empty, not as an error: `io.stdin` is
-    // `stream.in io.read`, and the device keeps answering.
+    // A read of an exhausted stream returns an empty result rather than
+    // raising an error. `io.stdin` is `stream.in io.read`, and the device
+    // keeps returning empty results.
     var twice = try runWithInput(&.{ build_options.ecl_exe, "-e", "io.stdin pop io.stdin" }, "data");
     defer twice.deinit();
     try twice.expect(.{ .exit_code = 0, .stdout = "\"\"\n", .stderr = "" });
@@ -1706,8 +1712,8 @@ test "e2e: stdin is data in -e mode and refuses to be read as program source" {
 }
 
 test "e2e: stream reads standard input as bytes and writes bytes to both streams" {
-    // A short read returns what is there, bytes that are not UTF-8 are
-    // readable, and the drained stream reads as [] again and again.
+    // A short read returns the bytes that are available, bytes that are not
+    // UTF-8 can be read, and every read of the exhausted stream returns [].
     var binary = try runWithInput(
         &.{ build_options.ecl_exe, "-e", "stream.in 2 stream.read io.pp stream.in stream.read-all io.pp stream.in stream.read-all io.pp" },
         "ab\xffz",
@@ -1715,7 +1721,8 @@ test "e2e: stream reads standard input as bytes and writes bytes to both streams
     defer binary.deinit();
     try binary.expect(.{ .exit_code = 0, .stdout = "[97 98]\n[255 122]\n()\n", .stderr = "" });
 
-    // Bytes reach the real descriptors unencoded, iodata in one run.
+    // Bytes reach the real descriptors without encoding, and a nested list of
+    // byte lists is written as one run.
     var written = try run(&.{ build_options.ecl_exe, "-e", "stream.out [72 105] stream.write stream.out ([10] [0 255]) stream.write stream.err [69 10] stream.write" });
     defer written.deinit();
     try written.expect(.{ .exit_code = 0, .stdout = "Hi\n\x00\xff", .stderr = "E\n" });
@@ -1736,10 +1743,10 @@ test "e2e: stream reads standard input as bytes and writes bytes to both streams
 }
 
 test "e2e: line reads over standard input keep their newline and interleave with chunk reads" {
-    // Read-ahead belongs to the device value: a chunk read after a line read
-    // continues where the line ended, and a line read after that continues
-    // where the chunk ended. The unterminated tail is the last line; [] and
-    // "" follow at EOF.
+    // The device value owns the read-ahead buffer. Therefore a chunk read
+    // after a line read continues where the line ended, and a line read after
+    // that continues where the chunk ended. The tail without a newline is the
+    // last line, and reads at EOF return [] and "".
     var lines = try runWithInput(
         &.{ build_options.ecl_exe, "-e", "stream.in stream.read-line io.pp stream.in 2 stream.read io.pp stream.in io.read-line io.pp stream.in io.read-line io.pp stream.in io.read-line io.pp stream.in stream.read-line io.pp" },
         "ab\ncdef\n\ngamma",
@@ -1749,9 +1756,9 @@ test "e2e: line reads over standard input keep their newline and interleave with
 }
 
 test "e2e: concurrent stream writes stay contiguous" {
-    // Each write is larger than one kernel quantum, so its chunks are
-    // interleaved by the scheduler; the device's write turns keep every
-    // call's bytes together.
+    // Each write is larger than one kernel quantum, so the scheduler
+    // interleaves the writes' chunks. The device takes writes one call at a
+    // time, so each call's bytes stay together.
     var result = try run(&.{
         build_options.ecl_exe,
         "-e",
@@ -1778,9 +1785,10 @@ test "e2e: concurrent stream writes stay contiguous" {
 }
 
 test "e2e: entropy is the one draw that differs between processes" {
-    // Every other random word is a pure function of its state, so only a real
-    // process can show that `entropy` reaches the host and returns something
-    // new each time. Two 128-bit keys colliding is not a flake worth guarding.
+    // Every other random word is a pure function of its state. Therefore only
+    // a real process can show that `entropy` reaches the host and returns a
+    // new value each time. The test does not guard against two 128-bit keys
+    // colliding, because that chance is negligible.
     var first = try run(&.{ build_options.ecl_exe, "-e", "rand.entropy io.pp" });
     defer first.deinit();
     try first.expect(.{ .exit_code = 0, .stderr = "" });
@@ -1790,7 +1798,7 @@ test "e2e: entropy is the one draw that differs between processes" {
     try std.testing.expect(!std.mem.eql(u8, first.stdout, second.stdout));
 
     // A drawn key is a usable key: seeding with it keeps the module working,
-    // and the same key twice reproduces the same draw.
+    // and seeding with the same key twice produces the same draw.
     var seeded = try run(&.{
         build_options.ecl_exe,
         "-e",
@@ -1802,7 +1810,8 @@ test "e2e: entropy is the one draw that differs between processes" {
 }
 
 test "e2e: a constructed unit starts on an empty stack" {
-    // The caller's value is out of reach: the body underflows at its own floor.
+    // The body cannot reach the caller's value, so it underflows at its own
+    // boundary.
     var isolated = try run(&.{ build_options.ecl_exe, "-e", "3 (1 +) @attempt io.pp" });
     defer isolated.deinit();
     try isolated.expect(.{
@@ -1815,7 +1824,7 @@ test "e2e: a constructed unit starts on an empty stack" {
         .exit_code = 1,
         .stderr_contains = &.{ "kind underflow", "+ needs 2 stack values, but found 1\"" },
     });
-    // And the composition that fixes it: build the values into the body.
+    // To give the body those values, the caller builds them into the body.
     var built = try run(&.{ build_options.ecl_exe, "-e", "3 wrap (1 +) cat @attempt io.pp" });
     defer built.deinit();
     try built.expect(.{ .exit_code = 0, .stdout = "{ok [4]}\n", .stderr = "" });

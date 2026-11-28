@@ -1,4 +1,5 @@
-//! Checked scalar and flat-leaf arithmetic plus pervasive descent.
+//! Checked arithmetic on scalars and flat leaves, and the pervasive descent
+//! through nested lists and dictionaries.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -31,8 +32,10 @@ pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
     try core.installBuiltin(.{ .name = "product", .primitive = totalPrimitive(.mul, 1), .effect = "list -- product", .doc = "Multiply every element of a numeric list; 1 when the list is empty. A nonempty list's product starts from its first element, so a list of rows multiplies to a row." });
 }
 
-/// `sum` and `product`: the empty seed, or a reduction from the first
-/// element, so no seed copies a first row or turns a -0.0 total into 0.0.
+/// Returns the primitive for `sum` or `product`. An empty list returns the
+/// empty seed. A nonempty list is reduced from its first element, so that the
+/// seed is never combined with a first row, and a -0.0 total does not become
+/// 0.0.
 fn totalPrimitive(comptime operation: BinaryOp, comptime empty: i64) env.PrimitiveImpl {
     return struct {
         fn run(fiber: *Fiber) MachineError!void {
@@ -86,8 +89,8 @@ fn binaryDefinition(comptime operation: BinaryOp) env.BuiltinWord {
 fn bindBinary(comptime operation: BinaryOp) env.PrimitiveImpl {
     return support.headed(operation.spelling(), struct {
         fn run(fiber: *Fiber) MachineError!void {
-            // Each operation already has its own specialized copy, so
-            // inlining it removes only the trampoline.
+            // Each operation already has its own specialized copy of the
+            // function, so inlining it removes only the extra call.
             return @call(.always_inline, binaryPrimitive, .{ fiber, operation });
         }
     }.run);
@@ -126,8 +129,9 @@ pub fn unaryPrimitiveFor(comptime operation: UnaryOp) env.PrimitiveImpl {
     return bindUnary(operation);
 }
 
-/// The operand shape the pervade cursor treats as a leaf: everything it does
-/// not descend into. Lists and dicts are the two it does.
+/// Whether the pervasion cursor treats `item` as a leaf operand. The cursor
+/// descends only into lists and dictionaries, so every other value is a
+/// leaf.
 fn isPervadeScalar(item: Value) bool {
     return item != .list and item != .dict;
 }
@@ -136,12 +140,13 @@ fn binaryPrimitive(fiber: *Fiber, comptime operation: BinaryOp) MachineError!voi
     var left, var right = try fiber.popPair();
     defer right.deinit();
     defer left.deinit();
-    // Two scalars are the whole operation. `PervadeCursor.startBinary` reaches
-    // this same call for its leaf case, so routing there costs one cursor and
-    // one driver allocation to arrive at a value already in hand. A scalar at
-    // top level carries no logical index, exactly as the cursor reports it.
-    // Typed kernels need a list leaf, so they never take this pair: testing it
-    // first skips their classification.
+    // When both operands are scalars, one scalar operation is the whole
+    // operation. `PervadeCursor.startBinary` reaches this same call for its leaf
+    // case, so sending the pair through the cursor would cost one cursor and
+    // one driver allocation to compute a value that is already available. A
+    // scalar at top level has no logical index, and the cursor reports it the
+    // same way. The typed kernels need a list leaf, so they never take this
+    // pair, and testing the pair first skips their classification.
     if (isPervadeScalar(left.borrow()) and isPervadeScalar(right.borrow())) {
         const result = scalarBinary(operation, left.borrow(), right.borrow()) catch |fault|
             return scalarFailure(fiber, fault, null);
@@ -166,7 +171,7 @@ fn binaryPrimitive(fiber: *Fiber, comptime operation: BinaryOp) MachineError!voi
 fn unaryPrimitive(fiber: *Fiber, comptime operation: UnaryOp) MachineError!void {
     var operand = try fiber.popValue();
     defer operand.deinit();
-    // As for binary operations, a scalar never takes a typed kernel.
+    // As with binary operations, a scalar never takes a typed kernel.
     if (isPervadeScalar(operand.borrow())) {
         const result = scalarUnary(operation, operand.borrow()) catch |fault|
             return scalarFailure(fiber, fault, null);
@@ -206,23 +211,24 @@ pub const PervadeCursor = struct {
     allocator: std.mem.Allocator,
     frames: poll.ChunkStack(Frame),
     last: ?Value = null,
-    /// The depth-0 left operand, when the caller handed its ownership over
-    /// rather than lending it. Only this value may be offered as a reuse
-    /// candidate: a descended element with one reference is owned by its
-    /// spine, not by this operation.
+    /// The depth-0 left operand, when the caller transferred its ownership
+    /// instead of lending it. Only this value may be considered for buffer
+    /// reuse. A descended element with one reference belongs to its containing
+    /// list, not to this operation.
     root: ?heap.OwnedValue = null,
-    /// The whole operation, until the first `advance` starts it.
+    /// The whole operation, held until the first `advance` starts it.
     root_child: ?Child = null,
 
     /// One pervasion step: an operation over operands that may themselves be
-    /// containers. Starting it either finishes it at once or leaves exactly one
-    /// frame on top that will.
+    /// lists or dictionaries. Starting a step either finishes it at once or
+    /// leaves exactly one frame on top that will finish it.
     const Child = union(enum) { binary: BinaryNode, unary: UnaryNode };
     const Started = enum { finished, framed };
-    /// What one list child is charged: the units its node frame and its
-    /// parent's return visit cost when every child was pushed and popped.
-    /// Started in place, a child keeps that weight rather than changing the
-    /// turn length; its real weight is a separate measurement.
+    /// The units that one list child is charged: what its node frame and its
+    /// parent's return visit would cost if every child were pushed and
+    /// popped. A child that starts in place keeps that charge, so that
+    /// starting in place does not change the turn length. The child's real
+    /// cost is measured separately.
     const list_child_units = 2;
 
     const BinaryNode = struct {
@@ -249,13 +255,13 @@ pub const PervadeCursor = struct {
         index: usize = 0,
         waiting: bool = false,
         /// Whether every child result so far is a list. A list of lists has no
-        /// leaf representation to choose, so it publishes as a spine without
-        /// profiling its children.
+        /// leaf representation to choose, so the frame builds it as a generic
+        /// list without profiling its children.
         all_lists: bool = true,
-        /// Whether every child of this binary frame pairs two scalars: each
-        /// operand is a scalar or a leaf. Such a child is exactly one scalar
-        /// operation, so the frame applies it in place rather than starting a
-        /// child node per element.
+        /// Whether every child of this binary frame pairs two scalars, which
+        /// means that each operand is a scalar or a leaf. Such a child is
+        /// exactly one scalar operation, so the frame applies it in place
+        /// instead of starting a child node for each element.
         scalar_children: bool = false,
         materializer: ?list.ValueMaterializer = null,
 
@@ -282,9 +288,10 @@ pub const PervadeCursor = struct {
         candidate: usize = 0,
         pair_count: usize = 0,
         waiting: bool = false,
-        /// The keys at `index` and `candidate` matched, and their child has
-        /// not yet paid its start unit. Kept so a comparison that spent the
-        /// turn's last unit is not repeated when the frame resumes.
+        /// Whether the keys at `index` and `candidate` matched and their child
+        /// has not yet paid its start unit. The frame keeps this flag so that a
+        /// comparison that spent the turn's last unit is not repeated when the
+        /// frame resumes.
         matched: bool = false,
         match_cursor: ?equal.MatchCursor = null,
         materializer: ?dict.Materializer = null,
@@ -296,11 +303,12 @@ pub const PervadeCursor = struct {
             allocator.free(self.pairs);
         }
     };
-    /// Every pervasion step moves frames by value, so the union's size is a
-    /// per-element cost. A dictionary frame carries a match cursor and a
-    /// materializer inline and is several times larger than the rest, so it
-    /// lives behind a pointer; dictionary pervasion already allocates its
-    /// pairs, and list and typed frames stay small.
+    /// One frame of the pervasion stack. Every pervasion step moves frames by
+    /// value, so the union's size is a cost paid per element. A dictionary
+    /// frame holds a match cursor and a materializer inline and is several
+    /// times larger than the other frames, so it is stored behind a pointer.
+    /// Dictionary pervasion already allocates its pairs, and list and typed
+    /// frames stay small.
     const Frame = union(enum) {
         list: ListFrame,
         dictionary: *DictFrame,
@@ -318,15 +326,17 @@ pub const PervadeCursor = struct {
         }
     };
 
-    /// What advancing the top frame did. `done` means the frame left its result
-    /// in `last` and is popped and torn down; `progressed` leaves it in place,
-    /// possibly under children it pushed; `pending` ends the turn.
+    /// The result of advancing the top frame. `done` means that the frame left
+    /// its result in `last`, and the frame is popped and destroyed.
+    /// `progressed` leaves the frame in place, possibly under children that it
+    /// pushed. `pending` ends the turn.
     const FrameStep = enum { pending, progressed, done };
 
-    /// Typed frames charge the unit through `advanceKernel`. A list frame spends one
-    /// unit per child it starts and lends the budget to its materializer, and a
-    /// dict frame that is materializing or comparing hands its work to that
-    /// cursor.
+    /// Whether the top frame charges its own work, so that the cursor must not
+    /// charge a unit for it first. A typed frame charges its work through
+    /// `advanceKernel`. A list frame spends one unit per child it starts, and
+    /// it lends the budget to its materializer. A dictionary frame that is
+    /// materializing or comparing passes its work to that cursor.
     fn delegates(frame: *const Frame) bool {
         return switch (frame.*) {
             .typed, .list => true,
@@ -347,10 +357,10 @@ pub const PervadeCursor = struct {
         return cursor;
     }
 
-    /// A cursor with no operation yet. A caller pervading many independent
-    /// operands arms one cursor in place for each, rather than building and
-    /// moving a cursor, whose frame stack holds its first frame inline, per
-    /// operand.
+    /// Returns a cursor with no operation yet. A caller that pervades many
+    /// independent operands prepares one cursor in place for each operand,
+    /// instead of building and moving a new cursor for each operand, because a
+    /// cursor's frame stack holds its first frame inline.
     pub fn initIdle(releases: *heap.ReleaseDomain, allocator: std.mem.Allocator) PervadeCursor {
         return .{
             .releases = releases,
@@ -386,9 +396,10 @@ pub const PervadeCursor = struct {
         std.debug.assert(self.frames.isEmpty() and self.last == null and self.root == null and self.root_child == null);
     }
 
-    /// Like `initBinary`, but consumes `left`: the cursor owns it on success
-    /// and on failure. An admitted typed root leaf may then be claimed as the
-    /// step's output buffer; otherwise the cursor releases it at `deinit`.
+    /// Returns a cursor like `initBinary`, but consumes `left`: the cursor
+    /// owns it on success and on failure. When `left` is a typed root leaf
+    /// that a kernel accepts, the step may claim its buffer for the output.
+    /// Otherwise the cursor releases `left` in `deinit`.
     pub fn initBinaryOwningLeft(
         releases: *heap.ReleaseDomain,
         allocator: std.mem.Allocator,
@@ -431,10 +442,11 @@ pub const PervadeCursor = struct {
         work: *poll.WorkBudget,
     ) MachineError!PervadeProgress {
         while (true) {
-            // The top frame is advanced where it lies. The stack never moves an
-            // entry, so it stays put while children are pushed above it, and it
-            // is popped only once it is finished; until then the stack owns it,
-            // and an error leaves it for `deinit` like every other frame.
+            // The top frame is advanced in place. The stack never moves an
+            // entry, so the frame stays where it is while children are pushed
+            // above it. The frame is popped only once it is finished. Until
+            // then the stack owns it, and an error leaves it for `deinit` like
+            // every other frame.
             const top = self.frames.topPtr() orelse {
                 if (self.root_child) |child| {
                     if (!work.spend()) return .pending;
@@ -446,8 +458,9 @@ pub const PervadeCursor = struct {
                 self.last = null;
                 return .{ .complete = result };
             };
-            // A frame handing work to a nested cursor is charged by that
-            // cursor; spending first would starve it at a one-unit grain.
+            // A frame that passes work to a nested cursor is charged by that
+            // cursor. Charging the frame first would starve the nested cursor,
+            // which would then receive only one unit at a time.
             if (!delegates(top) and !work.spend()) return .pending;
             const step: FrameStep = switch (top.*) {
                 .list => |*list_frame| try self.advanceList(fiber, list_frame, work),
@@ -455,7 +468,7 @@ pub const PervadeCursor = struct {
                 .typed => |*typed| typed: {
                     self.last = try typed.advance(fiber) orelse break :typed .pending;
                     // A completed kernel has already destroyed its driver and
-                    // published its output; there is nothing left to retire.
+                    // returned its output, so nothing is left to retire.
                     _ = self.frames.pop();
                     break :typed .progressed;
                 },
@@ -479,8 +492,9 @@ pub const PervadeCursor = struct {
         };
     }
 
-    /// A typed leaf runs as soon as it is built. Only one that suspends becomes
-    /// a frame; one that finishes leaves its value in `last` with no frame.
+    /// Records the outcome of a typed leaf kernel, which runs as soon as it is
+    /// built. Only a kernel that suspends becomes a frame. A kernel that
+    /// finishes leaves its value in `last`, with no frame.
     fn runTyped(self: *PervadeCursor, outcome: support.NestedOutcome) error{OutOfMemory}!Started {
         switch (outcome) {
             .value => |result| {
@@ -539,12 +553,14 @@ pub const PervadeCursor = struct {
         return .finished;
     }
 
-    /// Descended nodes are always deeper than zero, so only the initial node
-    /// can be the owned root.
+    /// Returns the owned root operand when `node` is the initial node and the
+    /// root's buffer may be reused, and null otherwise. Descended nodes are
+    /// always deeper than zero, so only the initial node can be the owned
+    /// root.
     fn rootCandidate(self: *PervadeCursor, node: BinaryNode) ?*heap.OwnedValue {
         if (node.depth != 0) return null;
         const root = if (self.root) |*owned| owned else return null;
-        // A scalar root meeting a list has no buffer to offer.
+        // A scalar root combined with a list has no buffer to reuse.
         if (root.item == null or node.left != .list) return null;
         std.debug.assert(root.borrow() == .list and node.left.list == root.borrow().list);
         return root;
@@ -606,13 +622,14 @@ pub const PervadeCursor = struct {
             frame.waiting = false;
             self.acceptListChild(frame);
         }
-        // Children start where they are found. One that finishes is appended
-        // without touching the stack; one that leaves a frame is waited on.
+        // Children start in place. A child that finishes is appended without
+        // touching the stack. A child that leaves a frame is waited on.
         while (frame.index != frame.values.capacity()) {
             if (work.take(list_child_units) == 0) return .pending;
             const index = frame.index;
             if (frame.scalar_children) {
-                // Exactly the scalar path `startBinary` takes for this child.
+                // This is exactly the scalar path that `startBinary` takes for
+                // this child.
                 const left = if (frame.left_scalar) frame.left else list.atUnchecked(frame.left, index);
                 const right = if (frame.right_scalar) frame.right.? else list.atUnchecked(frame.right.?, index);
                 const result = selectScalar(frame.operation.binary)(left, right) catch |fault|
@@ -664,13 +681,16 @@ pub const PervadeCursor = struct {
         }
     }
 
-    /// A list child whose operands are a numeric leaf and a numeric leaf or
-    /// scalar runs its kernel here, without a child node or frame: exactly
-    /// what `startBinary` would run for it, with the same conformance check
-    /// and fault report. A kernel the turn cannot finish becomes the typed
-    /// frame `runTyped` would push. Null leaves every other child to `start`.
+    /// Runs the kernel of a list child whose operands are a numeric leaf and
+    /// either a numeric leaf or a numeric scalar, without creating a child node
+    /// or frame. This is exactly the kernel that `startBinary` would run for
+    /// the child, with the same conformance check and fault report. A kernel
+    /// that the turn cannot finish becomes the typed frame that `runTyped`
+    /// would push. Returns null for every other child, which the caller then
+    /// starts through `start`.
     fn startNumericRow(self: *PervadeCursor, fiber: *Fiber, node: BinaryNode) MachineError!?Started {
-        // A leaf is still a list to the depth guard, which `startBinary` owns.
+        // The depth guard, which `startBinary` applies, counts a leaf as a
+        // list, so a child at the maximum depth goes through `startBinary`.
         if (node.depth >= support.max_depth) return null;
         const left_leaf = leafNumber(node.left);
         const right_leaf = leafNumber(node.right);
@@ -860,8 +880,9 @@ pub const PervadeCursor = struct {
         }
     }
 
-    /// A dict frame still pays for its own visit; this is the unit the child's
-    /// node frame used to cost.
+    /// Starts one child of a dictionary frame. The frame pays one unit for each
+    /// child it starts, in place of the unit that a separate node frame for the
+    /// child would cost.
     fn startDictChild(self: *PervadeCursor, fiber: *Fiber, frame: *DictFrame, child: Child, work: *poll.WorkBudget) MachineError!FrameStep {
         if (!work.spend()) return .pending;
         frame.matched = false;
@@ -883,8 +904,9 @@ pub const PervadeCursor = struct {
     }
 };
 
-/// Whether every element of `item`, taken as a pervasion operand, is a scalar:
-/// it is a scalar itself or a leaf. A dict never reaches a list frame.
+/// Whether every element of `item`, taken as a pervasion operand, is a scalar.
+/// This holds when `item` is itself a scalar or a leaf. A dictionary never
+/// reaches a list frame, so this function does not handle one.
 fn holdsScalars(item: Value) bool {
     return item != .list or item.list.kind() != .generic_spine;
 }
@@ -909,8 +931,9 @@ fn selectUnary(operation: UnaryOp) ScalarUnary {
     };
 }
 
-/// The element count a binary shape conforms to, or the conformance failure
-/// that shape reports. `leaf_only` is a unary shape and never reaches here.
+/// Returns the element count to which a binary shape conforms, or raises the
+/// conformance failure that the shape reports. `leaf_only` is a unary shape
+/// and never reaches this function.
 fn conformingLength(
     fiber: *Fiber,
     shape: Shape,
@@ -935,10 +958,10 @@ const ScalarDiagnostic = struct {
     message: []const u8,
 };
 
-/// One mapping from a scalar kernel fault to the diagnostic that reports it.
-/// The three reporting surfaces — the fiber, an indexed kernel context, and
-/// a sequential fold — differ in where they send the diagnostic, never in what
-/// it says.
+/// Maps a scalar kernel fault to the diagnostic that reports it. This is the
+/// only such mapping. The three reporting paths, which are the fiber, an
+/// indexed kernel context, and a sequential fold, differ in where they send
+/// the diagnostic, never in what it says.
 fn scalarDiagnostic(fault: ScalarError) ScalarDiagnostic {
     return switch (fault) {
         error.Type => .{ .kind = .type, .message = "kernel received incompatible scalar operands" },
@@ -955,7 +978,8 @@ fn scalarFailure(fiber: *Fiber, fault: ScalarError, index: ?usize) MachineError 
     return fiber.fail(diagnostic.kind, diagnostic.message);
 }
 
-/// A char as its codepoint: the scalar authority sees chars as ints.
+/// Returns a char as its codepoint, because the scalar operations treat chars
+/// as integers.
 fn ordinal(item: Value) Value {
     return switch (item) {
         .char => |codepoint| .{ .int = codepoint },
@@ -1030,9 +1054,10 @@ fn scalarUnary(comptime operation: UnaryOp, operand_item: Value) ScalarError!Val
     };
 }
 
-/// Bitwise words are *pattern* words: they read the i64 two's-complement bit
-/// pattern and cannot overflow, which is why they carry no overflow arm while
-/// every arithmetic word does. Int-only, following `integerDivision`.
+/// Computes a bitwise and, or, or exclusive or. The bitwise words operate on
+/// the i64 two's-complement bit *pattern* and cannot overflow, which is why
+/// they have no overflow case while every arithmetic word has one. Like
+/// `integerDivision`, they accept only integers.
 fn bitwiseBinary(left: Value, right: Value, operation: BinaryOp) ScalarError!Value {
     if (left != .int or right != .int) return error.Type;
     return .{ .int = switch (operation) {
@@ -1043,9 +1068,10 @@ fn bitwiseBinary(left: Value, right: Value, operation: BinaryOp) ScalarError!Val
     } };
 }
 
-/// Wrapping arithmetic is two's-complement i64 arithmetic modulo 2^64: it
-/// cannot overflow, so it carries no overflow arm. Int-only, like the
-/// bitwise words; the checked words keep floats and characters.
+/// Computes wrapping addition, subtraction, or multiplication, which is
+/// two's-complement i64 arithmetic modulo 2^64. Wrapping arithmetic cannot
+/// overflow, so it has no overflow case. Like the bitwise words, it accepts
+/// only integers, while the checked words also accept floats and chars.
 fn wrappingBinary(left: Value, right: Value, operation: BinaryOp) ScalarError!Value {
     if (left != .int or right != .int) return error.Type;
     return .{ .int = switch (operation) {
@@ -1056,9 +1082,10 @@ fn wrappingBinary(left: Value, right: Value, operation: BinaryOp) ScalarError!Va
     } };
 }
 
-/// Shifts move bits rather than scaling a magnitude: `bsl` truncates off the
-/// top instead of raising overflow, and `bsr` fills zeros from the top. A
-/// count outside 0..63 has no bit-movement meaning and is `'domain`.
+/// Shifts an integer's bit pattern. A shift moves bits rather than scaling a
+/// magnitude: `bsl` discards the bits shifted off the top instead of raising
+/// overflow, and `bsr` fills zeros from the top. A count outside 0..63 has no
+/// meaning as a bit movement, so it raises `'domain`.
 fn bitwiseShift(left: Value, right: Value, shift_left: bool) ScalarError!Value {
     if (left != .int or right != .int) return error.Type;
     if (right.int < 0 or right.int > 63) return error.ShiftCount;
@@ -1070,14 +1097,16 @@ fn bitwiseShift(left: Value, right: Value, shift_left: bool) ScalarError!Value {
         pattern >> amount) };
 }
 
-/// `inline` so a typed reduction's inlined `scalarBinary` folds the character
-/// tests below along with the tag dispatch; LLVM keeps these out of line
-/// otherwise, and the call stays in the element loop.
+/// Adds two scalars. The function is `inline` so that, when a typed reduction
+/// inlines `scalarBinary`, the compiler folds the char tests below together
+/// with the tag dispatch. Otherwise LLVM keeps these functions out of line,
+/// and the call stays inside the element loop.
 inline fn add(left: Value, right: Value) ScalarError!Value {
     return numericBinary(left, right, .add);
 }
 
-/// `inline` for the same reason as `add`.
+/// Subtracts two scalars. The function is `inline` for the same reason as
+/// `add`.
 inline fn sub(left: Value, right: Value) ScalarError!Value {
     return numericBinary(left, right, .sub);
 }
@@ -1103,8 +1132,9 @@ fn numericBinary(left: Value, right: Value, operation: BinaryOp) ScalarError!Val
     return checkedFloat(result);
 }
 
-/// Float division under IEEE rules: a nonzero numerator over zero is an
-/// infinity signed by both operands, and `0 0 /` is NaN, so `'domain`.
+/// Divides two numbers as floats under IEEE rules. A nonzero numerator over
+/// zero gives an infinity whose sign comes from both operands. `0 0 /` gives
+/// NaN, so it raises `'domain`.
 fn divide(left: Value, right: Value) ScalarError!Value {
     if (!left.isNumber() or !right.isNumber()) return error.Type;
     return checkedFloat(asFloat(left) / asFloat(right));
@@ -1152,10 +1182,9 @@ fn minMax(left: Value, right: Value, choose_min: bool) ScalarError!Value {
 }
 
 fn comparison(left: Value, right: Value, operation: BinaryOp) ScalarError!Value {
-    // Equality is total: two symbols are equal when they denote the same
-    // symbol, whatever occurrence metadata either carries, and a symbol
-    // equals no number. Only the ordering words have nothing to say about a
-    // symbol.
+    // Equality is total. Two symbols are equal when they denote the same
+    // symbol, whatever occurrence metadata either one holds, and a symbol
+    // equals no number. Only the ordering words reject a symbol.
     if (left == .symbol or right == .symbol) {
         const same = left == .symbol and right == .symbol and left.symbol.name == right.symbol.name;
         return switch (operation) {
@@ -1188,11 +1217,13 @@ fn boolean(operand: Value) ScalarError!bool {
     return operand.int == 1;
 }
 
-/// Floats follow IEEE 754, so overflow, poles, and division by zero give an
-/// infinity; only a NaN result, which ECL has no value for, is `'domain`.
-/// No operand is ever NaN, since every boundary that makes floats from outside
-/// bits rejects one, so an operation that cannot make NaN from ordinary floats
-/// (negation, magnitude, `atan2`, square root of a nonnegative) skips this.
+/// Returns `result` as a float value, or `error.Domain` when it is NaN. Floats
+/// follow IEEE 754, so overflow, poles, and division by zero give an infinity.
+/// Only a NaN result raises `'domain`, because ECL has no NaN value. No
+/// operand is ever NaN, because every boundary that creates floats from
+/// external bits rejects NaN. An operation that cannot produce NaN from
+/// ordinary floats (negation, magnitude, `atan2`, and the square root of a
+/// nonnegative number) therefore skips this check.
 fn checkedFloat(result: f64) ScalarError!Value {
     if (std.math.isNan(result)) return error.Domain;
     return .{ .float = result };
@@ -1216,25 +1247,25 @@ fn asFloat(operand: Value) f64 {
 // ===========================================================================
 // Typed flat-leaf execution
 //
-// One route for every numeric pervasion whose operands are flat numeric leaves
-// or numeric scalars and whose result width is known before the first element:
-// dispatch once, read the unboxed slices, stage a bounded block, store that
-// block straight into the typed output buffer. No cell is boxed, no frame is
-// pushed per element, and nothing is profiled afterwards to recover a
-// representation the dispatch already knew.
+// One path serves every numeric pervasion whose operands are flat numeric
+// leaves or numeric scalars and whose result width is known before the first
+// element. The path dispatches once, reads the unboxed slices, stages a bounded
+// block, and stores that block directly into the typed output buffer. No
+// element is boxed, no frame is pushed per element, and nothing is profiled
+// afterwards to recover a representation that the dispatch already knew.
 //
-// Scalar-classified bodies call `scalarBinary`/`scalarUnary` with statically
-// known operand tags. The closed explicit-vector set has direct lane formulas,
-// but a checked block still replays through those scalar authorities to report
-// the first failing index, kind, and message.
-// ===========================================================================
+// Bodies classified as scalar call `scalarBinary` or `scalarUnary` with operand
+// tags known at compile time. The fixed set of explicit vector operations has
+// direct lane formulas, but a checked block still replays through the scalar
+// functions, which define the correct result, to report the first failing
+// index, kind, and message.
 
-/// The element classes a typed loop carries. `byte` and the three char
-/// widths are storage classes of one integral class: a loop widens their
-/// lanes to ints, and no operation produces them; a 0/1 result is a byte, an
-/// arithmetic result an int or a real. Chars enter as their codepoints and
-/// leave as ints; `char` is the way back. The declaration order is the
-/// plan tables' index order.
+/// The element classes that a typed loop handles. `byte` and the three char
+/// widths are storage classes of one integral class, and a loop widens their
+/// lanes to integers. No operation produces a char class: a 0/1 result is a
+/// byte, and an arithmetic result is an integer or a real. Chars enter as
+/// their codepoints and leave as integers, and the word `char` converts them
+/// back. The declaration order is the index order of the plan tables.
 const Number = enum {
     byte,
     char1,
@@ -1264,7 +1295,8 @@ const Number = enum {
         };
     }
 
-    /// Whether a scalar operand has this class: a stored width has no scalar.
+    /// Whether a scalar operand can have this class. A storage width has no
+    /// scalar form.
     fn scalar(self: Number) bool {
         return self == .integer or self == .real;
     }
@@ -1276,8 +1308,8 @@ const Number = enum {
         };
     }
 
-    /// A result as this class's element, or a scalar operand as its element:
-    /// a char scalar is read as its codepoint.
+    /// Returns a result value as this class's element, or a scalar operand as
+    /// its element. A char scalar is read as its codepoint.
     fn unboxed(comptime self: Number, item: Value) self.Element() {
         return switch (self) {
             .byte => @intCast(item.int),
@@ -1315,17 +1347,18 @@ fn leafNumber(item: Value) ?Number {
     };
 }
 
-/// The result class of one binary operation on two numeric classes, or null when
-/// no typed loop exists for the pair.
+/// Returns the result class of one binary operation on two numeric classes,
+/// or null when no typed loop exists for the pair.
 ///
-/// `min` and `max` return one of their operands rather than a computed value, so
-/// a mixed pair yields ints and floats element by element — genuinely
-/// heterogeneous, and the one numeric shape that stays on the profiling route.
+/// `min` and `max` return one of their operands rather than a computed value,
+/// so a mixed pair yields integers and floats element by element. That result
+/// is truly heterogeneous, and it is the one numeric shape that stays on the
+/// profiling path.
 ///
-/// The int-only words fault on every element with a real operand, so such a pair
-/// has no result to type. Declining it leaves the fault to the generic route,
-/// which reports it identically, and keeps a loop that could never complete out
-/// of every binary.
+/// The integer-only words fault on every element that has a real operand, so
+/// such a pair has no result to type. Returning null leaves the fault to the
+/// generic path, which reports it in the same way, and it keeps a loop that
+/// could never complete out of every binary.
 fn binaryResult(comptime operation: BinaryOp, comptime left: Number, comptime right: Number) ?Number {
     const real = left == .real or right == .real;
     return switch (operation) {
@@ -1334,8 +1367,8 @@ fn binaryResult(comptime operation: BinaryOp, comptime left: Number, comptime ri
         .int_div, .mod, .band, .bor, .bxor, .bsl, .bsr => if (real) null else .integer,
         .wrap_add, .wrap_sub, .wrap_mul => if (real) null else .integer,
         .and_word, .or_word => if (real) null else .byte,
-        // A 0/1 result is a byte: a mask over a large list costs one byte per
-        // element, and every consumer of a byte leaf reads it as an int.
+        // A 0/1 result is a byte, so a mask over a large list costs one byte
+        // per element. Every consumer of a byte leaf reads it as an integer.
         .eq, .ne, .lt, .gt, .le, .ge => .byte,
         .min, .max => if (real)
             if (left != right) null else .real
@@ -1357,13 +1390,14 @@ fn unaryResult(comptime operation: UnaryOp, comptime operand: Number) Number {
     };
 }
 
-/// How the operands are shaped at dispatch. A scalar operand is read with stride
-/// zero; no broadcast is ever materialized.
+/// How the operands are shaped at dispatch. A scalar operand is read with
+/// stride zero, and no broadcast vector is ever built.
 const Shape = enum { leaf_leaf, leaf_scalar, scalar_leaf, leaf_only };
 const binary_shapes = [_]Shape{ .leaf_leaf, .leaf_scalar, .scalar_leaf };
 
-/// The closed execution policy selected from the operation and typed element
-/// classes. Only checked policies may request scalar replay.
+/// The execution policy, chosen from a fixed set according to the operation
+/// and the typed element classes. Only a checked policy may request a scalar
+/// replay.
 const LoopPolicy = enum {
     vector_infallible,
     vector_checked,
@@ -1381,19 +1415,21 @@ fn binaryLoopPolicy(
     comptime right: Number,
 ) LoopPolicy {
     if (comptime mixedFloatArithmetic(operation, left, right)) return .vector_checked;
-    // Bytes are ints to every loop: a byte lane widens to an int lane before
-    // the operation, so byte and mixed pairs take the int loops.
+    // Bytes are integers to every loop: a byte lane widens to an integer lane
+    // before the operation, so byte pairs and mixed pairs take the integer
+    // loops.
     if (left != .real and right != .real) return switch (operation) {
         .eq, .ne, .lt, .gt, .le, .ge, .min, .max, .band, .bor, .bxor => .vector_infallible,
         .wrap_add, .wrap_sub => .vector_infallible,
         .wrap_mul => if (support.targetHasNativePackedI64Multiply()) .vector_infallible else .scalar_infallible,
         .add, .sub => .vector_checked,
         .and_word, .or_word => .vector_checked,
-        // Lane fault masks: overflow, a count outside 0..63, a zero divisor,
-        // or the least int over -1. Multiply and division have no packed
-        // instruction here; the lanes are still unrolled, where the checked
-        // scalar loop ran one a trip. Character pairs, which are rare, keep
-        // that loop and its smaller code.
+        // These operations use lane fault masks for overflow, a count outside
+        // 0..63, a zero divisor, or the least integer divided by -1. Division,
+        // and multiplication on a target without a packed 64-bit multiply,
+        // have no packed instruction. Their lanes are still unrolled, whereas
+        // the checked scalar loop ran one element per iteration. Char pairs,
+        // which are rare, keep the scalar loop and its smaller code.
         .mul, .int_div, .mod, .bsl, .bsr => if (support.targetHasNativePackedI64Multiply() and operation == .mul)
             .vector_checked
         else if (intOrByte(left) and intOrByte(right))
@@ -1417,8 +1453,9 @@ fn intOrByte(number: Number) bool {
     return number == .integer or number == .byte;
 }
 
-/// Float `+ - * /` where a side is an int or byte, or `/` of two ints or bytes:
-/// either side converts to a float and the only fault is a NaN result.
+/// Whether the operation is float `+ - * /` with an integer or byte operand,
+/// or `/` of two integers or bytes. In these cases each integer operand
+/// converts to a float, and the only fault is a NaN result.
 fn mixedFloatArithmetic(comptime operation: BinaryOp, comptime left: Number, comptime right: Number) bool {
     switch (operation) {
         .add, .sub, .mul, .div => {},
@@ -1432,24 +1469,25 @@ fn mixedFloatArithmetic(comptime operation: BinaryOp, comptime left: Number, com
 fn unaryLoopPolicy(comptime operation: UnaryOp, comptime operand: Number) LoopPolicy {
     if (operand == .integer and operation == .bnot) return .vector_infallible;
     if (operand != .real and operation == .not_word) return .vector_checked;
-    // No operand is NaN, so a float's negation or magnitude cannot fault.
+    // No operand is NaN, so the negation or magnitude of a float cannot fault.
     if (operand == .real and (operation == .neg or operation == .abs)) return .vector_infallible;
-    // Lane fault masks for the rest of the arithmetic: the least int for an
-    // int `neg`/`abs`, a negative `sqrt` operand, a rounding outside int64.
+    // The rest of the arithmetic uses lane fault masks: for the least integer
+    // under an integer `neg` or `abs`, for a negative `sqrt` operand, and for a
+    // rounded result outside the int64 range.
     if (operand != .real and (operation == .neg or operation == .abs or operation == .sqrt)) return .vector_checked;
     if (operand == .real and (operation == .sqrt or operation == .floor or operation == .ceil or operation == .round)) return .vector_checked;
     return .scalar_checked;
 }
 
-/// What a numeric kernel needs besides its operands: whether a fault carries
-/// a logical index. Whether an operand's buffer may become the output is the
-/// executor's to decide, from which operands the call owns.
+/// What a numeric kernel needs besides its operands: whether a fault reports a
+/// logical index. The executor decides whether an operand's buffer may become
+/// the output, from the operands that the call owns.
 ///
-/// Direct pervasion over a list reports the failing element's index, exactly as
-/// the boxed route does. A recognized `each`/`zip-with` idiom does not: the
-/// generic combinator it stands in for applies the quotation to one element at a
-/// time and its fault has no list position, so the fused path must not invent
-/// one.
+/// Direct pervasion over a list reports the failing element's index, exactly
+/// as the boxed path does. A recognized `each` or `zip-with` idiom does not.
+/// The generic combinator that the idiom replaces applies the quotation to one
+/// element at a time, so its fault has no list position, and the fused path
+/// must not create one.
 const FaultReport = enum { indexed, unindexed };
 
 fn failTypedScalar(
@@ -1463,21 +1501,17 @@ fn failTypedScalar(
     return fiber.fail(diagnostic.kind, diagnostic.message);
 }
 
-/// The next piece of a charged range. A vector loop writes its output's own
-/// range and stages nothing, so it takes the rest of the range as one block and
-/// pays its fixed per-block work once; a scalar loop's staging is bounded by the
-/// staging array. Either way the piece lies inside the range already charged,
-/// which also bounds a faulted piece's exact pass and scalar replay.
-/// Where a typed range loop writes: the kernel's output, which may be an
-/// operand's own buffer, or a scalar program block's scratch run. A loop takes
-/// its target at compile time, so each keeps its own inlined body.
+/// Returns the type of a typed range loop's target when the loop writes into
+/// the kernel's output, which may be an operand's own buffer. The other target,
+/// `SliceTarget`, is a scalar program block's scratch run. A loop takes its
+/// target at compile time, so each target keeps its own inlined loop body.
 fn OutputTarget(comptime class: Number) type {
     return struct {
         output: *support.LeafResult(class.kind()),
 
-        /// The output's own range, which a vector loop writes directly. A
-        /// result written over its operands is stored only after its
-        /// positions are read; see `flat.Placement`.
+        /// Returns the output's own range, which a vector loop writes
+        /// directly. A result written over its operands is stored only after
+        /// its positions are read; see `flat.Placement`.
         fn vector(self: @This(), piece: flat.Chunk) []class.Element() {
             return self.output.range(piece.start, piece.len());
         }
@@ -1502,13 +1536,20 @@ fn SliceTarget(comptime class: Number) type {
     };
 }
 
+/// Returns the next piece of a charged range. A vector loop writes its
+/// output's own range and stages nothing, so it takes the rest of the range as
+/// one piece and pays its fixed per-block work once. A scalar loop's piece is
+/// bounded by the staging array. In both cases the piece lies inside the range
+/// that was already charged, which also bounds the exact pass and the scalar
+/// replay of a faulted piece.
 fn nextPiece(comptime vector: bool, range: flat.Chunk, offset: usize) flat.Chunk {
     if (vector) return .{ .start = range.start + offset, .end = range.end };
     return flat.blockRange(range, offset);
 }
 
-/// Narrows a block of lane values to the result element, by bit pattern: a
-/// lane that faulted is discarded by its mask, so its value need not fit.
+/// Narrows a vector of lane values to the result element, by bit pattern. The
+/// mask discards a lane that faulted, so that lane's value does not need to
+/// fit.
 fn narrowLanes(comptime In: type, comptime Out: type, comptime lanes: usize, values: @Vector(lanes, In)) @Vector(lanes, Out) {
     if (In == Out) return values;
     comptime std.debug.assert(@bitSizeOf(Out) < @bitSizeOf(In));
@@ -1519,15 +1560,16 @@ fn narrowLanes(comptime In: type, comptime Out: type, comptime lanes: usize, val
     return @truncate(values);
 }
 
-/// The narrower of two element types.
+/// Returns the narrower of two element types.
 fn Narrowest(comptime A: type, comptime B: type) type {
     return if (@sizeOf(A) <= @sizeOf(B)) A else B;
 }
 
-/// The operation that computes `operation(a, b)` as `twin(b, a)`, or null when
-/// the order matters. A real `min` or `max` is order-dependent: the selection
-/// between `-0.0` and `0.0` keeps whichever operand came first. Every twin
-/// reports the same fault for the same element as the operation it stands for.
+/// Returns the operation `twin` for which `twin(b, a)` computes
+/// `operation(a, b)`, or null when the order matters. A real `min` or `max`
+/// depends on order, because the selection between `-0.0` and `0.0` keeps
+/// whichever operand came first. Every twin reports the same fault for the
+/// same element as the operation it replaces.
 fn mirroredOperation(comptime operation: BinaryOp, comptime left: Number, comptime right: Number) ?BinaryOp {
     return switch (operation) {
         .add, .mul, .eq, .ne, .band, .bor, .bxor, .wrap_add, .wrap_mul, .and_word, .or_word => operation,
@@ -1549,12 +1591,13 @@ fn mirroredShape(comptime shape: Shape) Shape {
     };
 }
 
-/// Whether a binary plan runs its mirrored twin's loop rather than one of its
-/// own: a scalar on the left, or leaves whose classes are out of order. Each
-/// unordered pair then compiles one loop, and the twin's loop is the same code
-/// with its operands exchanged. A pair with one real operand keeps the real
-/// first in either shape: its scalar comparison measured slower with the int
-/// first, and both orders of its arithmetic measured alike.
+/// Whether a binary plan runs its mirrored twin's loop instead of a loop of its
+/// own. This happens for a scalar on the left, or for two leaves whose classes
+/// are out of order. Each unordered pair then compiles only one loop, and the
+/// twin's loop is the same code with its operands exchanged. A pair with one
+/// real operand keeps the real operand first in either shape, because its
+/// scalar comparison measured slower with the integer first, and both orders
+/// of its arithmetic measured the same.
 fn mirrorsOnto(comptime operation: BinaryOp, comptime left: Number, comptime right: Number, comptime shape: Shape) bool {
     if (mirroredOperation(operation, left, right) == null) return false;
     if (shape == .leaf_scalar or shape == .leaf_only) return false;
@@ -1562,9 +1605,9 @@ fn mirrorsOnto(comptime operation: BinaryOp, comptime left: Number, comptime rig
     return shape == .scalar_leaf or @backingInt(left) > @backingInt(right);
 }
 
-/// A binary plan's chunk that exchanges its operands and runs its mirrored
-/// twin's loop. The call stays out of line so the twin's loop is not copied
-/// back into this instantiation.
+/// Returns a binary plan's chunk function that exchanges its operands and runs
+/// its mirrored twin's loop. The call stays out of line so that the twin's
+/// loop is not copied into this instantiation.
 fn mirroredBinaryKernel(comptime operation: BinaryOp, comptime left_class: Number, comptime right_class: Number, comptime shape: Shape) type {
     const twin = comptime mirroredOperation(operation, left_class, right_class).?;
     const Twin = binaryKernel(twin, right_class, left_class, comptime mirroredShape(shape));
@@ -1577,9 +1620,9 @@ fn mirroredBinaryKernel(comptime operation: BinaryOp, comptime left_class: Numbe
     };
 }
 
-/// A binary typed operation: one range loop and its replay, run by its
-/// result class's `BinaryKernel` at top level or inside pervasion, and a
-/// block at a time by a scalar program.
+/// Returns a binary typed operation: one range loop and its replay. The result
+/// class's `BinaryKernel` runs the operation at top level or inside pervasion,
+/// and a scalar program runs it one block at a time.
 fn binaryKernel(
     comptime operation: BinaryOp,
     comptime left_class: Number,
@@ -1592,16 +1635,17 @@ fn binaryKernel(
     const ScalarInfallible = flat.InfallibleFamily(left_class.Element(), right_class.Element(), out.Element());
     const ScalarChecked = flat.CheckedFamily(left_class.Element(), right_class.Element(), out.Element());
     // An integral loop runs as many lanes as one vector of its narrowest
-    // stream holds, operands or result: that stream then fills whole loads or
-    // stores, and the wider streams are the ones split. The count depends on
-    // the pair and not on its order, so a mirrored plan runs its twin's loop
-    // at its own speed.
+    // stream holds, counting both operands and the result. That stream then
+    // fills whole loads or stores, and the wider streams are split. The lane
+    // count depends on the pair and not on its order, so a mirrored plan runs
+    // its twin's loop at the same speed.
     //
-    // Operations without a packed instruction here (64-bit multiply and
-    // division, and shifts and float arithmetic, which widen every lane to 64
-    // bits) run as many lanes as one 64-bit vector holds: a byte pair's
-    // sixteen lanes made sixteen scalar divisions per step, which bought no
-    // speed and most of these kernels' size.
+    // Operations without a packed instruction on the target (64-bit
+    // multiplication and division, and shifts and mixed float arithmetic,
+    // which widen every lane to 64 bits) run as many lanes as one 64-bit
+    // vector holds. With sixteen lanes, a byte pair performed sixteen scalar
+    // divisions per step, which gave no speedup and accounted for most of
+    // these kernels' code size.
     const wide_lanes = comptime switch (operation) {
         .int_div, .mod, .mul, .bsl, .bsr => true,
         .add, .sub, .div => mixedFloatArithmetic(operation, left_class, right_class),
@@ -1653,15 +1697,17 @@ fn binaryKernel(
             return out.unboxed(result);
         }
     }.run;
-    // Integral lanes as ints: a byte lane widens, an int lane is itself.
+    // Integral lanes as integers: a byte lane widens, and an integer lane
+    // stays as it is.
     const Wide = @Vector(lanes, i64);
     const integral = left_class != .real and right_class != .real;
     // A shift, quotient, or remainder of a leaf by a scalar can fault only
-    // through the scalar: a count outside 0..63, a zero divisor, or `-1`, whose
-    // quotient of the least int overflows. A scalar outside those runs the
-    // infallible loop with no per-element check, which the compiler unrolls;
-    // the checked loop's per-element test and boxed dispatch keep it to one
-    // element a trip. Any other scalar takes the checked loop and its replay.
+    // because of the scalar: a count outside 0..63, a zero divisor, or `-1`, by
+    // which the least integer overflows. A scalar outside those cases runs the
+    // infallible loop with no per-element check, and the compiler unrolls that
+    // loop. The checked loop's per-element test and boxed dispatch limit it to
+    // one element per iteration. Any other scalar takes the checked loop and
+    // its replay.
     const scalar_right_admits: ?fn (right_class.Element()) bool = comptime if (integral and shape == .leaf_scalar) switch (operation) {
         .bsl, .bsr => struct {
             fn admits(b: right_class.Element()) bool {
@@ -1688,9 +1734,10 @@ fn binaryKernel(
             };
         }
     }.run;
-    // The same operations a vector at a time. The loop is written in vectors
-    // rather than left to the auto-vectorizer: LLVM 22 (Zig 0.17.1) keeps the
-    // scalar loop to one element a trip.
+    // These are the same operations, one vector at a time. The loop is
+    // written with vectors rather than left to the auto-vectorizer, because
+    // LLVM 22 (Zig 0.17.1) compiles the scalar loop to one element per
+    // iteration.
     const admitted_vector_body = struct {
         fn run(
             a: @Vector(lanes, left_class.Element()),
@@ -1736,8 +1783,8 @@ fn binaryKernel(
                     .gt => @select(Out, wa > wb, ones, zeroes),
                     .le => @select(Out, wa <= wb, ones, zeroes),
                     .ge => @select(Out, wa >= wb, ones, zeroes),
-                    // A same-class pair keeps its class; `binaryResult`
-                    // widens a mixed pair's selection to ints.
+                    // A pair of the same class keeps its class. `binaryResult`
+                    // widens the selection of a mixed pair to integers.
                     .min => if (left_class == right_class) @select(Out, b < a, b, a) else @select(Out, wb < wa, wb, wa),
                     .max => if (left_class == right_class) @select(Out, b > a, b, a) else @select(Out, wb > wa, wb, wa),
                     .band => wa & wb,
@@ -1803,8 +1850,8 @@ fn binaryKernel(
             };
         }
     };
-    // Float arithmetic with an int or byte side, and `/` of two ints, which
-    // returns a float.
+    // Float arithmetic with an integer or byte operand, and `/` of two
+    // integers, which returns a float.
     const float_lanes = comptime mixedFloatArithmetic(operation, left_class, right_class);
     const checked_vector_body = struct {
         fn run(
@@ -1812,29 +1859,31 @@ fn binaryKernel(
             b: @Vector(lanes, right_class.Element()),
         ) Vectors.Masked {
             if (float_lanes) {
-                // An int side converts as `asFloat` does; the only fault is a
-                // NaN result, as for two floats.
+                // An integer operand converts as `asFloat` converts it. The
+                // only fault is a NaN result, as for two floats.
                 const ra: @Vector(lanes, f64) = if (left_class == .real) a else @floatFromInt(a);
                 const rb: @Vector(lanes, f64) = if (right_class == .real) b else @floatFromInt(b);
                 const result = real_lanes.arithmetic(ra, rb);
                 return .{ .values = result, .faults = Vectors.mask(result != result) };
             }
             if (integral and (operation == .and_word or operation == .or_word)) {
-                // Both operands must be 0 or 1, exactly `boolean`'s test.
+                // Both operands must be 0 or 1, which is exactly the test that
+                // `boolean` makes.
                 const wa = wide.left(a);
                 const wb = wide.right(b);
                 const ones: Wide = @splat(1);
                 const zeros: Wide = @splat(0);
-                // Faulting lanes are discarded, so narrowing may truncate them.
+                // Faulting lanes are discarded, so narrowing may truncate their values.
                 const values = narrowLanes(i64, out.Element(), lanes, if (operation == .and_word) wa & wb else wa | wb);
                 return .{ .values = values, .faults = Vectors.mask((wa | wb) & ~ones != zeros) };
             }
             if (integral) {
                 const wa = wide.left(a);
                 const wb = wide.right(b);
-                // Overflow of `+`/`-` read from sign bits as a lane compare.
-                // `@addWithOverflow`'s `u1` lanes went through memory as a
-                // bitmask on every vector, which cost more than the add.
+                // Overflow of `+` and `-` is read from the sign bits with a
+                // lane compare. With `@addWithOverflow`, the `u1` lanes went
+                // through memory as a bitmask on every vector, which cost more
+                // than the add.
                 const zeros: Wide = @splat(0);
                 switch (operation) {
                     .add => {
@@ -1851,11 +1900,11 @@ fn binaryKernel(
                             const no_overflow: @Vector(lanes, u1) = @splat(0);
                             return .{ .values = result[0], .faults = Vectors.mask(result[1] != no_overflow) };
                         }
-                        // No packed 64-bit multiply: each lane multiplies as
-                        // a scalar, inside the unrolled vector loop rather
-                        // than the checked scalar one.
-                        // The product overflows exactly when its high half
-                        // is not the sign of its low half.
+                        // Without a packed 64-bit multiply, each lane
+                        // multiplies as a scalar, inside the unrolled vector
+                        // loop rather than the checked scalar loop. The
+                        // product overflows exactly when its high half differs
+                        // from the sign extension of its low half.
                         // SAFETY: the loop below writes every lane of both.
                         var low: Wide = undefined;
                         // SAFETY: as `low`.
@@ -1871,8 +1920,8 @@ fn binaryKernel(
                     .bsl, .bsr => {
                         const Pattern = @Vector(lanes, u64);
                         const count: Pattern = @bitCast(wb);
-                        // A faulting lane's count is cut to six bits; its
-                        // value is discarded with the mask.
+                        // A faulting lane's count is truncated to six bits,
+                        // and the mask discards that lane's value.
                         const amount: @Vector(lanes, u6) = @truncate(count);
                         const pattern: Pattern = @bitCast(wa);
                         const shifted = if (operation == .bsl) pattern << amount else pattern >> amount;
@@ -1883,7 +1932,8 @@ fn binaryKernel(
                         const ones: Wide = @splat(1);
                         const least: Wide = @splat(std.math.minInt(i64));
                         const fault = (wb == zeros) | ((wb == -ones) & (wa == least));
-                        // A faulting lane divides by one instead.
+                        // A faulting lane divides by one instead, and the
+                        // mask discards its value.
                         const divisor = @select(i64, fault, ones, wb);
                         const values = if (operation == .mod) @mod(wa, divisor) else @divFloor(wa, divisor);
                         return .{ .values = values, .faults = Vectors.mask(fault) };
@@ -1894,9 +1944,10 @@ fn binaryKernel(
             if (left_class == .real and right_class == .real and
                 (operation == .add or operation == .sub or operation == .mul or operation == .div))
             {
-                // The only fault is a NaN result, exactly `checkedFloat`'s.
-                // Strict float mode keeps each lane's bits identical to the
-                // scalar operation, with no contraction.
+                // The only fault is a NaN result, exactly as in
+                // `checkedFloat`. Strict float mode keeps each lane's bits
+                // identical to the scalar operation's bits, because the
+                // compiler does not contract the operations.
                 const result = real_lanes.arithmetic(a, b);
                 return .{ .values = result, .faults = Vectors.mask(result != result) };
             }
@@ -1911,9 +1962,10 @@ fn binaryKernel(
         const Left = if (shape == .scalar_leaf) left_class.Element() else []const left_class.Element();
         const Right = if (shape == .leaf_scalar) right_class.Element() else []const right_class.Element();
 
-        /// Computes `range` into `output`. Returns the range a scalar replay
-        /// must rescan when a checked piece faulted: it begins at the first
-        /// position whose operands are still the input's.
+        /// Computes `range` into `output`. When a checked piece faulted, the
+        /// function returns the range that a scalar replay must scan again.
+        /// That range begins at the first position whose operands still hold
+        /// the input values.
         fn runPieces(left: Left, right: Right, output: *support.LeafResult(out.kind()), placement: flat.Placement, range: flat.Chunk) ?flat.Chunk {
             if (comptime narrowed) |class| {
                 const Narrow = binaryKernel(operation, class, class, shape);
@@ -1924,11 +1976,12 @@ fn binaryKernel(
             return runRange(left, right, OutputTarget(out){ .output = output }, placement, range);
         }
 
-        /// The leaf's own class, when this is a comparison of a leaf narrower
-        /// than an int with an int scalar. A scalar the leaf's element can
-        /// hold compares against the elements as they are stored, a full
-        /// vector of them at a time, where the general loop widens every
-        /// element to meet the int. Any other scalar takes the general loop.
+        /// The leaf's own class, when this operation compares a leaf narrower
+        /// than an integer with an integer scalar. When the leaf's element type
+        /// can hold the scalar, the comparison runs against the elements as
+        /// they are stored, a full vector at a time. The general loop would
+        /// widen every element to an integer. Any other scalar takes the
+        /// general loop.
         const narrowed: ?Number = blk: {
             switch (operation) {
                 .eq, .ne, .lt, .gt, .le, .ge => {},
@@ -1944,15 +1997,15 @@ fn binaryKernel(
         };
 
         /// Computes positions `0..dest.len` of one scalar-program block into
-        /// `dest`. True when a position faulted; `dest` is then not to be read,
-        /// and the caller replays.
+        /// `dest`. Returns true when a position faulted. In that case the
+        /// caller must not read `dest`, and it replays the block.
         fn runBlock(left: Left, right: Right, dest: []out.Element()) bool {
             return runRange(left, right, SliceTarget(out){ .items = dest }, .fresh, .{ .start = 0, .end = dest.len }) != null;
         }
 
-        /// The one range loop: each piece through the loop the policy selects,
-        /// written where `target` puts it: the kernel's output, or a program
-        /// block's scratch run.
+        /// The single range loop. It runs each piece through the loop that the
+        /// policy selects, and it writes the result where `target` places it:
+        /// in the kernel's output, or in a program block's scratch run.
         inline fn runRange(left: Left, right: Right, target: anytype, placement: flat.Placement, range: flat.Chunk) ?flat.Chunk {
             if (comptime scalar_right_admits) |admits| {
                 if (admits(right)) {
@@ -2001,7 +2054,8 @@ fn binaryKernel(
                             .scalar_leaf => ScalarChecked.binaryScalarLeft(checked_body, left, right, piece, &block),
                             .leaf_only => unreachable,
                         };
-                        // A staged block stores nothing until it is clean.
+                        // A staged block stores nothing until it is known to
+                        // be free of faults.
                         if (status == .faulted) break :blk .{ .faulted = piece.start };
                         target.store(piece.start, block.written());
                         break :blk .clean;
@@ -2009,9 +2063,10 @@ fn binaryKernel(
                 };
                 switch (outcome) {
                     .clean => {},
-                    // The replay rescans from the first position whose
-                    // operands are still the input's; a fresh buffer holds
-                    // partial results and is retired unpublished if it fails.
+                    // The replay scans again from the first position whose
+                    // operands still hold the input values. A fresh buffer
+                    // holds partial results, and if the operation fails, the
+                    // buffer is retired without being returned.
                     .faulted => |from| return .{ .start = from, .end = piece.end },
                 }
                 offset += piece.len();
@@ -2019,8 +2074,8 @@ fn binaryKernel(
             return null;
         }
 
-        /// The operation's range loop over these classes, as
-        /// `BinaryKernel` calls it.
+        /// Runs the operation's range loop over these classes.
+        /// `BinaryKernel` calls this function.
         fn chunk(report: FaultReport, operands: [2]Value, output: *support.LeafResult(out.kind()), range: flat.Chunk, fiber: *Fiber) MachineError!void {
             const left: Left = if (shape == .scalar_leaf)
                 left_class.unboxed(operands[0])
@@ -2047,7 +2102,7 @@ fn binaryKernel(
     };
 }
 
-/// A unary typed operation; see `binaryKernel`.
+/// Returns a unary typed operation. See `binaryKernel`.
 fn unaryKernel(comptime operation: UnaryOp, comptime operand_class: Number) type {
     @setEvalBranchQuota(10_000);
     const out = comptime unaryResult(operation, operand_class);
@@ -2086,15 +2141,16 @@ fn unaryKernel(comptime operation: UnaryOp, comptime operand_class: Number) type
             fn run(a: @Vector(lanes, operand_class.Element())) Vectors.Masked {
                 switch (operation) {
                     .not_word => {
-                        // The operand must be 0 or 1, exactly `boolean`'s test.
+                        // The operand must be 0 or 1, which is exactly the
+                        // test that `boolean` makes.
                         const ones: @Vector(lanes, operand_class.Element()) = @splat(1);
                         const zeros: @Vector(lanes, operand_class.Element()) = @splat(0);
-                        // Faulting lanes are discarded, so narrowing may truncate them.
+                        // Faulting lanes are discarded, so narrowing may truncate their values.
                         return .{ .values = narrowLanes(operand_class.Element(), out.Element(), lanes, a ^ ones), .faults = Vectors.mask(a & ~ones != zeros) };
                     },
                     .neg, .abs => {
-                        // Only an int operand reaches the least int; a
-                        // narrower one widens and cannot fault.
+                        // Only an integer operand can be the least integer. A
+                        // narrower operand widens, so it cannot fault.
                         const Wide = @Vector(lanes, i64);
                         const wide: Wide = if (operand_class == .integer) a else @intCast(a);
                         const zeros: Wide = @splat(0);
@@ -2106,7 +2162,8 @@ fn unaryKernel(comptime operation: UnaryOp, comptime operand_class: Number) type
                         const Real = @Vector(lanes, f64);
                         const real: Real = if (operand_class == .real) a else @floatFromInt(a);
                         const zeros: Real = @splat(0.0);
-                        // A faulting lane takes the root of zero instead.
+                        // A faulting lane takes the square root of zero
+                        // instead, and the mask discards its value.
                         const negative = real < zeros;
                         return .{ .values = @sqrt(@select(f64, negative, zeros, real)), .faults = Vectors.mask(negative) };
                     },
@@ -2118,7 +2175,8 @@ fn unaryKernel(comptime operation: UnaryOp, comptime operand_class: Number) type
                             .round => @round(a),
                             else => unreachable,
                         };
-                        // `floatToInt`'s range; a NaN fails both compares.
+                        // These bounds are `floatToInt`'s range. A NaN fails
+                        // both compares.
                         const lower: Real = @splat(-9_223_372_036_854_775_808.0);
                         const upper: Real = @splat(9_223_372_036_854_775_808.0);
                         const zeros: Real = @splat(0.0);
@@ -2133,18 +2191,18 @@ fn unaryKernel(comptime operation: UnaryOp, comptime operand_class: Number) type
         .scalar = checked_body,
     };
     return struct {
-        /// Computes `range` into `output`. Returns the range a scalar replay
-        /// must rescan; see `binaryKernel`'s.
+        /// Computes `range` into `output`, and returns the range that a scalar
+        /// replay must scan again. See `binaryKernel`.
         fn runPieces(operand: []const operand_class.Element(), output: *support.LeafResult(out.kind()), placement: flat.Placement, range: flat.Chunk) ?flat.Chunk {
             return runRange(operand, OutputTarget(out){ .output = output }, placement, range);
         }
 
-        /// One block of a scalar program; see `binaryKernel`'s.
+        /// Computes one block of a scalar program. See `binaryKernel`.
         fn runBlock(operand: []const operand_class.Element(), dest: []out.Element()) bool {
             return runRange(operand, SliceTarget(out){ .items = dest }, .fresh, .{ .start = 0, .end = dest.len }) != null;
         }
 
-        /// The one range loop; see `binaryKernel`'s.
+        /// The single range loop. See `binaryKernel`.
         inline fn runRange(operand: []const operand_class.Element(), target: anytype, placement: flat.Placement, range: flat.Chunk) ?flat.Chunk {
             var block = flat.Block(out.Element()).init();
             var offset: usize = 0;
@@ -2167,8 +2225,8 @@ fn unaryKernel(comptime operation: UnaryOp, comptime operand_class: Number) type
             return null;
         }
 
-        /// The operation's range loop over this class, as `UnaryKernel`
-        /// calls it.
+        /// Runs the operation's range loop over this class. `UnaryKernel`
+        /// calls this function.
         fn chunk(report: FaultReport, operands: [1]Value, output: *support.LeafResult(out.kind()), range: flat.Chunk, fiber: *Fiber) MachineError!void {
             const elements = heap.leafElements(operand_class.kind(), operands[0].list);
             const placement: flat.Placement = if (output.aliased()) .over_operands else .fresh;
@@ -2186,10 +2244,9 @@ fn unaryKernel(comptime operation: UnaryOp, comptime operand_class: Number) type
     };
 }
 
-/// A numeric kernel's result: a typed output, which may be its first
-/// operand's buffer taken over in place.
 /// A numeric kernel's result: the executor's leaf for the operation's result
-/// class, erased to one type so every plan's range loop has one signature.
+/// class, erased to one type so that every plan's range loop has one
+/// signature. The leaf may be an operand's buffer taken over in place.
 const KernelOutput = union(enum) {
     bytes: support.LeafResult(.leaf_u8),
     ints: support.LeafResult(.leaf_i64),
@@ -2232,30 +2289,30 @@ const KernelOutput = union(enum) {
     }
 };
 
-/// One operation's range loop over one pair of classes; see `BinaryKernel`.
+/// One operation's range loop over one pair of classes. See `BinaryKernel`.
 ///
-/// Stored untyped, since plans of every result class share one table: a plan
-/// pairs a result class's executor with that class's loop when it is built,
-/// and the executor casts it back to `BinaryLoop(out)`, so the two cannot
-/// disagree.
+/// The pointer is stored untyped, because plans of every result class share
+/// one table. When a plan is built, it pairs a result class's executor with
+/// that class's loop, and the executor casts the pointer back to
+/// `BinaryLoop(out)`, so the two cannot disagree.
 const BinaryChunk = *const anyopaque;
 
 fn BinaryLoop(comptime out: Number) type {
     return *const fn (FaultReport, [2]Value, *support.LeafResult(out.kind()), flat.Chunk, *Fiber) MachineError!void;
 }
 
-/// What a binary kernel runs with: the caller's parameters and the plan's
-/// range loop.
+/// The values that a binary kernel runs with: the caller's parameters and the
+/// plan's range loop.
 const BinaryParams = struct {
     report: FaultReport,
     chunk: BinaryChunk,
 };
 
-/// The `support.Kernel` of every binary operation with this result class. Its
-/// inline, nested, and driver paths depend only on the result, which the
-/// executor prepares, so they are compiled once per result class, and each
-/// operation and class pair contributes only its range loop, which the plan
-/// hands over in its parameters.
+/// Returns the `support.Kernel` of every binary operation with this result
+/// class. The kernel's inline, nested, and driver paths depend only on the
+/// result, which the executor prepares. They are therefore compiled once per
+/// result class, and each pair of operation and classes contributes only its
+/// range loop, which the plan passes in its parameters.
 fn BinaryKernel(comptime out: Number) type {
     return struct {
         const Spec = struct {
@@ -2263,8 +2320,8 @@ fn BinaryKernel(comptime out: Number) type {
             pub const Params = BinaryParams;
             pub const Output = support.LeafResult(out.kind());
 
-            /// Either leaf may become the output; a broadcast scalar is no
-            /// list and is passed over.
+            /// Either leaf may become the output. A broadcast scalar is not a
+            /// list, so the executor skips it.
             pub const result: ?support.ResultShape = .{ .kind = out.kind(), .overwritable = &.{ 0, 1 } };
 
             pub fn chunk(params: BinaryParams, operands: [2]Value, output: *Output, range: flat.Chunk, fiber: *Fiber) MachineError!void {
@@ -2280,8 +2337,8 @@ fn BinaryKernel(comptime out: Number) type {
     };
 }
 
-/// One operation's range loop over one operand class; see `UnaryKernel`.
-/// Untyped for the same reason as `BinaryChunk`.
+/// One operation's range loop over one operand class. See `UnaryKernel`. The
+/// pointer is untyped for the same reason as `BinaryChunk`.
 const UnaryChunk = *const anyopaque;
 
 fn UnaryLoop(comptime out: Number) type {
@@ -2293,8 +2350,8 @@ const UnaryParams = struct {
     chunk: UnaryChunk,
 };
 
-/// The `support.Kernel` of every unary operation with this result class; see
-/// `BinaryKernel`.
+/// Returns the `support.Kernel` of every unary operation with this result
+/// class. See `BinaryKernel`.
 fn UnaryKernel(comptime out: Number) type {
     return struct {
         const Spec = struct {
@@ -2317,13 +2374,16 @@ fn UnaryKernel(comptime out: Number) type {
     };
 }
 
-/// Runs a plan's operation through `support.Kernel`, inline or as a driver.
+/// A function that runs a plan's operation through `support.Kernel`, inline
+/// or as a driver.
 const RunBinary = *const fn (*Fiber, [2]*heap.OwnedValue, BinaryParams, usize) MachineError!void;
-/// Runs a plan's operation for a leaf inside pervasion; see `support.Kernel`.
+/// A function that runs a plan's operation for a leaf inside pervasion. See
+/// `support.Kernel`.
 const NestedBinary = *const fn (*Fiber, [2]Value, ?*heap.OwnedValue, BinaryParams, usize) MachineError!support.NestedOutcome;
 
-/// Static selection binds the element classes, output width, and kernel
-/// together, so no caller can pair a kernel with another storage contract.
+/// A binary plan, selected at compile time. Static selection binds the
+/// element classes, the output width, and the kernel together, so no caller
+/// can pair a kernel with a different storage contract.
 const NumericBinaryPlan = opaque {
     const Data = struct {
         left: Number,
@@ -2351,10 +2411,12 @@ const NumericBinaryPlan = opaque {
         };
     }
 
-    /// One indexed load per call. The nested comparison chain this replaces
-    /// was a fixed cost of every nested row.
+    /// Returns the plan for `operation` over these classes and this shape, with
+    /// one indexed load per call. A chain of nested comparisons would be a
+    /// fixed cost of every nested row.
     fn selectFor(comptime operation: BinaryOp, left: Number, right: Number, shape: Shape) ?*const NumericBinaryPlan {
-        // A stored width has no scalar, so neither broadcast shape pairs one with a leaf.
+        // A storage width has no scalar form, so in neither broadcast shape
+        // can the scalar operand have a storage width.
         std.debug.assert(!(shape == .scalar_leaf and !left.scalar()) and !(shape == .leaf_scalar and !right.scalar()));
         std.debug.assert(shape != .leaf_only);
         const table = comptime plans(operation);
@@ -2364,8 +2426,9 @@ const NumericBinaryPlan = opaque {
     const PlanTable = [number_classes.len][number_classes.len][binary_shapes.len]?*const NumericBinaryPlan;
 
     comptime {
-        // The table is indexed by enum value, so the class and shape lists
-        // must list each enum in value order; `leaf_only` is never binary.
+        // The table is indexed by enum value, so the class list and the shape
+        // list must list each enum in value order. `leaf_only` is never a
+        // binary shape.
         for (number_classes, 0..) |class, index| std.debug.assert(@backingInt(class) == index);
         for (binary_shapes, 0..) |shape, index| std.debug.assert(@backingInt(shape) == index);
     }
@@ -2413,9 +2476,11 @@ fn firstFlatElement(item: Value) ?Value {
     };
 }
 
-/// A nonempty flat leaf whose first scalar faults needs no output allocation
-/// and no traversal. This closes the typed boundary for character/symbol and
-/// nonnumeric combinations without manufacturing a boxed fallback loop.
+/// Raises the fault of a nonempty flat leaf whose first scalar operation
+/// faults, and otherwise returns false. Such a fault needs no output
+/// allocation and no traversal. This closes the typed boundary for char,
+/// symbol, and other non-numeric combinations without creating a boxed
+/// fallback loop.
 fn rejectUnsupportedFlatBinary(
     fiber: *Fiber,
     operation: BinaryOp,
@@ -2483,8 +2548,9 @@ fn startNestedNumericBinary(
     return try data.startNested(fiber, .{ left_item, right_item }, root, report, length);
 }
 
-/// A typed leaf inside pervasion. `root`, when present, owns `left` and is
-/// the operation's own operand, so its buffer may become the output; every
+/// Starts the kernel for a typed leaf inside pervasion, or returns null when
+/// the operands have no typed plan. `root`, when present, owns `left` and is
+/// the operation's own operand, so its buffer may become the output. Every
 /// other leaf is only borrowed from the structure being descended.
 fn startNestedBinary(
     fiber: *Fiber,
@@ -2502,8 +2568,8 @@ fn startNestedBinary(
 const RunUnary = *const fn (*Fiber, [1]*heap.OwnedValue, UnaryParams, usize) MachineError!void;
 const NestedUnary = *const fn (*Fiber, [1]Value, ?*heap.OwnedValue, UnaryParams, usize) MachineError!support.NestedOutcome;
 
-/// A closed operation/class pair binds the loop and its output representation.
-/// Top-level and nested operations share it.
+/// A unary plan. A fixed pair of operation and class binds the loop and its
+/// output representation. Top-level and nested operations share the plan.
 const NumericUnaryPlan = opaque {
     const Data = struct {
         input: Number,
@@ -2561,9 +2627,10 @@ fn startNestedUnary(
     return try data.startNested(fiber, .{operand}, null, report, length);
 }
 
-/// A numeric operation runs through its plan's kernel, inline or as a
-/// driver. It classifies exactly as the numeric builder does, so a pair it
-/// declines reaches the builder unchanged.
+/// Runs a numeric binary operation through its plan's kernel, inline or as a
+/// driver, and returns whether it did. The function classifies the operands
+/// exactly as the numeric builder does, so a pair that it declines reaches the
+/// builder unchanged.
 fn startNumericBinary(
     fiber: *Fiber,
     operation: BinaryOp,
@@ -2596,8 +2663,8 @@ fn startNumericBinary(
     return true;
 }
 
-/// Dispatches one binary operation. Returns false when the operand shapes belong
-/// to the generic route, having consumed nothing.
+/// Dispatches one binary operation to a typed kernel. Returns false, without
+/// consuming anything, when the operand shapes belong to the generic path.
 fn startTypedBinary(
     fiber: *Fiber,
     operation: BinaryOp,
@@ -2606,8 +2673,8 @@ fn startTypedBinary(
     report: FaultReport,
 ) MachineError!bool {
     if (try startNumericBinary(fiber, operation, left, right, report)) return true;
-    // An empty result's representation is the generic route's to choose, and
-    // so is a pair no plan admits.
+    // The generic path chooses the representation of an empty result, and it
+    // also handles a pair that no plan accepts.
     _ = try rejectUnsupportedFlatBinary(fiber, operation, left.borrow(), right.borrow(), report);
     return false;
 }
@@ -2628,26 +2695,27 @@ fn startTypedUnary(
     return true;
 }
 
-/// Recognized-idiom entries.
+/// The entry points for recognized idioms.
 ///
-/// A guarded `each`/`zip-with` over numeric leaves *is* pervasion: the elements
-/// are atoms, so applying the scalar operation to each of them and pervading
-/// over the leaf are the same computation. These entries let the recognizer
-/// reach the typed loop instead of keeping a second implementation, and they
-/// report faults without a list index because the combinator they stand in for
-/// applies its quotation to one element at a time and its fault carries no list
-/// position.
+/// A guarded `each` or `zip-with` over numeric leaves *is* pervasion: the
+/// elements are atoms, so applying the scalar operation to each element and
+/// pervading over the leaf are the same computation. These entries let the
+/// recognizer reach the typed loop instead of keeping a second implementation.
+/// They report faults without a list index, because the combinator that they
+/// replace applies its quotation to one element at a time, so its fault has
+/// no list position.
 pub const IdiomStart = struct {
     pub const Unary = *const fn (*Fiber, *heap.OwnedValue) MachineError!void;
     pub const Binary = *const fn (*Fiber, *heap.OwnedValue, *heap.OwnedValue) MachineError!void;
 };
 
 /// A quotation compiled to a straight-line scalar function of one or two
-/// inputs: what calling it on atoms computes, without the interpreter. Stack
-/// words were resolved when it was compiled, so only operations remain, in
-/// the quotation's own order, each reading registers the compiler assigned.
-/// Inputs occupy the first registers, then constants and results as the
-/// quotation made them.
+/// inputs. The function computes what calling the quotation on atoms computes,
+/// without the interpreter. The compiler resolved the stack words when it
+/// compiled the quotation, so only operations remain, in the quotation's own
+/// order, and each operation reads the registers that the compiler assigned.
+/// The inputs occupy the first registers, followed by constants and results
+/// in the order the quotation created them.
 pub const ScalarProgram = struct {
     pub const max_instructions = 16;
     pub const max_registers = 32;
@@ -2658,9 +2726,10 @@ pub const ScalarProgram = struct {
         left: Register,
         right: Register = 0,
         destination: Register,
-        /// The word, the quotation it was written in, and its position
-        /// there, which a fault reports. The quotation is the compiled one
-        /// or a literal inside it, so the held phrase keeps it alive.
+        /// The word, the quotation it was written in, and its position in
+        /// that quotation, which a fault reports. The quotation is the
+        /// compiled one or a literal inside it, so the held phrase keeps it
+        /// alive.
         word: u32,
         code: *value.ListHandle,
         index: u32,
@@ -2676,14 +2745,14 @@ pub const ScalarProgram = struct {
     len: u8 = 0,
     result: Register = 0,
 
-    /// Loads the constants into their registers; inputs and results are
-    /// written before they are read.
+    /// Loads the constants into their registers. Inputs and results are
+    /// written before they are read, so they need no initialization.
     fn load(self: *const ScalarProgram, registers: *[max_registers]Value) void {
         for (self.constants[0..self.constant_count]) |constant| registers[constant.register] = constant.value;
     }
 
-    /// Runs every instruction over `registers`, reporting the instruction a
-    /// fault happened in.
+    /// Runs every instruction over `registers`. On a fault, the function
+    /// stores the position of the faulting instruction in `failed`.
     fn run(self: *const ScalarProgram, registers: *[max_registers]Value, failed: *u8) ScalarError!Value {
         for (self.instructions[0..self.len], 0..) |instruction, position| {
             registers[instruction.destination] = (switch (instruction.operation) {
@@ -2702,9 +2771,9 @@ pub const ScalarProgram = struct {
     }
 };
 
-/// Whether `operand` can feed a scalar program: a numeric or char atom, or a
-/// nonempty numeric or char leaf. Every numeric word reads a char as its
-/// codepoint, so a char is an int to every instruction.
+/// Whether `operand` can be an input to a scalar program: a numeric or char
+/// atom, or a nonempty numeric or char leaf. Every numeric word reads a char
+/// as its codepoint, so a char is an integer to every instruction.
 fn programOperand(operand: Value) bool {
     return switch (operand) {
         .int, .float, .char => true,
@@ -2716,9 +2785,9 @@ fn programOperand(operand: Value) bool {
     };
 }
 
-/// Whether a program over these operands runs as one kernel: every operand a
-/// `programOperand`, at least one a leaf, and the leaves
-/// of one length. Anything else takes the generic path.
+/// Whether a program over these operands runs as one kernel. Every operand
+/// must be a `programOperand`, at least one must be a leaf, and all leaves
+/// must have the same length. Any other operands take the generic path.
 pub fn programCandidate(operands: []const Value) bool {
     var length: ?usize = null;
     for (operands) |operand| {
@@ -2732,17 +2801,19 @@ pub fn programCandidate(operands: []const Value) bool {
 }
 
 /// Runs a program once per element of its list operands, as calling the
-/// quotation per element would: each element passes through every
-/// instruction before the next starts, so the first fault is the one that
-/// order meets, reported by its own word. An atom operand is the same at every
-/// element. The quotation is held as an operand for that report.
+/// quotation per element would. Each element passes through every instruction
+/// before the next element starts, so the first fault is the one that this
+/// order reaches, and its own word reports it. An atom operand is the same at
+/// every element. The quotation is held as an operand so that the fault report
+/// can refer to it.
 pub fn startProgramEach(fiber: *Fiber, input: *heap.OwnedValue, phrase: *heap.OwnedValue, program: ScalarProgram) MachineError!void {
     const count: usize = @intCast(input.borrow().list.length());
     return startProgram(1, fiber, .{ input, phrase }, &program, count);
 }
 
-/// A program is too large to travel by value in a driver; the kernel's output
-/// owns this copy from `prepare` on.
+/// Copies `program` to the heap and returns the copy. A program is too large
+/// to move by value inside a driver, so the kernel's output owns this copy
+/// from `prepare` onward.
 fn ownProgram(fiber: *Fiber, program: ScalarProgram) error{OutOfMemory}!*ScalarProgram {
     const owned = try fiber.allocator.create(ScalarProgram);
     owned.* = program;
@@ -2760,9 +2831,10 @@ pub fn startProgramZip(
     return startProgram(2, fiber, .{ left, right, phrase }, &program, count);
 }
 
-/// Runs `program` over its inputs, the last owner being the code it was
-/// compiled from. A program whose registers each keep one class writes its
-/// result leaf a block at a time; any other computes element by element.
+/// Runs `program` over its inputs. The last owner is the code that the
+/// program was compiled from. When each register of the program keeps one
+/// class, the program writes its result leaf one block at a time. Otherwise it
+/// computes element by element.
 fn startProgram(
     comptime inputs: usize,
     fiber: *Fiber,
@@ -2783,9 +2855,9 @@ fn startProgram(
     };
 }
 
-/// Which registers hold the same value at every position: the inputs that
-/// are atoms, the constants, and what is computed only from them. The rest
-/// hold a run.
+/// Returns which registers hold the same value at every position: the inputs
+/// that are atoms, the constants, and every register computed only from those.
+/// The other registers hold a run.
 fn programScalars(program: *const ScalarProgram, operands: []const Value) [ScalarProgram.max_registers]bool {
     // SAFETY: inputs, constants, and every instruction's destination are set
     // below, which is every register the program reads.
@@ -2801,12 +2873,13 @@ fn programScalars(program: *const ScalarProgram, operands: []const Value) [Scala
     return scalar;
 }
 
-/// The one class each register holds for a whole run, from the inputs'
-/// representations and each operation's result class, or null when a result
-/// class depends on the values (mixed `min` or `max`) or the result is a char
-/// no instruction computed. A char input is read as ints (`BlockPlan`); no
-/// instruction produces a char, so only an input or constant passed through
-/// unchanged can leave one.
+/// Returns the one class that each register holds for a whole run, derived
+/// from the inputs' representations and each operation's result class.
+/// Returns null when a result class depends on the values (a mixed `min` or
+/// `max`), or when the result is a char that no instruction computed. A char
+/// input is read as integers (`BlockPlan`). No instruction produces a char, so
+/// only an input or a constant that passes through unchanged can leave a char
+/// as the result.
 fn programClasses(program: *const ScalarProgram, operands: []const Value) ?[ScalarProgram.max_registers]Number {
     if (programPassesChar(program, operands)) return null;
     const scalar = programScalars(program, operands);
@@ -2827,8 +2900,8 @@ fn programClasses(program: *const ScalarProgram, operands: []const Value) ?[Scal
     return classes;
 }
 
-/// Whether the program's result is a char input or constant no instruction
-/// read into an int.
+/// Whether the program's result is a char input or a char constant that no
+/// instruction read into an integer.
 fn programPassesChar(program: *const ScalarProgram, operands: []const Value) bool {
     if (program.result < operands.len) {
         const operand = operands[program.result];
@@ -2856,8 +2929,8 @@ fn programElement(operand: Value, index: usize) Value {
     };
 }
 
-/// One register of a program block: a scalar the whole block shares, or the
-/// block's run of elements, by class.
+/// One register of a program block: either a scalar that the whole block
+/// shares, or the block's run of elements, by class.
 const BlockValue = union(enum) {
     int_scalar: i64,
     real_scalar: f64,
@@ -2895,20 +2968,23 @@ const BlockValue = union(enum) {
     }
 };
 
-/// A program operand's class in a block: its leaf's, or its scalar class.
+/// Returns a program operand's class in a block: its leaf's class, or its
+/// scalar class.
 fn blockNumber(item: Value) Number {
     return (leafNumber(item) orelse scalarNumber(item)).?;
 }
 
-/// A scalar register holds an int or a real: a 0/1 result that is a byte in
-/// a run is an int scalar, as `scalarBinary` returns it.
+/// Returns the class that a scalar register holds, which is an integer or a
+/// real. A 0/1 result that is a byte in a run is an integer scalar, as
+/// `scalarBinary` returns it.
 fn widened(class: Number) Number {
     return if (class == .byte) .integer else class;
 }
 
-/// A run's class is the class the same operation gives outside a program, so
-/// a mask stays one byte per position through a chain. Only a byte result
-/// reads byte operands as bytes; any other reads them widened (`BlockPlan`).
+/// Returns the class of a binary instruction's run. A run's class is the
+/// class that the same operation gives outside a program, so a mask stays one
+/// byte per position through a chain of instructions. Only a byte result reads
+/// byte operands as bytes. Any other result reads them widened (`BlockPlan`).
 fn blockBinaryResult(operation: BinaryOp, left: Number, right: Number) ?Number {
     @setEvalBranchQuota(100_000);
     return switch (operation) {
@@ -2932,7 +3008,7 @@ fn blockUnaryResult(operation: UnaryOp, operand: Number) Number {
 }
 
 /// Where one instruction's run is written: the destination register's slot
-/// of each class. The instruction's result class selects one.
+/// for each class. The instruction's result class selects one of them.
 const BlockRuns = struct {
     bytes: []u8,
     ints: []i64,
@@ -2948,10 +3024,11 @@ const BlockRuns = struct {
     }
 };
 
-/// Runs one binary instruction over a block into the run its result class
-/// writes, with the kernel the operation and operand classes select. True
-/// when a position faulted. At least one operand is a run, and a byte run is
-/// an operand only of a byte result.
+/// Runs one binary instruction over a block into the run that its result
+/// class writes, with the kernel that the operation and the operand classes
+/// select. Returns true when a position faulted. At least one operand is a
+/// run, and a byte run is an operand only of an instruction with a byte
+/// result.
 fn binaryBlock(operation: BinaryOp, left: BlockValue, right: BlockValue, runs: BlockRuns) bool {
     @setEvalBranchQuota(200_000);
     switch (operation) {
@@ -2975,7 +3052,7 @@ fn binaryBlock(operation: BinaryOp, left: BlockValue, right: BlockValue, runs: B
     }
 }
 
-/// Runs one unary instruction over a block; see `binaryBlock`.
+/// Runs one unary instruction over a block. See `binaryBlock`.
 fn unaryBlock(operation: UnaryOp, operand: BlockValue, runs: BlockRuns) bool {
     @setEvalBranchQuota(100_000);
     switch (operation) {
@@ -2993,18 +3070,19 @@ fn unaryBlock(operation: UnaryOp, operand: BlockValue, runs: BlockRuns) bool {
     }
 }
 
-/// A program run a block at a time through the typed kernels. Every register
-/// has one class for the whole run (`programClasses`), and is a scalar when
-/// everything it is computed from is, and a run otherwise.
+/// A program that runs one block at a time through the typed kernels. Every
+/// register has one class for the whole run (`programClasses`). A register is
+/// a scalar when everything it is computed from is a scalar, and a run
+/// otherwise.
 const BlockPlan = struct {
     allocator: std.mem.Allocator,
     /// Positions per block.
     block: usize,
     classes: [ScalarProgram.max_registers]Number,
     scalar: [ScalarProgram.max_registers]bool,
-    /// Storage for each register's run: register `r` uses `[r * block ..]`.
-    /// A byte register's int slot holds its run widened, for an instruction
-    /// whose result is not a byte.
+    /// Storage for each register's run: register `r` uses the slice that
+    /// starts at `r * block`. A byte register's integer slot holds its run
+    /// widened, for an instruction whose result is not a byte.
     bytes: []u8,
     ints: []i64,
     reals: []f64,
@@ -3055,9 +3133,10 @@ const BlockPlan = struct {
         return .{ .ints = run };
     }
 
-    /// Register `register` as an instruction with result class `result`
-    /// reads it: a byte run as it is for a byte result, and widened into the
-    /// register's int slot, once a block, for any other.
+    /// Returns register `register` as an instruction with result class
+    /// `result` reads it. For a byte result, a byte run is read as it is. For
+    /// any other result, the byte run is widened into the register's integer
+    /// slot, once per block.
     fn reading(self: *const BlockPlan, views: []const BlockValue, wide: []bool, register: usize, result: Number) BlockValue {
         const view = views[register];
         if (view != .bytes or result == .byte) return view;
@@ -3069,10 +3148,11 @@ const BlockPlan = struct {
         return .{ .ints = run };
     }
 
-    /// Computes positions `start..start + length` into `out`, the result's
-    /// positions for the block. False when an instruction faulted somewhere in
-    /// the block; nothing is written to `out` then, so an operand `out`
-    /// shares storage with is intact for a replay.
+    /// Computes positions `start..start + length` into `out`, which holds the
+    /// result's positions for the block. Returns false when an instruction
+    /// faulted anywhere in the block. In that case nothing is written to
+    /// `out`, so an operand that shares storage with `out` stays intact for a
+    /// replay.
     fn computeBlock(self: *BlockPlan, program: *const ScalarProgram, operands: []const Value, start: usize, length: usize, comptime Element: type, out: []Element) bool {
         // SAFETY: inputs and constants are set below, and every
         // instruction sets its destination before a later one reads it.
@@ -3083,8 +3163,8 @@ const BlockPlan = struct {
                 .leaf_i64 => .{ .ints = heap.leafElements(.leaf_i64, operand.list)[start..][0..length] },
                 .leaf_f64 => .{ .reals = heap.leafElements(.leaf_f64, operand.list)[start..][0..length] },
                 .leaf_u8 => .{ .bytes = heap.leafElements(.leaf_u8, operand.list)[start..][0..length] },
-                // A char run is read as its codepoints, widened once a block
-                // into the input's int slot.
+                // A char run is read as its codepoints, which are widened
+                // once per block into the input's integer slot.
                 .leaf_char1 => self.widenedInput(input, heap.chars8(operand.list)[start..][0..length]),
                 .leaf_char2 => self.widenedInput(input, heap.chars16(operand.list)[start..][0..length]),
                 .leaf_char4 => self.widenedInput(input, heap.chars32(operand.list)[start..][0..length]),
@@ -3140,9 +3220,10 @@ const BlockPlan = struct {
     }
 };
 
-/// Runs position `index` through the whole program, as the quotation applied
-/// to that element. A fault is reported at once, at the faulting word's
-/// position in the code the program was compiled from, the last operand.
+/// Runs position `index` through the whole program, as the quotation would run
+/// on that element. A fault is reported at once, at the faulting word's
+/// position in the code that the program was compiled from, which is the last
+/// operand.
 fn programAt(
     comptime inputs: usize,
     program: *const ScalarProgram,
@@ -3157,19 +3238,20 @@ fn programAt(
         failProgram(fiber, program.instructions[failed], fault);
 }
 
-/// The positions `0..inputs`, every input a planned program may write its
-/// result over: a block's result is stored only after its operands are read.
+/// Returns the positions `0..inputs`, which are the inputs that a planned
+/// program may write its result over. This is safe because a block's result
+/// is stored only after its operands are read.
 fn inputPositions(comptime inputs: usize) [inputs]usize {
     var positions: [inputs]usize = undefined;
     for (&positions, 0..) |*position, index| position.* = index;
     return positions;
 }
 
-/// A planned program: each block computed through the typed kernels and
-/// stored into the result leaf, which may take over an input's buffer. A
-/// block that faults is replayed element by element, which meets the same
-/// first fault. The last operand is the code the program was compiled from,
-/// which a fault reports a position in.
+/// Returns the kernel for a planned program. Each block is computed through
+/// the typed kernels and stored into the result leaf, which may take over an
+/// input's buffer. A block that faults is replayed element by element, and the
+/// replay reaches the same first fault. The last operand is the code that the
+/// program was compiled from, and a fault reports a position in that code.
 fn ProgramLeafKernel(comptime inputs: usize, comptime kind: value.HeapKind) type {
     const Element = heap.LeafElement(kind);
     return struct {
@@ -3251,8 +3333,9 @@ fn ProgramLeafKernel(comptime inputs: usize, comptime kind: value.HeapKind) type
     };
 }
 
-/// A program no plan covers, computed element by element as atoms, then
-/// written in the representation its values profile to.
+/// Returns the kernel for a program that no plan covers. The kernel computes
+/// the program element by element on atoms, and then writes the results in
+/// the representation that their values profile to.
 fn ProgramValuesKernel(comptime inputs: usize) type {
     return struct {
         pub const arity = inputs + 1;
@@ -3307,7 +3390,8 @@ fn ProgramValuesKernel(comptime inputs: usize) type {
             if (output.builder != null) return null;
             const length = output.results.len;
             output.builder = try heap.AnyListBuilder.init(output.allocator, output.profile.heapKind(), length, length);
-            // A generic list counts the values written into it.
+            // A generic builder counts the values written into it, so its length
+            // starts at zero.
             if (output.builder.? == .generic) output.builder.?.generic.setLen(0);
             return length;
         }
@@ -3321,18 +3405,18 @@ fn ProgramValuesKernel(comptime inputs: usize) type {
 }
 
 /// Whether a two-input program can reduce `input` from `initial`, or from the
-/// list's own first element when `initial` is null: a numeric or char leaf
-/// and a numeric or char seed.
+/// list's own first element when `initial` is null. This requires a numeric
+/// or char leaf and a numeric or char seed.
 pub fn programReduceCandidate(input: Value, initial: ?Value) bool {
     if (!programOperand(input) or input != .list) return false;
     const seed = initial orelse return true;
     return seed == .int or seed == .float or seed == .char;
 }
 
-/// Runs a two-input program as `fold`, `fold1`, or `scan` runs its
-/// quotation: input 0 is the accumulator and input 1 the element, strictly in
-/// order, so the first fault is the one the generic route meets. A null
-/// `initial` starts from the list's first element.
+/// Runs a two-input program as `fold`, `fold1`, or `scan` runs its quotation.
+/// Input 0 is the accumulator, and input 1 is the element. The elements are
+/// processed strictly in order, so the first fault is the one that the generic
+/// path reaches. A null `initial` starts from the list's first element.
 pub fn startProgramReduce(
     fiber: *Fiber,
     input: *heap.OwnedValue,
@@ -3353,10 +3437,10 @@ pub fn startProgramReduce(
 }
 
 const ProgramReduceParams = struct {
-    /// Owned by the output from `prepare` on.
+    /// The program, which the output owns from `prepare` onward.
     program: *ScalarProgram,
     initial: Value,
-    /// The list index position 0 reads.
+    /// The list index that position 0 reads.
     start: usize,
 };
 
@@ -3368,7 +3452,8 @@ fn ProgramReduceKernel(comptime scan: bool) type {
             allocator: std.mem.Allocator,
             program: *ScalarProgram,
             accumulator: Value,
-            /// `scan`'s accumulators, then the list they become.
+            /// The accumulators of `scan`, and then the list that they
+            /// become.
             results: []Value,
             profile: list.ListProfile = .{},
             builder: ?heap.AnyListBuilder = null,
@@ -3423,7 +3508,8 @@ fn ProgramReduceKernel(comptime scan: bool) type {
             if (!scan or output.builder != null) return null;
             const length = output.results.len;
             output.builder = try heap.AnyListBuilder.init(output.allocator, output.profile.heapKind(), length, length);
-            // A generic list counts the values written into it.
+            // A generic builder counts the values written into it, so its length
+            // starts at zero.
             if (output.builder.? == .generic) output.builder.?.generic.setLen(0);
             return length;
         }
@@ -3436,8 +3522,9 @@ fn ProgramReduceKernel(comptime scan: bool) type {
     };
 }
 
-/// Reports a program's fault as the faulting word would: that word active, at
-/// its position in the code, with the shared scalar diagnostic.
+/// Reports a program's fault as the faulting word would report it: with that
+/// word active, at its position in the code, and with the shared scalar
+/// diagnostic.
 fn failProgram(fiber: *Fiber, instruction: ScalarProgram.Instruction, fault: ScalarError) MachineError {
     @setEvalBranchQuota(10_000);
     fiber.active_word = .plain(instruction.word);
@@ -3446,9 +3533,10 @@ fn failProgram(fiber: *Fiber, instruction: ScalarProgram.Instruction, fault: Sca
     return failure;
 }
 
-/// The caller guards with the matching candidate predicate, so the start
-/// asserts: a guard and a dispatch that could disagree would be a second,
-/// silent classification.
+/// Returns the idiom entry for a unary operation. The caller has already
+/// checked the operands with the matching candidate predicate, so the entry
+/// asserts that the typed start succeeds. A check and a dispatch that could
+/// disagree would be a second, silent classification.
 pub fn idiomUnaryStart(operation: UnaryOp) IdiomStart.Unary {
     return switch (operation) {
         inline else => |selected| struct {
@@ -3475,18 +3563,19 @@ pub fn idiomBinaryStart(operation: BinaryOp) IdiomStart.Binary {
     };
 }
 
-/// Whether the typed route would take this operand shape. The recognizer asks
-/// before consuming its stack values, so a shape that belongs to the generic
-/// route reaches the existing driver with the stack untouched.
+/// Whether the typed path would take this operand shape. The recognizer calls
+/// this function before it consumes its stack values, so a shape that belongs
+/// to the generic path reaches the existing driver with the stack unchanged.
 pub fn typedUnaryCandidate(operand: Value) bool {
     if (operand != .list or operand.list.length() == 0) return false;
     return operand.list.kind() != .generic_spine;
 }
 
-/// A constant captured in a recognized phrase pairs with each element, so the
-/// typed route applies only when that constant is a numeric atom: a list
-/// constant would broadcast per element into a nested result, which is a
-/// different computation from an elementwise pass.
+/// Whether the typed path applies to a recognized idiom with a captured
+/// constant. The constant pairs with each element, so the typed path applies
+/// only when the constant is a numeric atom. A list constant would be
+/// broadcast per element into a nested result, which is a different
+/// computation from an elementwise pass.
 pub fn typedConstantCandidate(operation: BinaryOp, input: Value, constant: Value, constant_left: bool) bool {
     if (constant == .list or constant == .dict or constant == .task or constant == .address) return false;
     if (constant_left) return typedBinaryCandidate(operation, constant, input);
@@ -3505,16 +3594,16 @@ pub fn typedBinaryCandidate(operation: BinaryOp, left: Value, right: Value) bool
         left == .address or right == .address) return false;
     const length: usize = if (left_flat) @intCast(left.list.length()) else @intCast(right.list.length());
     if (length == 0) return false;
-    // The only successful flat result with no single representation is the
-    // settled mixed numeric min/max case. Every other nonnumeric combination
-    // faults at its first element.
+    // The only successful flat result that has no single representation is a
+    // mixed numeric `min` or `max`, which stays on the generic path. Every
+    // other non-numeric combination faults at its first element.
     if (left_leaf != null and right_leaf != null and left_leaf.? != right_leaf.? and
         (operation == .min or operation == .max)) return false;
     const left_class = left_leaf orelse scalarNumber(left);
     const right_class = right_leaf orelse scalarNumber(right);
     if (left_class == null or right_class == null) return true;
-    // A conformance mismatch is reported identically by either route, so let the
-    // typed route report it.
+    // Both paths report a conformance mismatch in the same way, so the typed
+    // path may report it.
     var result_known = false;
     inline for (number_classes) |candidate_left| {
         inline for (number_classes) |candidate_right| {
@@ -3530,29 +3619,30 @@ pub fn typedBinaryCandidate(operation: BinaryOp, left: Value, right: Value) bool
     return result_known;
 }
 
-/// Typed sequential reduction.
+/// The accumulator of a typed sequential reduction.
 ///
-/// `fold` and `scan` over a numeric leaf are unboxed but strictly sequential:
-/// each step consumes the previous accumulator, so the loop may not be
-/// reordered, blocked out of order, or reassociated — float sums stay
-/// bit-identical to the generic route by construction rather than by policy. The
-/// accumulator's class must reach a fixpoint after at most one scalar step.
-/// That step retains the original seed's semantics; the kernel then carries
-/// only a stable accumulator and needs one monomorphic loop.
+/// `fold` and `scan` over a numeric leaf are unboxed but strictly sequential.
+/// Each step consumes the previous accumulator, so the loop may not be
+/// reordered, blocked out of order, or reassociated. As a result, float sums
+/// stay bit-identical to the generic path by construction, not by a rule that
+/// the code must follow. The accumulator's class must reach a fixed point
+/// after at most one scalar step. That step keeps the original seed's
+/// semantics, and afterwards the kernel holds only a stable accumulator and
+/// needs one monomorphic loop.
 const TypedAccumulator = union(enum) {
     integer: i64,
     real: f64,
 };
 
-/// What a sequential reduction's kernel needs besides its list: the seed and
-/// the list index the reduction starts from.
+/// What a sequential reduction's kernel needs besides its list: the seed, and
+/// the list index at which the reduction starts.
 const ReduceParams = struct {
     initial: Value,
     cursor_start: usize,
 };
 
-/// A sequential reduction's result as it builds: the accumulator, and for
-/// `scan` the sequence of accumulators. Position 0 of the kernel is list
+/// A sequential reduction's result while it is built: the accumulator and,
+/// for `scan`, the sequence of accumulators. Position 0 of the kernel is list
 /// index `base`.
 const ReduceOutput = struct {
     accumulator: TypedAccumulator,
@@ -3580,10 +3670,11 @@ fn integralComparison(comptime operation: BinaryOp, a: i64, b: i64) i64 {
     });
 }
 
-/// The class a scan stores its accumulators in. A scalar accumulator is an
-/// int or a real, but every accumulator of an operation whose result is 0 or
-/// 1 is that result, so its scan is a mask and is stored as one: a byte per
-/// position, as the operation's own result over a list is.
+/// Returns the class in which a scan stores its accumulators. A scalar
+/// accumulator is an integer or a real. However, when an operation's result is
+/// 0 or 1, every accumulator is such a result, so the scan is a mask and is
+/// stored as one: one byte per position, as the operation's own result over a
+/// list is.
 fn scanClass(comptime operation: BinaryOp, comptime accumulator_class: Number, comptime element_class: Number) Number {
     return if (binaryResult(operation, accumulator_class, element_class).? == .byte) .byte else accumulator_class;
 }
@@ -3613,27 +3704,32 @@ fn reduceKernel(
             };
         }
 
-        /// Float `+`, `-`, and `*` fault only on a NaN result, and NaN is
-        /// sticky through them. A block whose unchecked result is not NaN
-        /// therefore had no faulting step, so it pays one test instead of one
-        /// per element; infinities pass through. A NaN block replays through
-        /// the checked scalar to report the fault where it happened.
+        /// Whether the reduction can run a block unchecked. Float `+`, `-`,
+        /// and `*` fault only on a NaN result, and once a NaN appears, the
+        /// result stays NaN through them. A block whose unchecked result is
+        /// not NaN therefore had no faulting step, so it pays one test instead
+        /// of one per element. Infinities pass through. A block whose result
+        /// is NaN replays through the checked scalar operation to report the
+        /// fault where it happened.
         const unchecked = accumulator_class == .real and
             (operation == .add or operation == .sub or operation == .mul);
 
-        /// A comparison of two ints cannot fault and is the machine's own,
-        /// which the typed comparison loops already rely on; the scalar
-        /// authority's ordering is a call per element.
+        /// Whether the reduction compares two integers. Such a comparison
+        /// cannot fault, and it uses the machine's own comparison, which the
+        /// typed comparison loops already rely on. The scalar comparison would
+        /// cost one call per element.
         const compares_ints = accumulator_class == .integer and element_class != .real and switch (operation) {
             .eq, .ne, .lt, .gt, .le, .ge => true,
             else => false,
         };
 
-        /// A fold of `and` or `or` over ints faults only on a value that is
-        /// neither 0 nor 1, and its result over valid values is their minimum
-        /// or maximum. A block's extremes therefore decide both in one pass
-        /// with no dependence between elements; a block holding any other
-        /// value replays through the scalar authority to fault where it would.
+        /// Whether the reduction folds `and` or `or` over integers. Such a fold
+        /// faults only on a value that is neither 0 nor 1, and its result over
+        /// valid values is their minimum or maximum. A block's extremes
+        /// therefore decide both questions in one pass, with no dependence
+        /// between elements. A block that holds any other value replays
+        /// through the scalar operation, so that it faults where the scalar
+        /// operation would.
         const folds_booleans = !scan and accumulator_class == .integer and
             (element_class == .byte or element_class == .integer) and
             (operation == .and_word or operation == .or_word);
@@ -3661,16 +3757,18 @@ fn reduceKernel(
             return if (operation == .and_word) accumulator & low else accumulator | high;
         }
 
-        /// `max` and `min` of ints, or of floats, cannot fault, and the scalar
-        /// authority keeps the accumulator unless the element is strictly
-        /// past it. Its ordering is an out-of-line call per element, which
-        /// was nearly all of these reductions' cost.
+        /// Whether the reduction is `max` or `min` of integers, or of floats.
+        /// Such a reduction cannot fault, and the scalar operation keeps the
+        /// accumulator unless the element is strictly beyond it. The scalar
+        /// ordering costs one out-of-line call per element, which measured as
+        /// nearly all of these reductions' cost.
         const extremes = (operation == .max or operation == .min) and
             ((accumulator_class == .integer and (element_class == .integer or element_class == .byte)) or
                 (accumulator_class == .real and element_class == .real));
 
-        /// An int fold's extreme over a block, a vector at a time: the
-        /// extreme of ints is the same whichever equal element supplies it.
+        /// Returns an integer fold's extreme over a block, one vector at a
+        /// time. The order of evaluation does not matter, because the extreme
+        /// of integers is the same whichever equal element supplies it.
         fn extremeBlock(accumulator: i64, items: []const element_class.Element()) i64 {
             const Element = element_class.Element();
             const lanes = comptime std.simd.suggestVectorLength(Element) orelse 1;
@@ -3701,12 +3799,14 @@ fn reduceKernel(
             return result;
         }
 
-        /// A scan of `not=` over 0s and 1s from a 0 or 1 is a running parity,
-        /// which eight positions take in one step: within a word each byte is
-        /// the XOR of itself and the bytes before it, by three shifted XORs,
-        /// and the parity carried in flips them all. A block holding any
-        /// other value, or a start that is neither, takes the loop below,
-        /// where `not=` is a comparison and not an XOR.
+        /// Whether the reduction is a scan of `not=` over 0s and 1s. Starting
+        /// from 0 or 1, such a scan computes a running parity, and
+        /// `parityBlock` handles eight positions in one step. Within a 64-bit
+        /// word, three shifted XORs make each byte the XOR of itself and every
+        /// byte before it, and the parity carried in from earlier positions
+        /// then flips them all. A block that holds any other value, or a start
+        /// that is neither 0 nor 1, takes the loop below, where `not=` is a
+        /// comparison and not an XOR.
         const scans_parity = scan and operation == .ne and accumulator_class == .integer and element_class == .byte;
 
         fn parityBlock(start: i64, items: []const u8, out: []u8) ?i64 {
@@ -3777,10 +3877,11 @@ fn reduceKernel(
                     offset += piece.len();
                     continue;
                 };
-                // The accumulator stays in a local for the block: `output`
-                // is reached through a pointer the loop cannot prove distinct
-                // from `elements`, so updating it there would store and reload
-                // it on every element.
+                // The accumulator stays in a local variable for the block.
+                // `output` is reached through a pointer that the compiler
+                // cannot prove distinct from `elements`, so updating the
+                // accumulator there would store and reload it on every
+                // element.
                 var accumulator = accumulated(output);
                 if (extremes and !scan and accumulator_class == .integer) {
                     accumulator = extremeBlock(accumulator, elements[piece.start..piece.end]);
@@ -3797,21 +3898,22 @@ fn reduceKernel(
                         if (scan) block.items[index - piece.start] = @intCast(accumulator);
                     }
                 } else for (piece.start..piece.end) |index| {
-                    // Both operand tags are comptime-known here, so inlining
-                    // the scalar authority lets its type dispatch fold away and
-                    // leaves the checked arithmetic itself in the loop. An
-                    // out-of-line call boxed and redispatched every element,
-                    // and was most of a float reduction's cost.
+                    // Both operand tags are known at compile time here, so
+                    // inlining the scalar operation lets its type dispatch
+                    // fold away, and only the checked arithmetic remains in the
+                    // loop. An out-of-line call boxed and dispatched every
+                    // element again, and it was most of a float reduction's
+                    // cost.
                     const next = @call(.always_inline, scalarBinary, .{
                         operation,
                         accumulator_class.boxed(accumulator),
                         element_class.boxed(elements[index]),
                     }) catch |fault| {
-                        // A sequential fold's first fault is the fault: there is
-                        // no later element whose result could precede it, so the
-                        // failure is reported where it happened. A recognized
-                        // combinator's fault carries no list index, exactly as
-                        // the per-element route reported it.
+                        // In a sequential fold, the first fault is the reported
+                        // fault, because no later element's result could
+                        // precede it. The failure is therefore reported where it
+                        // happened. A recognized combinator's fault has no list
+                        // index, exactly as the per-element path reported it.
                         const diagnostic = scalarDiagnostic(fault);
                         return fiber.fail(diagnostic.kind, diagnostic.message);
                     };
@@ -3827,8 +3929,9 @@ fn reduceKernel(
             }
         }
 
-        /// The reduction's loop over these classes, as `ReduceKernel` calls
-        /// it. Its positions are the list indices after the seed.
+        /// Runs the reduction's loop over these classes. `ReduceKernel` calls
+        /// this function. The kernel's positions are the list indices after
+        /// the seed.
         fn chunk(operands: [1]Value, output: *ReduceOutput, range: flat.Chunk, fiber: *Fiber) MachineError!void {
             return accumulate(
                 output,
@@ -3840,12 +3943,12 @@ fn reduceKernel(
     };
 }
 
-/// One reduction's loop over one accumulator and element class; see
-/// `ReduceKernel`.
+/// One reduction's loop over one accumulator class and one element class.
+/// See `ReduceKernel`.
 const ReduceChunk = *const fn ([1]Value, *ReduceOutput, flat.Chunk, *Fiber) MachineError!void;
 
-/// What a reduction kernel runs with: the caller's seed and start, the
-/// operation's scalar step for a seed that changes class, and the plan's
+/// The values that a reduction kernel runs with: the caller's seed and start,
+/// the operation's scalar step for a seed that changes class, and the plan's
 /// loop.
 const ReduceKernelParams = struct {
     reduce: ReduceParams,
@@ -3853,12 +3956,13 @@ const ReduceKernelParams = struct {
     chunk: ReduceChunk,
 };
 
-/// The `support.Kernel` of every sequential reduction with this accumulator
-/// class and form; see `BinaryKernel`. A seed that changes class takes one
-/// scalar step from the first remaining element before the loop.
+/// Returns the `support.Kernel` of every sequential reduction with this
+/// accumulator class and form. See `BinaryKernel`. A seed that changes class
+/// takes one scalar step with the first remaining element before the loop
+/// starts.
 fn ReduceKernel(comptime accumulator_class: Number, comptime stored_class: Number, comptime scan: bool, comptime seeded: bool) type {
-    // A seed that changes class has an int or real result, which is stored
-    // as the accumulator's class.
+    // A seed that changes class produces an integer or real result, which is
+    // stored in the accumulator's class.
     comptime std.debug.assert(!seeded or stored_class == accumulator_class);
     return struct {
         const Spec = struct {
@@ -3866,8 +3970,8 @@ fn ReduceKernel(comptime accumulator_class: Number, comptime stored_class: Numbe
             pub const Params = ReduceKernelParams;
             pub const Output = ReduceOutput;
 
-            /// A scan's result is the input's length, and each position is
-            /// stored only after the element at it is read.
+            /// A scan's result has the input's length, and each position is
+            /// stored only after the element at that position is read.
             pub const result: ?support.ResultShape = if (scan) .{ .kind = stored_class.kind(), .overwritable = &.{0} } else null;
 
             pub fn resultLength(_: ReduceKernelParams, operands: [1]Value, _: usize) usize {
@@ -3894,10 +3998,11 @@ fn ReduceKernel(comptime accumulator_class: Number, comptime stored_class: Numbe
                 const input = operands[0];
                 const start = params.reduce.cursor_start;
                 const seed = if (seeded) first: {
-                    // Charge even this single step to the shared budget: many
-                    // short reductions must not evade cancellation. Do not
-                    // pre-cast initial; mixed numeric comparisons in particular
-                    // would lose information.
+                    // This single step is still charged to the shared budget,
+                    // so that many short reductions cannot avoid cancellation.
+                    // The step does not convert `initial` first, because a
+                    // mixed numeric comparison in particular would lose
+                    // information.
                     try fiber.advanceKernel(1);
                     break :first params.step(params.reduce.initial, list.atUnchecked(input, start)) catch |fault| {
                         const diagnostic = scalarDiagnostic(fault);
@@ -3933,8 +4038,9 @@ fn ReduceKernel(comptime accumulator_class: Number, comptime stored_class: Numbe
     };
 }
 
-/// Whether a recognized `fold`/`scan` over these operands is a typed sequential
-/// loop. The accumulator class must stabilize after at most one scalar step.
+/// Whether a recognized `fold` or `scan` over these operands runs as a typed
+/// sequential loop. The accumulator class must stabilize after at most one
+/// scalar step.
 pub fn typedReduceCandidate(operation: BinaryOp, input: Value, initial: Value) bool {
     const element_class = leafNumber(input) orelse return false;
     const accumulator_class = scalarNumber(initial) orelse return false;
@@ -3942,10 +4048,11 @@ pub fn typedReduceCandidate(operation: BinaryOp, input: Value, initial: Value) b
     return NumericReducePlan.select(operation, accumulator_class, element_class, false) != null;
 }
 
-/// Whether a recognized `fold` or `scan` of `operation` with an int seed is
-/// one typed pass over int and byte lanes. The idiom registry requires this
-/// of every reduction it recognizes: one that matches but has no plan still
-/// runs, one scheduler turn per element, so only the cost would show it.
+/// Whether a recognized `fold` or `scan` of `operation` with an integer seed
+/// runs as one typed pass over integer and byte lanes. The idiom registry
+/// requires this of every reduction it recognizes. A reduction that matches
+/// but has no plan still runs, one turn per element, so only its cost would
+/// reveal the missing plan.
 pub fn reducesIntLanesTyped(comptime operation: BinaryOp) bool {
     inline for ([_]Number{ .integer, .byte }) |element| {
         inline for ([_]bool{ false, true }) |scan| {
@@ -3955,8 +4062,9 @@ pub fn reducesIntLanesTyped(comptime operation: BinaryOp) bool {
     return true;
 }
 
-/// The opaque plan binds a possible seed transition to its stable loop and
-/// output representation. Guard and entry use the same classification.
+/// An opaque reduction plan. It binds a possible seed transition to its
+/// stable loop and its output representation. The guard and the entry use the
+/// same classification.
 const NumericReducePlan = opaque {
     const Data = struct {
         accumulator: Number,
@@ -3972,22 +4080,24 @@ const NumericReducePlan = opaque {
         @setEvalBranchQuota(8000);
         return switch (operation) {
             inline else => |selected| blk: {
-                // Scalar accumulators have no byte storage class: a 0/1 result
-                // that is a byte in a leaf is an int scalar, as `scalarBinary`
-                // returns it, so the accumulator widens. A scan stores its
-                // accumulators as `scanClass` gives.
+                // Scalar accumulators have no byte storage class. A 0/1 result
+                // that is a byte in a leaf is an integer scalar, as
+                // `scalarBinary` returns it, so the accumulator widens. A scan
+                // stores its accumulators in the class that `scanClass`
+                // returns.
                 inline for ([_]Number{ .integer, .real }) |candidate_accumulator| {
                     inline for (number_classes) |candidate_element| {
                         const raw = comptime binaryResult(selected, candidate_accumulator, candidate_element);
                         if (comptime raw == null) continue;
                         // A widened 0/1 result is planned only where it is
-                        // used, an int seed over int or byte lanes; any other
-                        // pairing keeps the generic route and its code size.
+                        // used: an integer seed over integer or byte lanes.
+                        // Any other pairing keeps the generic path, which
+                        // avoids the extra code size.
                         if (comptime raw.? == .byte and (candidate_accumulator != .integer or
                             (candidate_element != .integer and candidate_element != .byte))) continue;
                         const out: ?Number = comptime widened(raw.?);
-                        // A known first result is insufficient: every later
-                        // result must have that same representation as well.
+                        // A known first result is not enough: every later
+                        // result must also have the same representation.
                         const next = comptime binaryResult(selected, out.?, candidate_element);
                         if (comptime next == null or widened(next.?) != out.?) continue;
                         inline for ([_]bool{ false, true }) |candidate_scan| {
@@ -4012,13 +4122,14 @@ const NumericReducePlan = opaque {
         };
     }
 
-    /// The recognized combinator's `consumed` stack values (the list, then
-    /// any seed and quotation) are popped into owners, as an operation pops
-    /// its operands, and the list is the kernel's operand; the rest are
-    /// released after the result is pushed. `initial` is a scalar or the
-    /// list's own element, valid while the list is held. The combinator
-    /// handles empty folds/scans and singleton fold1 before entry, so
-    /// cursor_start always identifies a remaining input element.
+    /// Starts the reduction. The recognized combinator's `consumed` stack
+    /// values (the list, then any seed and quotation) are popped into owners,
+    /// as an operation pops its operands, and the list becomes the kernel's
+    /// operand. The other values are released after the result is pushed.
+    /// `initial` is a scalar or the list's own element, which stays valid
+    /// while the list is held. The combinator handles empty folds and scans,
+    /// and a `fold1` of one element, before it calls this function, so
+    /// `cursor_start` always identifies an input element that remains.
     fn start(self: *const NumericReducePlan, fiber: *Fiber, input: Value, initial: Value, cursor_start: usize, consumed: usize) MachineError!void {
         const data: *const Data = @ptrCast(@alignCast(self));
         std.debug.assert(consumed >= 1 and consumed <= 3);
@@ -4038,32 +4149,35 @@ const NumericReducePlan = opaque {
     }
 };
 
-/// Reached only if a guard and a dispatch disagreed, which the candidate
-/// predicate exists to prevent; it is a domain error rather than a silent
-/// second classification.
+/// Raises a domain error. This function is reached only if a guard and a
+/// dispatch disagreed, which the candidate predicate exists to prevent. An
+/// error is raised so that the disagreement is not a silent second
+/// classification.
 fn unexpectedReduceShape(fiber: *Fiber) MachineError {
     return fiber.fail(.domain, "typed reduction reached an unclassified operand shape");
 }
 
 /// The result of applying one row of a leading-axis fold.
 pub const RowFold = union(enum) {
-    /// Not a same-class, same-length typed pair, or the row does not fit the
-    /// turn's remaining budget: the caller applies it through its cursor.
+    /// The operands are not a typed pair of one class and one length, or the
+    /// row does not fit in the turn's remaining budget. The caller applies the
+    /// row through its cursor.
     declined,
-    /// The solely-owned accumulator was updated in place. The caller's
-    /// reference is now this value's reference.
+    /// The accumulator, which only the caller held, was updated in place. The
+    /// caller's reference is now this value's reference.
     in_place: Value,
     /// A fresh accumulator. The caller still owns, and releases, the old one.
     fresh: Value,
 };
 
-/// One step of a fold over rows: `accumulator operation row`, elementwise,
-/// when both are typed leaves of one class whose result keeps that class.
-/// It computes what the pervasive binary would, element by element through
-/// the same scalar authority, and reports the same first fault at the same
-/// element index; it only skips that route's per-row cursor, allocation, and
-/// machine turn. The whole row is charged before it runs, and a row larger
-/// than the remaining budget is declined rather than split.
+/// Applies one step of a fold over rows: `accumulator operation row`,
+/// elementwise, when both operands are typed leaves of one class whose result
+/// keeps that class. The function computes what the pervasive binary
+/// operation would compute, element by element through the same scalar
+/// operation, and it reports the same first fault at the same element index.
+/// It only skips that path's per-row cursor, allocation, and turn. The whole
+/// row is charged before it runs, and a row larger than the remaining budget
+/// is declined rather than split.
 pub fn foldLeafRow(
     fiber: *Fiber,
     operation: BinaryOp,
@@ -4076,7 +4190,7 @@ pub fn foldLeafRow(
     const row_class = leafNumber(row) orelse return .declined;
     const length: usize = @intCast(row.list.length());
     if (length == 0 or accumulator.list.length() != length) return .declined;
-    if (length > fiber.remainingKernelFuel()) return .declined;
+    if (length > fiber.remainingKernelBudget()) return .declined;
     return switch (operation) {
         inline else => |selected| switch (accumulator_class) {
             inline else => |selected_accumulator| switch (row_class) {
@@ -4089,26 +4203,29 @@ pub fn foldLeafRow(
     };
 }
 
-/// Whether a row step is typed: read from the result lattice, as
-/// `columnAccumulator` reads it. The step's result must be of one class and
-/// a further step from that class over the same rows must keep it, so the
-/// fold's accumulator class settles after at most one step. Byte rows settle
-/// on ints, int and real rows on reals; `min` and `max` over mixed classes
-/// have no single-class result and stay on the per-row cursor.
+/// Whether a row step is typed. This is decided from the result classes
+/// (`binaryResult`), as in `columnAccumulator`. The step's result must have
+/// one class, and a further step from that class over the same rows must keep
+/// it, so that the fold's accumulator class settles after at most one step.
+/// Byte rows settle on integers, and integer and real rows together settle on
+/// reals. `min` and `max` over mixed classes have no single-class result, so
+/// they stay on the per-row cursor.
 ///
-/// No step produces a stored width other than its own operands' byte, so an
-/// accumulator stored narrower than an int differs from its row's class at
-/// most once per fold, at its first step over rows of mixed classes; that
-/// one step takes the cursor too.
+/// No step produces a storage width other than the byte width of its own
+/// operands. An accumulator stored narrower than an integer therefore differs
+/// from its row's class at most once per fold, at its first step over rows of
+/// mixed classes, and that one step also takes the cursor.
 fn rowFoldAccepts(comptime operation: BinaryOp, comptime accumulator: Number, comptime row: Number) bool {
     if (!accumulator.scalar() and accumulator != row) return false;
     const out = binaryResult(operation, accumulator, row) orelse return false;
     return binaryResult(operation, out, row) == out;
 }
 
-/// The accumulator class of a fold over rows of `element` leaves: what the
-/// first step produces, when every later step keeps it. Bytes accumulate as
-/// integers; there is no byte arithmetic result.
+/// Returns the accumulator class of a fold over rows of `element` leaves: the
+/// class that the first step produces, when every later step keeps it.
+/// Returns null otherwise. Byte elements accumulate as integers, because no
+/// arithmetic operation returns a byte. An operation whose first step returns
+/// a byte, such as a comparison, has no accumulator class.
 fn columnAccumulator(comptime operation: BinaryOp, comptime element: Number) ?Number {
     const first = binaryResult(operation, element, element) orelse return null;
     if (first == .byte) return null;
@@ -4116,7 +4233,7 @@ fn columnAccumulator(comptime operation: BinaryOp, comptime element: Number) ?Nu
     return first;
 }
 
-/// Whether `foldColumns` takes this operation over this operand: a
+/// Whether `foldColumns` accepts this operation over this operand: a
 /// nonempty numeric leaf whose fold over rows keeps one accumulator class.
 pub fn columnFoldCandidate(operation: BinaryOp, input: Value) bool {
     const class = leafNumber(input) orelse return false;
@@ -4128,14 +4245,14 @@ pub fn columnFoldCandidate(operation: BinaryOp, input: Value) bool {
     };
 }
 
-/// The fold over the rows of `input` laid out as `rows` × `columns`,
-/// computed from its one buffer through `support.Kernel`: what reshaping it
-/// and folding the rows computes, with the same association, the same
-/// element arithmetic, the same result representation, and the same first
-/// fault at the same column index, but without building the rows. The
-/// result is pushed; the caller releases `input` as on any decline. The
-/// caller guards with `columnFoldCandidate` and has checked that
-/// `rows · columns` is the input's length.
+/// Pushes the fold over the rows of `input`, laid out as `rows` × `columns`.
+/// The fold is computed from the input's one buffer through `support.Kernel`.
+/// It produces what reshaping the input and folding its rows would produce,
+/// with the same association, the same element arithmetic, the same result
+/// representation, and the same first fault at the same column index, but it
+/// does not build the rows. The caller releases `input`, as it does when a
+/// typed path declines. The caller must guard with `columnFoldCandidate`, and
+/// it must have checked that `rows · columns` is the input's length.
 pub fn foldColumns(fiber: *Fiber, operation: BinaryOp, input: *heap.OwnedValue, rows: usize, columns: usize) MachineError!void {
     @setEvalBranchQuota(10_000);
     const shape: ColumnShape = .{ .rows = rows, .width = columns };
@@ -4157,14 +4274,15 @@ fn columnFold(comptime operation: BinaryOp, comptime element: Number) type {
     const accumulator = columnAccumulator(operation, element).?;
     const Out = accumulator.Element();
     return struct {
-        /// A single row is the fold's unchanged first element: a copy of
-        /// that row in its own representation.
+        /// The kernel for a fold of a single row. The result is the fold's
+        /// unchanged first element: a copy of that row in its own
+        /// representation.
         const CopySpec = struct {
             pub const arity = 1;
             pub const Params = ColumnShape;
             pub const Output = support.LeafResult(element.kind());
-            /// An input that becomes the result already holds its first row
-            /// where the result's positions are.
+            /// An input that becomes the result already holds its first row at
+            /// the result's positions.
             pub const result: ?support.ResultShape = .{ .kind = element.kind(), .overwritable = &.{0} };
 
             pub fn resultLength(shape: ColumnShape, _: [1]Value, _: usize) usize {
@@ -4179,19 +4297,20 @@ fn columnFold(comptime operation: BinaryOp, comptime element: Number) type {
             pub const finish = Output.finish;
         };
 
-        /// Positions are the input's, row by row: row 0 seeds each column's
-        /// accumulator, and every later row folds into it, so each column
-        /// folds in row order however the positions are split into ranges.
-        /// Seeding converts row 0 to the accumulator class; a step from it is
-        /// the same arithmetic on the same values as one from the row.
+        /// The kernel for a fold of two or more rows. Its positions are the
+        /// input's, row by row. Row 0 seeds each column's accumulator, and
+        /// every later row folds into it, so each column folds in row order
+        /// however the positions are split into ranges. Seeding converts row 0
+        /// to the accumulator class, and a step from the converted value is
+        /// the same arithmetic on the same values as a step from the row.
         const FoldSpec = struct {
             pub const arity = 1;
             pub const Params = ColumnShape;
             pub const Output = support.LeafResult(accumulator.kind());
-            /// The accumulator is the result's `width` positions, over the
-            /// input's first row when it takes the input's buffer: seeding
-            /// writes row 0 over itself, and every later row is read from
-            /// positions the accumulator never covers.
+            /// The accumulator occupies the result's `width` positions. When it
+            /// takes over the input's buffer, it lies over the input's first
+            /// row: seeding writes row 0 over itself, and every later row is
+            /// read from positions that the accumulator never covers.
             pub const result: ?support.ResultShape = .{ .kind = accumulator.kind(), .overwritable = &.{0} };
 
             pub fn resultLength(shape: ColumnShape, _: [1]Value, _: usize) usize {
@@ -4203,8 +4322,8 @@ fn columnFold(comptime operation: BinaryOp, comptime element: Number) type {
                 const elements = heap.leafElements(element.kind(), operands[0].list);
                 const columns = output.range(0, width);
                 var position = range.start;
-                // Rows 0 and 1 in one step, as `foldLeafRow` folds a first
-                // pair, whenever the range holds both whole.
+                // Rows 0 and 1 are folded in one step, as `foldLeafRow` folds
+                // a first pair, whenever the range holds both rows whole.
                 if (position == 0 and range.end >= 2 * width) {
                     try step(element, fiber, elements[0..width], elements[width..][0..width], columns, 0);
                     position = 2 * width;
@@ -4231,17 +4350,18 @@ fn columnFold(comptime operation: BinaryOp, comptime element: Number) type {
             pub const finish = Output.finish;
         };
 
-        /// `left op right` into `out`, which may alias `left`: each block is
-        /// computed from operands not yet stored over, then stored. Float
-        /// `+ - *` run unchecked and replay checked only on a NaN, as
-        /// `rowFoldStep` does.
+        /// Computes `left op right` into `out`, which may alias `left`. Each
+        /// block is computed from operands that have not yet been overwritten,
+        /// and then stored. Float `+ - *` run unchecked and replay with checks
+        /// only on a NaN, as `rowFoldStep` does.
         fn step(
             comptime left_class: Number,
             fiber: *Fiber,
             left: []const left_class.Element(),
             right: []const element.Element(),
             out: []Out,
-            /// The column of `out[0]`, which is where a fault is reported.
+            /// The column of `out[0]`. A fault at `out[i]` is reported at
+            /// column `base + i`.
             base: usize,
         ) MachineError!void {
             const unchecked = accumulator == .real and left_class == .real and element == .real and
@@ -4275,10 +4395,11 @@ fn columnFold(comptime operation: BinaryOp, comptime element: Number) type {
     };
 }
 
-/// Float `left op right` for `+ - *` over one block into `block`; false when
-/// a lane is NaN, the only fault, so the caller replays the block checked.
-/// Four vectors a trip, written out: LLVM 22 (Zig 0.17.1) keeps the scalar
-/// form of this loop to one element a trip.
+/// Computes float `left op right` for `+ - *` over one block into `block`.
+/// Returns false when a lane is NaN, which is the only fault, and the caller
+/// then replays the block with checks. The function writes out four vectors
+/// per iteration, because LLVM 22 (Zig 0.17.1) compiles the scalar form of
+/// this loop to one element per iteration.
 inline fn uncheckedFloatBlock(comptime operation: BinaryOp, left: []const f64, right: []const f64, block: []f64) bool {
     const lanes = comptime std.simd.suggestVectorLength(f64) orelse 1;
     const group = lanes * 4;
@@ -4321,8 +4442,9 @@ fn rowFoldStep(comptime operation: BinaryOp, comptime accumulator_class: Number,
     const Element = out.Element();
     const Staging = flat.Block(Element);
     return struct {
-        /// See `reduceKernel`: float `+ - *` fault only on a NaN result, so a
-        /// clean unchecked block needs no per-element test.
+        /// Whether the step can run unchecked. As in `reduceKernel`, float
+        /// `+ - *` fault only on a NaN result, so a block whose unchecked
+        /// result is free of NaN needs no per-element test.
         const unchecked = accumulator_class == .real and row_class == .real and
             (operation == .add or operation == .sub or operation == .mul);
 
@@ -4330,9 +4452,10 @@ fn rowFoldStep(comptime operation: BinaryOp, comptime accumulator_class: Number,
             try fiber.advanceKernel(length);
             var right = heap.LeafReader(row_class.kind()).acquire(row.list);
             defer right.release(fiber.releases);
-            // The accumulator may become the next one through the one
-            // adoption every result producer uses; the step reads each
-            // position of it before storing that position.
+            // The accumulator may become the next accumulator, through the
+            // same adoption function that every result producer uses
+            // (`support.adopt`). This is safe because the step reads each
+            // position of the accumulator before it stores that position.
             if (out == accumulator_class and accumulator_owned) if (support.adopt(out.kind(), accumulator, 1, length)) |adopted| {
                 var result = adopted;
                 errdefer result.retire(fiber.releases);
@@ -4347,8 +4470,9 @@ fn rowFoldStep(comptime operation: BinaryOp, comptime accumulator_class: Number,
             return .{ .fresh = writer.finish() };
         }
 
-        /// `out` may alias `left`: each block is computed from operands not
-        /// yet stored over, then stored.
+        /// Applies the step to every position. `out_items` may alias `left`, so
+        /// each block is computed from operands that have not yet been
+        /// overwritten, and then stored.
         fn apply(fiber: *Fiber, left: []const Left, right: []const Right, out_items: []Element) MachineError!void {
             var block = Staging.init();
             var start: usize = 0;
@@ -4379,8 +4503,9 @@ fn rowFoldStep(comptime operation: BinaryOp, comptime accumulator_class: Number,
     };
 }
 
-/// `consumed` stack values lie under the result: the list is the deepest,
-/// and `start` is 1 when `initial` is its first element.
+/// Starts a fold or a scan. The `consumed` stack values lie under the result,
+/// and the list is the deepest of them. `start` is 1 when `initial` is the
+/// list's first element.
 pub fn startReduction(
     fiber: *Fiber,
     operation: BinaryOp,
@@ -4413,10 +4538,10 @@ pub fn startReduction(
         try fiber.pushOwned(accumulator.take());
         return;
     }
-    // Over a numeric leaf with an accumulator that stabilizes after at most
-    // one scalar step, reduction is one typed sequential pass instead of one
-    // cursor and one scheduler turn per element. Association stays left-to-right, so
-    // float sums keep the generic route's bits.
+    // Over a numeric leaf, with an accumulator that stabilizes after at most
+    // one scalar step, the reduction is one typed sequential pass instead of
+    // one cursor and one turn per element. Association stays left to right, so
+    // float sums keep the generic path's bits.
     if (typedReduceCandidate(operation, input, initial)) {
         return idiomReduceStart(operation)(fiber, input, initial, scan, start, consumed);
     }
@@ -4437,10 +4562,11 @@ pub fn startReduction(
 }
 
 const ReductionDriver = struct {
-    /// Like a typed kernel's driver, it lives for one reduction and
-    /// releases the slot when it publishes, so it qualifies for the slot on
-    /// lifetime; a fold whose rows apply directly would otherwise spend its
-    /// largest fixed cost on this driver's allocation.
+    /// The driver may use the fiber's inline driver slot. Like a typed
+    /// kernel's driver, it lives for one reduction and releases the slot when
+    /// it returns its output, so its lifetime qualifies it for the slot.
+    /// Otherwise, a fold whose rows apply directly would spend its largest
+    /// fixed cost on allocating this driver.
     pub const inline_driver = true;
 
     consumed: usize,
@@ -4452,8 +4578,8 @@ const ReductionDriver = struct {
     initialized: usize = 0,
     materializing: bool = false,
     materializer: ?heap.Owned(list.ValueMaterializer),
-    // Not optional: emptying a `?Owned` of this size clears it whole, and
-    // the cursor is emptied once per row.
+    // This field is not optional, because emptying a `?Owned` of this size
+    // clears the whole value, and the cursor is emptied once per row.
     cursor: heap.Owned(PervadeCursor) = .none,
 
     pub fn advance(
@@ -4461,9 +4587,10 @@ const ReductionDriver = struct {
         self: *ReductionDriver,
     ) MachineError!machine.WorkProgress {
         // A fold whose accumulator and next row are typed leaves of one class
-        // and length applies whole rows here, each charged before it runs,
-        // without a cursor or a machine turn per row. Anything else, and any
-        // row the remaining budget cannot pay for, takes the cursor below.
+        // and one length applies whole rows here. Each row is charged before
+        // it runs, and no cursor or turn is spent per row. Any other fold, and
+        // any row that the remaining budget cannot pay for, takes the cursor
+        // below.
         if (!self.scan) while (!self.cursor.isPresent() and self.initialized < self.input.list.length()) {
             const accumulator = self.accumulator.borrowMut();
             const owned = accumulator.* == .owned;
@@ -4479,15 +4606,15 @@ const ReductionDriver = struct {
                 .fresh => |next| accumulator.replaceOwned(fiber.releases, next),
             }
             self.initialized += 1;
-            if (fiber.remainingKernelFuel() == 0) return .stepped;
+            if (fiber.remainingKernelBudget() == 0) return .stepped;
         };
         if (!self.materializing and self.initialized < self.input.list.length()) {
             if (!self.cursor.isPresent()) {
                 const row = list.atUnchecked(self.input, self.initialized);
-                // A fold's intermediate accumulator is solely this driver's,
-                // so the step may take over its buffer. A seed is borrowed
-                // from the caller and a scan accumulator is a retained
-                // output; both are only lent.
+                // A fold's intermediate accumulator is held only by this
+                // driver, so the step may take over its buffer. A seed is
+                // borrowed from the caller, and a scan accumulator is a
+                // retained output, so both are only lent to the step.
                 self.cursor = .init(if (!self.scan and self.accumulator.borrow() == .owned)
                     try .initBinaryOwningLeft(
                         fiber.releases,
@@ -4542,9 +4669,11 @@ const ReductionDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
 };
 
-/// `transferred` is observed both after final publication and mid-fold, while
-/// the step's cursor owns the previous accumulator; `replaceOwned` then
-/// installs the step's result without releasing anything.
+/// The accumulator of a generic reduction, and whether the driver holds a
+/// reference to it. The state is `transferred` both after the final result is
+/// returned and in the middle of a fold, while the step's cursor owns the
+/// previous accumulator. In that state, `replaceOwned` stores the step's
+/// result without releasing anything.
 const Accumulator = union(enum) {
     borrowed: Value,
     owned: Value,
@@ -4586,9 +4715,9 @@ const Accumulator = union(enum) {
 
 pub const IdiomReduceStart = *const fn (*Fiber, Value, Value, bool, usize, usize) MachineError!void;
 
-/// Starts the typed reduction. The caller has guarded with
-/// `typedReduceCandidate`, so this asserts rather than reporting a second
-/// classification.
+/// Returns the entry that starts the typed reduction. The caller has guarded
+/// with `typedReduceCandidate`, so a missing plan raises
+/// `unexpectedReduceShape` instead of being classified a second time.
 pub fn idiomReduceStart(operation: BinaryOp) IdiomReduceStart {
     return switch (operation) {
         inline else => |selected| struct {

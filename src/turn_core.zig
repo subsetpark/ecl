@@ -1,29 +1,32 @@
-//! Allocation-free turn policy for a fiber's kernel budget.
+//! The policy that decides how a fiber spends its work budget during a turn.
+//! The functions in this module do not allocate.
 //!
-//! A fiber has one budget per turn. This module knows nothing about drivers,
-//! frames, or cancellation flags: it accepts the budget, one charge or one
-//! driver outcome, and returns what the fiber must do next. The machine
-//! loop carries the decision out; the tests below enumerate every case.
+//! A fiber has one work budget per turn. This module does not depend on work
+//! drivers, frames, or cancellation flags. Each function takes the budget and
+//! one charge or one work driver outcome, and it returns what the fiber must
+//! do next. The machine loop then performs that action. The tests below
+//! enumerate every case.
 
 const std = @import("std");
 const poll = @import("poll.zig");
 
 /// Why a driver ends its turn without finishing.
 pub const Yield = enum {
-    /// The driver installed a park request; the fiber parks until it is woken.
+    /// The driver installed a park request, so the fiber parks until it is
+    /// woken.
     park,
     /// The driver waits on something outside its own work: another fiber, a
-    /// slot's turn, a contended load, or the host.
+    /// contended load, or the host.
     wait,
     /// Work that must finish regardless of cancellation, such as a failure
-    /// unwind or a completion's cleanup, spent the budget. Ending the turn
-    /// here must not observe cancellation.
+    /// unwind or a completion's cleanup, spent the budget. Because that work
+    /// must finish, ending the turn here must not check for cancellation.
     settle,
 };
 
 pub const Outcome = union(enum) {
-    /// Unfinished work that drew on the budget; it may be cancelled between
-    /// steps.
+    /// Unfinished work that charged the budget. The work may be cancelled
+    /// between steps.
     stepped,
     yielded: Yield,
 };
@@ -39,16 +42,17 @@ pub const Action = enum {
 
 pub const Decision = struct {
     action: Action,
-    /// The step's charge reached the end of the turn, so cancellation must be
-    /// observed before anything else runs.
+    /// Whether the step's charge reached the end of the turn. When it did, the
+    /// fiber must check for cancellation before anything else runs.
     poll_cancellation: bool,
 };
 
 pub const InvalidTurn = error{InvalidTurn};
 
-/// Charges work already committed. Returns true when the charge reaches the
-/// end of the turn, which the caller answers by polling cancellation; the
-/// budget is then exhausted rather than refilled, so the turn ends.
+/// Charges `amount` units of work that is already committed. Returns true
+/// when the charge reaches the end of the turn, and the caller must then check
+/// for cancellation. In that case the budget is left exhausted rather than
+/// refilled, so the turn ends.
 pub fn charge(budget: *poll.WorkBudget, amount: usize) bool {
     if (amount == 0) return false;
     if (amount >= budget.remaining) {
@@ -59,9 +63,9 @@ pub fn charge(budget: *poll.WorkBudget, amount: usize) bool {
     return false;
 }
 
-/// What the fiber does after a driver reports it has not finished. A
-/// stepped driver is charged one unit for the step itself, so a driver that
-/// drew nothing cannot keep the turn indefinitely.
+/// Returns what the fiber does after a work driver reports that it has not
+/// finished. A stepped driver is charged one unit for the step itself, so a
+/// driver that charged nothing cannot keep the turn indefinitely.
 pub fn afterDriver(
     outcome: Outcome,
     budget: *poll.WorkBudget,
@@ -89,22 +93,23 @@ pub fn afterDriver(
     };
 }
 
-/// The budget each turn begins with.
+/// Returns the budget that each turn begins with.
 pub fn beginTurn(quantum: usize) poll.WorkBudget {
     return .init(quantum);
 }
 
-/// Whether another driver, continuation, or Eval may start this turn. A
-/// completion or delivery can spend the last unit, so nothing runs after it
-/// on an exhausted budget.
+/// Whether another work driver, continuation, or Eval may start this turn. A
+/// completion or a delivery can spend the last unit, and nothing may run
+/// after it on an exhausted budget.
 pub fn mayDispatch(budget: poll.WorkBudget) bool {
     return !budget.exhausted();
 }
 
-/// Whether a cancellable completion must observe cancellation before it
-/// hands execution onward: its last charge ended the turn, and the work it
-/// hands to may have no later safe point. Committed delivery and failure
-/// cleanup never ask.
+/// Whether a cancellable completion must check for cancellation before it
+/// passes control to the next work. The check is required when the
+/// completion's last charge ended the turn, because the next work may have no
+/// later point at which cancellation is safe. Committed delivery and failure
+/// cleanup never call this function.
 pub fn completionPolls(budget: poll.WorkBudget) bool {
     return budget.exhausted();
 }
@@ -146,17 +151,18 @@ test "every driver outcome has one decision, and inconsistent ones are refused" 
                 const decision = try result;
                 switch (outcome) {
                     .stepped => {
-                        // One unit for the step; the turn continues only
-                        // while budget remains, and cancellation is observed
-                        // exactly when this charge ends the turn.
+                        // The step costs one unit. The turn continues only
+                        // while budget remains, and the fiber checks for
+                        // cancellation exactly when this charge ends the turn.
                         try std.testing.expectEqual(remaining -| 1, budget.remaining);
                         try std.testing.expectEqual(remaining <= 1, decision.action == .end_turn);
                         try std.testing.expectEqual(remaining > 1, decision.action == .resume_driver);
                         try std.testing.expectEqual(remaining <= 1, decision.poll_cancellation);
                     },
                     .yielded => |reason| {
-                        // Surrender spends nothing and never observes
-                        // cancellation: an unwind or cleanup relies on that.
+                        // Surrender spends nothing and never checks for
+                        // cancellation, because an unwind or a cleanup relies
+                        // on finishing.
                         try std.testing.expectEqual(remaining, budget.remaining);
                         try std.testing.expect(!decision.poll_cancellation);
                         try std.testing.expectEqual(
@@ -193,10 +199,10 @@ const Event = struct {
     charge: usize,
 };
 
-/// Runs one turn the way the machine loop composes these decisions and
-/// checks it against the turn contract: nothing starts on an exhausted
-/// budget, and cancellation is observed exactly when cancellable work ends
-/// the turn.
+/// Runs one turn by combining these decisions the way the machine loop does,
+/// and checks the turn against two rules. First, nothing starts on an
+/// exhausted budget. Second, the fiber checks for cancellation exactly when
+/// cancellable work ends the turn.
 fn checkTurn(quantum: usize, events: []const Event) !void {
     var budget = beginTurn(quantum);
     for (events) |event| {
@@ -218,8 +224,8 @@ fn checkTurn(quantum: usize, events: []const Event) !void {
                 try std.testing.expectEqual(ends_turn, charged);
                 try std.testing.expectEqual(ends_turn, completionPolls(budget));
             },
-            // Committed work never consults the completion poll; its charge
-            // still exhausts the budget, which ends the turn below.
+            // Committed work never calls `completionPolls`. However, its
+            // charge still exhausts the budget, which ends the turn below.
             .committed_completion => try std.testing.expectEqual(ends_turn, budget.exhausted()),
         }
     }

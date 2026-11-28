@@ -1,4 +1,5 @@
-//! Definition annotations and binding metadata reflection.
+//! The definition words, their annotations, and the reflection words that
+//! read a binding's metadata.
 const std = @import("std");
 const value = @import("value.zig");
 const poll = @import("poll.zig");
@@ -27,17 +28,18 @@ fn bind(comptime mode: Mode) env.PrimitiveImpl {
     }.run;
 }
 
-/// Whether `primitive` binds a definition, which a stack summary cannot
-/// follow: later words may mean something else than when it was read.
+/// Whether `primitive` binds a definition. A stack summary cannot follow such
+/// a primitive, because later words may refer to something other than what
+/// they referred to when the summary read them.
 pub fn binds(primitive: env.PrimitiveImpl) bool {
     return primitive == bind(.def) or primitive == bind(.defp) or primitive == bind(.test_declaration);
 }
 
 pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
     const definitions = comptime [_]env.BuiltinWord{
-        .{ .name = "def", .primitive = bind(.def), .effect = "... body name --", .doc = "Bind `name` to `body` in the current scope. Optionally, consume an annotation quotation below the body as binding metadata." },
-        .{ .name = "defp", .primitive = bind(.defp), .effect = "... body name --", .doc = "Bind `name` to `body` in the current scope. This is only valid in a module body, and prevents the binding from being accessed outside of the module image. Optionally, consume an annotation quotation below the body as binding metadata." },
-        .{ .name = "test", .primitive = bind(.test_declaration), .effect = "... body name --", .doc = "Create a test binding of `name` to `body` in module scope. The binding is only visible when run in a test session. A test descriptor for the program will be returned when `tests` is run inside the test session." },
+        .{ .name = "def", .primitive = bind(.def), .effect = "... body name --", .doc = "Bind `name` to `body` in the current namespace. Optionally, consume an annotation quotation below the body as binding metadata." },
+        .{ .name = "defp", .primitive = bind(.defp), .effect = "... body name --", .doc = "Bind `name` to `body` in the current namespace. This is only valid in a module body, and prevents the binding from being accessed outside of the module image. Optionally, consume an annotation quotation below the body as binding metadata." },
+        .{ .name = "test", .primitive = bind(.test_declaration), .effect = "... body name --", .doc = "Create a test binding of `name` to `body` in the module's namespace. The binding is only visible when run in a test session. A test descriptor for the program will be returned when `tests` is run inside the test session." },
         .{ .name = "doc", .primitive = doc, .effect = "name -- string", .doc = "Return the canonical documentation string of `name`." },
         .{ .name = "effect", .primitive = declaredEffect, .effect = "name -- annotation", .doc = "Return the stack effect of `name`, or `()`." },
         .{ .name = "see", .primitive = see, .effect = "name --", .doc = "Print `name`'s combined annotation, when present, followed by its body." },
@@ -119,7 +121,8 @@ const DefineDriver = struct {
         validate_annotation: struct {
             context: AnnotationContext,
             document: ?Value,
-            /// The effect's slot grammar, until it has been checked.
+            /// The cursor that checks the grammar of the effect's slots, until
+            /// the check has finished.
             grammar: ?env.EffectGrammar,
         },
         prepare_effect: AnnotationContext,
@@ -241,8 +244,9 @@ const DefineDriver = struct {
                     }
                     continue;
                 }
-                // The documentation is kept as written; `doc` normalizes it
-                // when asked, and `see` through the formatter.
+                // The documentation is kept as written. `doc` normalizes it
+                // when it is requested, and `see` normalizes it through the
+                // formatter.
                 if (validation.document) |document| {
                     const doc_value = env.documentation(document.list) orelse return malformed(fiber);
                     heap.retainValue(document);
@@ -344,8 +348,9 @@ const DefineDriver = struct {
                 .pending => _ = work.spend(),
                 .complete => |source| {
                     // A module definition records only its own name. The
-                    // qualified spelling belongs to whichever registration a call
-                    // reaches it through, so there is nothing to intern here.
+                    // qualified spelling depends on the registration through which
+                    // a call reaches the definition, so there is nothing to intern
+                    // here.
                     self.state.borrowMut().* = .{ .prepare_publish = .{
                         .binding_name = source_state.binding_name,
                         .source = if (source) |owned_source| .init(owned_source) else null,
@@ -464,14 +469,16 @@ fn doc(fiber: *Fiber) MachineError!void {
 }
 
 const ReflectionResolution = union(enum) {
-    /// Borrowed for the turn that resolved it.
+    /// The resolved definition, borrowed for the turn that resolved it.
     resolved: *env.Definition,
     retry: machine.WorkProgress,
 };
 
-/// Reflection consumes its symbol before resolution. On a cold qualified
-/// module, destroy the current driver and hand the symbol plus primitive call
-/// back to the machine's ordinary load/retry protocol.
+/// Converts a lookup outcome for a reflection word. Reflection consumes its
+/// symbol before resolution. When the symbol's qualified module is not
+/// loaded, this function destroys the current driver, and passes the symbol
+/// and the primitive call back to the machine's ordinary load-and-retry
+/// protocol.
 fn resolveForReflection(
     fiber: *Fiber,
     driver: anytype,
@@ -491,18 +498,20 @@ fn resolveForReflection(
     };
 }
 
-/// Documentation and the declared effect are the only reflection that yields
-/// values. There is no counterpart for a binding's stored body: nothing lifts a
-/// published body out of the root it resolves against, which is what keeps a
-/// quotation's words impossible to re-site.
+/// Starts the lookup for `doc`. Documentation and the declared effect are
+/// the only reflection that returns values. No word returns a binding's
+/// stored body, because nothing may take a published body out of the root
+/// that it resolves against. That is what makes it impossible to move a
+/// quotation's words to another root.
 fn installLookup(fiber: *Fiber, requested: value.Symbol) MachineError!void {
     try fiber.startDriver(LookupDriver{
         .requested = requested,
         .resolution = .init(try machine.ExplicitLookup.init(fiber, requested)),
     });
 }
-/// A binding's documentation as written, retained while it is normalized:
-/// definitions keep it unnormalized, and `doc` and `see` normalize it to show.
+/// A binding's documentation as written, retained while it is normalized.
+/// Definitions keep the documentation unnormalized, and `doc` and `see`
+/// normalize it for display.
 pub const DocumentNormalization = struct {
     document: heap.Owned(Value),
     normalizer: heap.Owned(doc_text.NormalizeCursor),
@@ -514,7 +523,8 @@ pub const DocumentNormalization = struct {
         return .{ .document = .init(item), .normalizer = .init(normalizer) };
     }
 
-    /// The normalized string, owned, once done.
+    /// Advances the normalization. Returns the normalized string, which the
+    /// caller owns, once it is done, and null before then.
     pub fn advance(self: *DocumentNormalization, work: *poll.WorkBudget) error{OutOfMemory}!?Value {
         return switch (try self.normalizer.borrowMut().advance(work)) {
             .pending => null,
@@ -569,10 +579,11 @@ fn declaredEffect(fiber: *Fiber) MachineError!void {
     });
 }
 
-/// Resolve a binding and yield its declared effect: the validated annotation
-/// words `see` prints, shared rather than copied. Effects are
-/// optional, so a binding without one yields `()`, which no declared effect
-/// can equal: even `( -- )` holds its `--`.
+/// The work driver for `effect`. It resolves a binding and returns its
+/// declared effect: the validated annotation words that `see` prints, shared
+/// rather than copied. Effects are optional, so a binding without one returns
+/// `()`. No declared effect can equal `()`, because even `( -- )` holds its
+/// `--`.
 const EffectDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     requested: value.Symbol,
@@ -631,7 +642,8 @@ const SeeDriver = struct {
             requirement_separator: bool,
         },
         render: Context,
-        /// The cursor reads `source`, which outlives it.
+        /// The formatting step. The cursor reads `source`, which outlives the
+        /// cursor.
         format: struct { context: Context, source: heap.Owned([]u8), cursor: heap.Owned(formatter.Cursor) },
         write: struct { context: Context, rendered: heap.Owned([]u8) },
 
@@ -680,9 +692,9 @@ const SeeDriver = struct {
     ) error{OutOfMemory}!void {
         const resolved = plan.context.resolved.borrow();
         switch (plan.step) {
-            // The annotation is written piecewise so the documentation keeps
-            // its line breaks: the effect words render canonically, the
-            // string as prose.
+            // The annotation is written in pieces, so that the
+            // documentation keeps its line breaks. The effect words are
+            // rendered canonically, and the string is rendered as prose.
             0 => if (plan.context.document.isPresent()) {
                 try self.add(.{ .bytes = "(" });
                 if (resolved.definition.effect) |effect| {
@@ -757,8 +769,8 @@ const SeeDriver = struct {
             .resolve => |*cursor| switch (cursor.borrowMut().advance(fiber)) {
                 .pending => {},
                 .complete => |outcome| {
-                    // Rendering spans turns, so the driver holds what it
-                    // reads.
+                    // Rendering spans turns, so the driver retains the
+                    // definition that it reads.
                     const resolved = machine.Reflected.hold(fiber, switch (try resolveForReflection(
                         fiber,
                         self,
@@ -816,10 +828,10 @@ const SeeDriver = struct {
             },
             .format => |*format_state| switch (format_state.cursor.borrowMut().advance(work) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                // The reflection plan emits only reader-valid canonical
-                // values and fixed binding descriptors. Failure here is an
-                // internal disagreement between those two production
-                // boundaries and is unreachable from a user program.
+                // The reflection plan emits only canonical values that the
+                // reader accepts, and fixed binding descriptors. A failure
+                // here would mean that those two producers disagree, which no
+                // user program can cause.
                 error.InvalidUtf8, error.InvalidSource => unreachable,
             }) {
                 .pending => {},

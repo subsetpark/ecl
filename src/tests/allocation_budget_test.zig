@@ -1,35 +1,37 @@
 //! Per-element allocation budgets for the dispatch path.
 //!
-//! Every fast path in the interpreter is invisible to a behavioural test: when
-//! one stops firing, answers remain correct while the runtime starts
-//! allocating again. That is how a leaked inline driver slot survived until a
-//! benchmark caught it, and how a cursor built to fetch one element went
-//! unnoticed for as long as it did. These budgets make the absence of an
-//! allocation an assertion.
+//! A behavioral test cannot detect whether a fast path in the interpreter is
+//! taken. When a fast path stops being taken, results stay correct, but the
+//! runtime starts allocating again. For example, a leaked inline slot for a
+//! work driver, or a cursor built to fetch one element, can go unnoticed
+//! until a benchmark finds the cost. These budgets turn the absence of an
+//! allocation into an assertion.
 //!
-//! Each case runs its workload over two input sizes and asserts the *marginal*
-//! allocations per element, so a fixed setup cost cannot make the number drift:
-//! adding a field to a driver, or an allocation to session startup, cancels out
-//! between the two runs. What survives the subtraction is exactly what the
-//! runtime spends per element, which is the quantity a fast path exists to
-//! keep at zero.
+//! Each case runs its workload over two input sizes and asserts the
+//! *marginal* allocations per element. Therefore a fixed setup cost cannot
+//! change the number: adding a field to a driver, or an allocation to session
+//! startup, cancels out between the two runs. What remains after the
+//! subtraction is exactly what the runtime spends per element, which is the
+//! quantity that a fast path exists to keep at zero.
 //!
-//! A budget sets a ceiling; it does not record historical usage. Lowering one belongs to the change that
-//! earns it, and raising one is a decision to spend memory that needs saying
-//! out loud in a diff rather than being absorbed silently.
+//! A budget sets a ceiling; it does not record past usage. The change that
+//! makes a budget achievable should also lower it. Raising a budget is a
+//! decision to spend memory, and it must be stated explicitly in a diff rather
+//! than absorbed silently.
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
 const session = @import("../session.zig");
 
-/// Counts what the run asks for. Only the count matters here — bytes and
-/// timing are machine-dependent, the count is not.
+/// Counts the allocations that the run requests. Only the count matters here,
+/// because bytes and timing depend on the machine and the count does not.
 ///
 /// Growth through `remap` is never counted, because whether the backing
 /// allocator can grow a block in place depends on its layout history, not on
-/// the run. Zig 0.17's testing allocator on x86_64 Linux declines an in-place
-/// grow of the frame stack after a larger unrelated allocation, and the
-/// caller's alloc-and-copy fallback then read as a marginal allocation. `remap`
-/// may relocate, so it moves the block itself instead of failing.
+/// the run. For example, Zig 0.17's testing allocator on x86_64 Linux refuses
+/// to grow the frame stack in place after a larger unrelated allocation. The
+/// caller's fallback, which allocates and copies, would then count as a
+/// marginal allocation. `remap` may relocate the block, so this allocator
+/// moves the block itself instead of failing.
 const CountingAllocator = struct {
     backing: std.mem.Allocator,
     allocations: usize = 0,
@@ -86,24 +88,25 @@ const CountingAllocator = struct {
 };
 
 const Case = struct {
-    /// What the budget is about, in the words the reader would use.
+    /// What the budget measures, in the words a reader would use.
     name: []const u8,
-    /// Source producing the input list; `{d}` is the element count.
+    /// Source that produces the input list. `{d}` is the element count.
     setup: []const u8,
-    /// The measured workload, applied to whatever setup left.
+    /// The measured workload, applied to whatever the setup left.
     workload: []const u8,
     /// Allocations the workload may spend per element.
     per_element: usize,
 };
 
-// Small enough that the whole sweep stays inside the fast tier's budget, and
-// far enough apart that a per-element cost is unambiguous in the difference.
+// The two sizes are small enough that the whole sweep stays inside the fast
+// tier's time budget, and far enough apart that a per-element cost is
+// unambiguous in the difference.
 const small = 400;
 const large = 1_200;
 
 /// Runs `setup` at `count` elements in `runtime`, then measures `workload`
-/// alone. The caller gives each size an independently initialized session so
-/// lazy state paid by the first workload cannot make the second look cheaper.
+/// alone. The caller gives each size its own session, so that lazy state that
+/// the first workload initializes cannot make the second look cheaper.
 fn measure(
     runtime: *session.Session,
     counting: *CountingAllocator,
@@ -125,8 +128,8 @@ fn measure(
         .incomplete => return error.SetupFailed,
     }
 
-    // The window opens after setup so the count describes the workload rather
-    // than the input it was handed.
+    // Counting starts after the setup, so the count describes the workload
+    // rather than the input that it receives.
     counting.allocations = 0;
     switch (try runtime.runUnit("<budget-workload>", case.workload)) {
         .ok => {},
@@ -152,9 +155,9 @@ fn expectBudget(case: Case) !void {
     const allocator = std.testing.allocator;
     const at_small = try measureIndependent(allocator, case, small);
     const at_large = try measureIndependent(allocator, case, large);
-    // Subtracting removes every fixed cost the two runs share, so what is left
-    // is the per-element spend and nothing else. A fast path that stopped
-    // firing shows up here and nowhere else.
+    // Subtracting removes every fixed cost that the two runs share, so what is
+    // left is the per-element cost and nothing else. A fast path that stopped
+    // being taken shows up here and nowhere else.
     if (at_large < at_small) {
         std.debug.print(
             "\n{s}: allocations fell with input size ({d} at {d}, {d} at {d})\n",
@@ -175,9 +178,9 @@ fn expectBudget(case: Case) !void {
     }
 }
 
-/// Dispatch spends nothing per element. Each of these was measured allocating
-/// once or more per element before the fast path it now takes; the budget of
-/// zero is what those changes bought, and the assertion is what keeps it.
+/// Workloads whose dispatch allocates nothing per element. Each of these
+/// workloads would allocate at least once per element without the fast path
+/// that it takes. The assertion keeps the budget at zero.
 const dispatch_free = [_]Case{
     .{
         .name = "empty quotation applied per element",
@@ -311,8 +314,9 @@ const dispatch_free = [_]Case{
         .workload = "(pop [1 2] 0 (+) fold) each len",
         .per_element = 0,
     },
-    // Swept across the primitive surface 2026-08-21 rather than sampled. Every
-    // one of these already measured zero; they are here so that stays true.
+    // These cases cover the primitive words systematically rather than by
+    // sample. Every one of them measured zero, and they are here so that it
+    // stays zero.
     .{
         .name = "stack dup",
         .setup = "{d} range",
@@ -512,8 +516,8 @@ test "allocation: dispatch spends nothing per element" {
 }
 
 /// A recognized vector reduction owns every accumulator after its first step,
-/// so each later step takes over that buffer instead of allocating an output
-/// leaf. Without the handoff each row costs a fresh leaf (two allocations).
+/// so each later step reuses that buffer instead of allocating an output leaf.
+/// Without the reuse, each row would cost a new leaf (two allocations).
 const owned_accumulation = [_]Case{
     .{
         .name = "float rows fold1",
@@ -539,10 +543,11 @@ test "allocation: vector reductions reuse their owned accumulator" {
     for (owned_accumulation) |case| try expectBudget(case);
 }
 
-/// Membership over a generic spine, which the typed scan declines. Its cursor
-/// normally needs only one frame, now held by `ChunkStack` without allocating.
-/// A list needle still pays to construct its pervasive result; the scalar
-/// needle isolates the allocation-free traversal itself.
+/// Membership over a generic spine, which the typed scan does not handle. Its
+/// cursor normally needs only one frame, which `ChunkStack` holds without
+/// allocating. A list needle still allocates to construct its pervasive
+/// result, and the scalar needle isolates the traversal, which allocates
+/// nothing.
 const generic_membership = [_]Case{
     .{
         .name = "membership over a generic spine",
@@ -565,16 +570,14 @@ test "allocation: generic membership holds its recorded cost" {
 /// Operations that build something. These allocate because there is a value to
 /// construct; merely reaching the operation has zero construction cost.
 ///
-/// One of them has since been looked at, and the answer is worth keeping. `del`
-/// spending eight allocations to produce an empty dict read as the most
-/// suspicious number here; it is not `del`'s. Building an empty dict costs
-/// eight whatever produces it -- `[] [] dict.zip` spends the same eight, in the
-/// same sizes -- because a dict is several heap objects even when it holds
-/// nothing. Making that cheaper is a question about the representation, a
-/// shared empty dict or arrays allocated on first use, and not about any
-/// operation recorded here. Deferred item 22 carries the attribution: an empty
-/// dict is four heap objects, the dict plus empty keys, vals, and hashes
-/// lists, each costing an object and a payload.
+/// `del` spends eight allocations to produce an empty dict. That cost belongs
+/// to the empty dict, not to `del`: building an empty dict costs eight
+/// allocations whatever produces it (`[] [] dict.zip` spends the same eight,
+/// in the same sizes). An empty dict is four heap objects: the dict, plus
+/// empty keys, vals, and hashes lists, and each costs an object and a payload.
+/// Making that cheaper would change the representation, for example with a
+/// shared empty dict or with arrays allocated on first use, and not any
+/// operation recorded here.
 const construction = [_]Case{
     .{
         .name = "cons onto an empty list",

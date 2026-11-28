@@ -1,4 +1,8 @@
-//! Closed, identity-guarded phrase recognition with generic fallback.
+//! Idiom recognition. The registry in this file is a closed list of
+//! phrases. A phrase matches only when each of its words resolves to the
+//! expected core builtin where the phrase runs. When no phrase matches, or a
+//! matched phrase's operands do not qualify, execution falls back to the
+//! generic code.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -31,24 +35,26 @@ pub const Context = enum {
     stencil,
 };
 pub const PhraseOp = enum {
-    /// `reshape` continued by `sum` or `product`: the fold over the rows a
-    /// two-axis reshape would build, without building them.
+    /// `reshape` continued by `sum` or `product`: the fold over the rows that
+    /// a two-axis reshape would build, computed without building them.
     reshape_sum,
     reshape_product,
-    /// `where` continued by `at`: the elements a mask selects, without the
-    /// index list `where` would build.
+    /// `where` continued by `at`: the elements that a mask selects, computed
+    /// without the index list that `where` would build.
     where_at,
     /// `cons` continued by `apply`: `x (q) cons apply` runs `q` with `x` on
-    /// the stack, which is what calling `(x q...)` does, without building it.
-    /// `cons` stores its head as data, so this holds for every head: a symbol
-    /// enters quoted and the built quotation would push it.
+    /// the stack, which is what calling `(x q...)` does, without building
+    /// `(x q...)`. `cons` stores its head as data, so this holds for every
+    /// head. For example, a symbol head is stored quoted, and the built
+    /// quotation would push it.
     cons_call,
     /// `cons` continued by `dip`: `x (q) cons dip` protects the value beneath
     /// `x` and runs `q` with `x` on the stack, without building `(x q...)`.
     cons_dip,
-    /// `grade` continued by `at` over the list it grades, as `dup grade at`
-    /// leaves it: the sorted list, without the permutation `grade` would
-    /// build and `at` would gather through.
+    /// `grade` continued by `at` over the list that it grades, in the
+    /// arrangement that `dup grade at` leaves: the sorted list, computed
+    /// without the permutation that `grade` would build and `at` would gather
+    /// through.
     grade_at,
 
     pub fn spelling(self: PhraseOp) []const u8 {
@@ -99,8 +105,9 @@ pub const RegistryEntry = struct {
     operation: Operation,
     constant_left: bool = false,
     source_word: ?[]const u8 = null,
-    /// Words that must follow the head in the code it runs from, checked
-    /// where it runs. The phrase consumes them when it applies.
+    /// Words that must follow the head in the code that the head runs from.
+    /// They are checked where the head runs, and the phrase consumes them when
+    /// it applies.
     following: []const ExpectedWord = &.{},
 };
 
@@ -152,8 +159,8 @@ pub const registry = blk: {
         .{ .pattern = &constant_operation_pattern, .constant_left = false },
         .{ .pattern = &constant_swap_operation_pattern, .constant_left = true },
     }) |match_each| {
-        // `(constant match?) stencil` is the mask of windows that match the
-        // constant, decided without building the windows.
+        // `(constant match?) stencil` returns the mask of windows that match
+        // the constant, computed without building the windows.
         for ([_]Context{ .each, .stencil }) |context| {
             entries[index] = .{
                 .context = context,
@@ -235,7 +242,7 @@ const max_pattern_len = blk: {
 };
 
 /// Registry indices grouped by context and pattern length, in registry order,
-/// so an offered phrase visits only the entries it could match.
+/// so a submitted phrase is compared only with the entries it could match.
 const entries_by_shape = blk: {
     @setEvalBranchQuota(100_000);
     var table: [@typeInfo(Context).@"enum".field_names.len][max_pattern_len + 1][]const u16 = undefined;
@@ -260,23 +267,23 @@ fn entriesShaped(context: Context, length: usize) []const u16 {
     return entries_by_shape[@backingInt(context)][length];
 }
 
-/// Whether `word`, where the phrase runs, is the core binding expected: a
-/// builtin, and the given primitive when one is given.
+/// Whether `word`, where the phrase runs, resolves to the expected core
+/// binding: a builtin, and the given primitive when one is given.
 fn wordMatches(fiber: *Fiber, word: value.Symbol, primitive: ?env.PrimitiveImpl) error{OutOfMemory}!bool {
     if (!plainWord(word.link)) return false;
     return try fiber.trustedBuiltin(word, primitive) != null;
 }
 
-/// A following word, which the phrase consumes instead of dispatching. It
-/// must be the core builtin expected; its trace word is what a fault inside
-/// the phrase reports.
+/// Returns the trace word of a following word, which the phrase consumes
+/// instead of dispatching, or null when the word is not the expected core
+/// builtin. A fault inside the phrase reports this trace word.
 fn followingWord(fiber: *Fiber, word: value.Symbol) error{OutOfMemory}!?intern.TraceWord {
     if (!plainWord(word.link)) return null;
     return fiber.trustedBuiltin(word, null);
 }
 
-/// Matches an offered quotation against one entry's pattern, checking each
-/// pattern word's binding where the quotation runs.
+/// Matches a submitted quotation against one entry's pattern, and checks
+/// each pattern word's binding where the quotation runs.
 fn matchPhrase(fiber: *Fiber, phrase: Value, index: u16) error{OutOfMemory}!?Capture {
     const entry = registry[index];
     if (phrase != .list or phrase.list.length() != entry.pattern.len) return null;
@@ -290,7 +297,7 @@ fn matchPhrase(fiber: *Fiber, phrase: Value, index: u16) error{OutOfMemory}!?Cap
                 capture.constant = actual;
             },
             .operation => {
-                // A quoted occurrence pushes its symbol; it is never the operation.
+                // A quoted occurrence pushes its symbol, so it is never the operation.
                 if (actual != .symbol or env.isQuoted(actual.symbol.link) or
                     actual.symbol.name != names.operation) return null;
                 if (!try wordMatches(fiber, actual.symbol, operationPrimitive(entry.operation))) return null;
@@ -318,8 +325,9 @@ pub fn tryApply(
     // A quotation of any length may be a scalar program.
     if (entries.len == 0 and candidate.context == .lex_cmp)
         return fallback(fiber);
-    // Within one publication the phrase's words denote what they did, so the
-    // phrase a finite iteration offered before matches the same way again.
+    // Within one publication the phrase's words still refer to the same
+    // definitions, so a phrase that a finite iteration submitted before
+    // matches the same way again.
     const planned = try fiber.planEntry();
     if (planned) |entry| if (entry.*) |matched| if (matched.request == request and matched.phrase == candidate.phrase.list and
         matched.publication == fiber.currentPublication())
@@ -331,7 +339,7 @@ pub fn tryApply(
     return matchCandidate(fiber, candidate, entries, fallback, request, planned);
 }
 
-/// A quotation offered to a combinator.
+/// A quotation submitted to a combinator for recognition.
 const Candidate = struct {
     context: Context,
     phrase: Value,
@@ -359,8 +367,9 @@ fn requestCandidate(fiber: *Fiber, request: machine.IdiomRequest) ?Candidate {
     return .{ .context = context, .phrase = phrase };
 }
 
-/// The first registry entry headed by the kernel word `spelling`, or null
-/// when it heads none. A head's entries are consecutive (checked below).
+/// Returns the first registry entry headed by the kernel word `spelling`, or
+/// null when the word heads no entry. A head's entries are consecutive, and
+/// the `comptime` block below checks that.
 pub fn firstPhraseEntry(comptime spelling: []const u8) ?u16 {
     @setEvalBranchQuota(100_000);
     for (registry, 0..) |entry, index| {
@@ -398,22 +407,24 @@ const max_following = blk: {
     break :blk longest;
 };
 
-/// A kernel word's primitive asks whether the words after it continue one of
-/// its phrases (see `kernel_support.headed`). Only the word being dispatched
-/// can head one: a primitive reached any other way declines, as does a fiber
-/// that runs generic code only.
+/// Applies a phrase headed by a kernel word when the words after it continue
+/// one of its phrases. A kernel word's primitive calls this function (see
+/// `kernel_support.headed`). Only the word being dispatched can head a
+/// phrase, so this function returns false for a primitive reached any other
+/// way, and for a fiber that runs generic code only.
 pub fn applyHeaded(fiber: *Fiber, first: u16) MachineError!bool {
     if (fiber.inherited.idiom_mode == .generic_only) return false;
     if (fiber.active_word.atom() != fiber.environment.idiomNames().entries[first].operation) return false;
     return applyPhrase(fiber, first);
 }
 
-/// A builtin head continued by the words after it. Each entry the head
-/// heads is tried in registry order; the first whose following words are
-/// the expected core builtins, here, and whose operands admit it, applies
-/// and consumes those words. The fused pass reports a fault as the last
-/// following word would: it is the only word that can fault, and a builtin
-/// has no site inside a body.
+/// Applies a builtin head continued by the words after it. The function
+/// tries each entry that the head heads, in registry order. The first entry
+/// whose following words resolve here to the expected core builtins, and
+/// whose operands qualify, applies and consumes those words. The fused pass
+/// reports a fault as the last following word would report it, because that
+/// word is the only word that can fault, and a builtin has no site inside a
+/// body.
 fn applyPhrase(fiber: *Fiber, first: u16) MachineError!bool {
     const names = &fiber.environment.idiomNames().entries;
     var index = first;
@@ -462,7 +473,7 @@ fn applyPhrase(fiber: *Fiber, first: u16) MachineError!bool {
             .grade_at => {
                 if (!sameListShape(fiber)) continue;
                 // `grade` is the only word of the phrase that can fault, so
-                // the fused pass reports as `grade`, not as `at`.
+                // the fused pass reports a fault as `grade`, not as `at`.
                 commitPhrase(fiber, count, fiber.active_word);
                 var duplicate = try fiber.popValue();
                 duplicate.deinit();
@@ -474,12 +485,12 @@ fn applyPhrase(fiber: *Fiber, first: u16) MachineError!bool {
     return false;
 }
 
-/// Whether `x quotation cons` followed by a word that runs the result can
-/// skip building it: `depth` operands and a list on top. The built quotation
-/// would push the head as data, so the head may stay where it sits; a symbol
-/// head is unquoted in place, as the built quotation's push would leave it.
-/// Any other shape runs the words as written, which reports `cons`'s own
-/// type error.
+/// Whether `x quotation cons`, followed by a word that runs the result, can
+/// skip building the result. That requires `depth` operands with a list on
+/// top. The built quotation would push the head as data, so the head may
+/// stay where it is. A symbol head is unquoted in place, as the built
+/// quotation's push would leave it. Any other stack shape runs the words as
+/// written, which reports `cons`'s own type error.
 fn consShape(fiber: *Fiber, depth: usize) bool {
     if (fiber.available() < depth) return false;
     const stack = fiber.stack.items;
@@ -489,9 +500,10 @@ fn consShape(fiber: *Fiber, depth: usize) bool {
     return true;
 }
 
-/// Whether `list grade at` gathers the list through its own grade: the two
-/// operands are one list, as `dup` leaves them. Anything else, including an
-/// equal list that is a different value, runs the words as written.
+/// Whether `list grade at` gathers the list through its own grade. That
+/// requires the two operands to be one list, as `dup` leaves them. Anything
+/// else, including an equal list that is a different value, runs the words
+/// as written.
 fn sameListShape(fiber: *Fiber) bool {
     if (fiber.available() < 2) return false;
     const stack = fiber.stack.items;
@@ -500,7 +512,8 @@ fn sameListShape(fiber: *Fiber) bool {
     return top == .list and below == .list and top.list == below.list;
 }
 
-/// Counts a recognition in the instrumented build; nothing otherwise.
+/// Counts a recognition in the instrumented build, and does nothing
+/// otherwise.
 inline fn countHit(fiber: *Fiber, comptime kind: enum { application, phrase }) void {
     if (comptime machine.root_execution_metrics_enabled) {
         fiber.root_execution_metrics.idiom_hits += 1;
@@ -508,8 +521,8 @@ inline fn countHit(fiber: *Fiber, comptime kind: enum { application, phrase }) v
     }
 }
 
-/// Consumes a matched phrase's following words, whose last one is now the
-/// active word.
+/// Consumes a matched phrase's following words, and makes the last of them
+/// the active word.
 fn commitPhrase(fiber: *Fiber, count: u32, last: intern.TraceWord) void {
     countHit(fiber, .phrase);
     fiber.skipFollowingForms(count);
@@ -525,18 +538,19 @@ fn columnOperation(operation: PhraseOp) numeric.BinaryOp {
     };
 }
 
-/// Whether `list mask where at` can run as one pass over the list: see
-/// `kernel_sequence.compress`. Anything else runs the words as written.
+/// Whether `list mask where at` can run as one pass over the list (see
+/// `kernel_sequence.compress`). Anything else runs the words as written.
 fn compressShape(fiber: *Fiber) bool {
     if (fiber.available() < 2) return false;
     const stack = fiber.stack.items;
     return sequence.compressCandidate(stack[stack.len - 2], stack[stack.len - 1]);
 }
 
-/// The rows and columns of `list [rows columns] reshape` when its fold over
-/// rows can run on the list itself: a two-axis shape of positive ints whose
-/// volume is the list's length, and a numeric leaf the operation keeps typed.
-/// Anything else runs the words as written.
+/// Returns the rows and columns of `list [rows columns] reshape` when its
+/// fold over rows can run on the list itself. That requires a two-axis shape
+/// of positive ints whose product is the list's length, and a numeric leaf
+/// that the operation keeps typed. Otherwise returns null, and the words run
+/// as written.
 fn columnFoldShape(fiber: *Fiber, operation: PhraseOp) ?struct { rows: usize, columns: usize } {
     if (fiber.available() < 2) return null;
     const stack = fiber.stack.items;
@@ -561,8 +575,8 @@ const Recognized = union(enum) {
     program: *const CandidateProgram,
 };
 
-/// Every recognized application starts here: it counts the hit and reports
-/// a fault or a continuing driver at the phrase's active word.
+/// Starts every recognized application. The function counts the hit, and it
+/// reports a fault or a continuing work driver at the phrase's active word.
 inline fn applyRecognized(fiber: *Fiber, phrase: Value, recognized: Recognized, capture: Capture) MachineError!void {
     countHit(fiber, .application);
     const attribution: Attribution = .{
@@ -574,8 +588,8 @@ inline fn applyRecognized(fiber: *Fiber, phrase: Value, recognized: Recognized, 
     });
 }
 
-/// Where a recognized application's fault, or the driver it leaves, is
-/// reported: the source position it ran in place of.
+/// Where a recognized application's fault, or the work driver that it
+/// leaves, is reported: the source position that it ran in place of.
 const Attribution = struct {
     site: ?struct { code: *value.ListHandle, index: u32 } = null,
 
@@ -588,11 +602,11 @@ const Attribution = struct {
     }
 };
 
-/// Matches an offered phrase against the registry entries of its context and
-/// length, records the match in the running finite iteration's plan, then
-/// applies the matched entry or declines. The work is bounded
-/// by the registry's shape and each pattern word is one slot read, so the
-/// whole match runs where the combinator applies.
+/// Matches a submitted phrase against the registry entries of its context
+/// and length, records the match in the running finite iteration's plan, and
+/// then applies the matched entry or falls back. The work is bounded by the
+/// registry's shape, and each pattern word costs one cell read, so the whole
+/// match runs where the combinator applies.
 fn matchCandidate(
     fiber: *Fiber,
     candidate: Candidate,
@@ -612,8 +626,9 @@ fn matchCandidate(
     if (matched == null) if (try recognizeProgram(fiber, candidate)) |program| {
         return applyRecognized(fiber, candidate.phrase, .{ .program = &program }, .{});
     };
-    // The plan keeps the first phrase a position offers in a publication.
-    // Words read under different publications say nothing together.
+    // The plan keeps the first phrase that a position submits in a
+    // publication. Results for words read under different publications
+    // cannot be combined.
     const kept = if (planned) |entry| if (entry.*) |held| held.publication == publication else false else true;
     if (!kept and fiber.currentPublication() == publication) {
         const entry = planned.?;
@@ -632,8 +647,8 @@ fn matchCandidate(
     return applyMatched(fiber, candidate.phrase, matched, capture, fallback);
 }
 
-/// The numeric operations a scalar program may contain, by spelling, each with
-/// the binding its registry entries expect.
+/// The numeric operations that a scalar program may contain, by spelling,
+/// each with the binding that its registry entries expect.
 const program_operations = blk: {
     var found: [unary_count + binary_count]struct { spelling: []const u8, operation: Operation } = undefined;
     var index: usize = 0;
@@ -648,11 +663,12 @@ const program_operations = blk: {
     break :blk found;
 };
 
-/// Every word recognition compares, by interned name: the operations a
-/// scalar program may contain, and each registry entry's operation, pattern,
-/// and following words. Recognition asks whether a form is one of these by
-/// comparing name ids, never spellings. Minted once per Env; the names
-/// themselves live in the process table.
+/// Every word that recognition compares, by interned name: the operations
+/// that a scalar program may contain, and each registry entry's operation,
+/// pattern, and following words. Recognition checks whether a form is one of
+/// these words by comparing name ids, never spellings. The table is created
+/// once per `Env`, and the names themselves are stored in the process's
+/// intern table.
 pub const Names = struct {
     const slot_count = std.math.ceilPowerOfTwoAssert(usize, program_operations.len * 2);
     const Slot = struct { name: u32, operation: Operation };
@@ -668,8 +684,8 @@ pub const Names = struct {
     entries: [registry.len]Entry,
 
     pub fn create() error{OutOfMemory}!Names {
-        // SAFETY: every entry is written below; a pattern or following slot
-        // past its entry's own length is never read.
+        // SAFETY: every entry is written below, and a pattern or following
+        // position past its entry's own length is never read.
         var names: Names = .{ .program = @splat(null), .entries = undefined };
         for (program_operations) |candidate|
             names.insert(try intern.intern(candidate.spelling), candidate.operation);
@@ -704,15 +720,16 @@ pub const Names = struct {
 };
 
 /// Compiles the quotation `code`, applied to `inputs` values, into a scalar
-/// program, or returns null when it is not one: every form must be a numeric
-/// or char constant, a word that only moves values, a numeric operation, a
-/// lowered locals operation, a quotation literal, or a combinator applied to
-/// quotation literals, and the forms must leave exactly one value from their
-/// inputs. The walk reads a quotation a combinator applies where the
-/// combinator stands, so the program holds its operations and no application.
-/// Operations keep the order they would run in, including one whose result is
-/// later popped, so a fault happens where the code's own would and reports
-/// the quotation it was written in.
+/// program, or returns null when the quotation is not one. Every form must be
+/// a numeric or char constant, a word that only moves values, a numeric
+/// operation, a lowered locals operation, a quotation literal, or a
+/// combinator applied to quotation literals. The forms must also leave
+/// exactly one value from their inputs. The walk reads a quotation that a
+/// combinator applies at the combinator's position, so the program holds the
+/// quotation's operations and no application. Operations keep the order in
+/// which they would run, including an operation whose result is later
+/// popped. Therefore a fault happens where the code's own fault would happen,
+/// and it reports the quotation that the operation was written in.
 fn compileProgram(fiber: *Fiber, code: Value, inputs: u8) error{OutOfMemory}!?numeric.ScalarProgram {
     var compiler: ProgramCompiler = .{ .program = .{ .inputs = inputs, .registers = inputs }, .names = fiber.environment.idiomNames() };
     var visited: usize = 0;
@@ -723,18 +740,20 @@ fn compileProgram(fiber: *Fiber, code: Value, inputs: u8) error{OutOfMemory}!?nu
         error.Unread, error.Exhausted => return null,
         error.OutOfMemory => |oom| return oom,
     };
-    // Words read under different publications say nothing together.
+    // Results for words read under different publications cannot be
+    // combined.
     if (fiber.currentPublication() != publication) return null;
-    // A quotation that computes nothing is no faster compiled.
+    // A quotation that computes nothing does not run faster when compiled.
     if (walker.height != 1 or compiler.program.len == 0) return null;
     compiler.program.result = walker.slots[0].payload orelse return null;
     return compiler.program;
 }
 
-/// The reader that compiles: a value is the register that holds it. A
-/// quotation literal has none, and neither has anything a source word
-/// leaves, so only what constants and operations make can reach an
-/// operation or be the result.
+/// The walk reader that compiles a scalar program. The reader records each
+/// value as the register that holds it. A quotation literal has no register,
+/// and neither does any value that a source word leaves. Therefore only the
+/// values that constants and operations create can reach an operation or be
+/// the result.
 const ProgramCompiler = struct {
     const Program = numeric.ScalarProgram;
     pub const Payload = Program.Register;
@@ -804,8 +823,9 @@ const ProgramCompiler = struct {
         return true;
     }
 
-    /// A program holds no call: a word's body is not kept alive by the
-    /// quotation a fault would report.
+    /// Rejects every source word, because a program holds no call. A word's
+    /// body would not be kept alive by the quotation that a fault would
+    /// report.
     pub fn source(
         _: *ProgramCompiler,
         _: *Fiber,
@@ -821,10 +841,11 @@ const CandidateProgram = struct {
     compiled: numeric.ScalarProgram,
 };
 
-/// Offers an unmatched `each`, `zip-with`, `fold`, `fold1`, or `scan`
-/// quotation as a scalar program over the operands it will see. It is
-/// compiled afresh on every call rather than planned: the plan holds a
-/// registry entry, and a program is not one.
+/// Tries to compile an unmatched `each`, `zip-with`, `fold`, `fold1`, or
+/// `scan` quotation into a scalar program over the operands that it will
+/// receive. The program is compiled again on every call rather than stored
+/// in the plan, because the plan holds a registry entry, and a program is
+/// not a registry entry.
 fn recognizeProgram(fiber: *Fiber, candidate: Candidate) error{OutOfMemory}!?CandidateProgram {
     const stack = fiber.stack.items;
     const inputs: u8 = switch (candidate.context) {
@@ -872,8 +893,8 @@ fn startProgram(fiber: *Fiber, program: *const CandidateProgram) MachineError!vo
     }
 }
 
-/// Applies a matched entry when this application's operands admit it, and
-/// declines otherwise.
+/// Applies a matched entry when this application's operands qualify for it,
+/// and falls back otherwise.
 fn applyMatched(fiber: *Fiber, phrase: Value, matched: ?u16, capture: Capture, fallback: machine.IdiomFallback) MachineError!void {
     const index = matched orelse return fallback(fiber);
     const selected = registry[index];
@@ -938,7 +959,8 @@ fn applyEntry(fiber: *Fiber, entry: RegistryEntry, capture: Capture) MachineErro
     };
 }
 
-/// `(cmp) lex-cmp-with`: the comparator is consumed with the lists.
+/// Applies `(cmp) lex-cmp-with`. The comparator is consumed together with
+/// the lists.
 fn applyLexCompare(fiber: *Fiber) MachineError!void {
     popRelease(fiber, 1);
     return order.lexCompare(fiber);
@@ -949,8 +971,9 @@ fn applyUnaryEach(fiber: *Fiber, operation: numeric.UnaryOp) MachineError!void {
     const input = stack[stack.len - 2];
     std.debug.assert(input == .list);
     // Over a numeric leaf, applying the operation to each element and pervading
-    // over the leaf are the same computation, so the recognizer enters the typed
-    // loop rather than driving one cursor and one scheduler turn per element.
+    // over the leaf are the same computation. Therefore the recognizer enters
+    // the typed loop rather than driving one cursor and one scheduler turn per
+    // element.
     if (numeric.typedUnaryCandidate(input)) {
         var quotation = try fiber.popValue();
         defer quotation.deinit();
@@ -976,8 +999,8 @@ fn applyConstantEach(
         defer quotation.deinit();
         var operand = try fiber.popValue();
         defer operand.deinit();
-        // The captured constant is an atom, so it needs no reference of its own:
-        // the typed loop reads it with stride zero.
+        // The captured constant is an atom, so it needs no reference of its own.
+        // The typed loop reads it with stride zero.
         var scalar = heap.OwnedValue.init(fiber.releases, constant);
         heap.retainValue(constant);
         defer scalar.deinit();
@@ -1059,8 +1082,8 @@ const PervadeEachDriver = struct {
         });
     }
 
-    /// Elements run one after another within a step until the budget is spent,
-    /// through one cursor armed in place for each.
+    /// Runs the elements one after another within a step until the work budget
+    /// is spent. One cursor is reset in place for each element.
     pub fn advance(fiber: *Fiber, self: *PervadeEachDriver) MachineError!machine.WorkProgress {
         const work = fiber.workBudget();
         const count = self.results.borrow().capacity();
@@ -1094,7 +1117,7 @@ const PervadeEachDriver = struct {
         };
     }
 
-    /// Arms `cursor` with the operation on the element at `index`.
+    /// Resets `cursor` to apply the operation to the element at `index`.
     fn arm(self: *const PervadeEachDriver, cursor: *numeric.PervadeCursor) void {
         switch (self.mode) {
             .unary => |operation| cursor.rearmUnary(operation, list.atUnchecked(self.left, self.index)),
@@ -1128,7 +1151,8 @@ fn applyLengthEach(fiber: *Fiber) MachineError!void {
 
 const LengthEachDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
-    // The caller's stack owns input and quotation until successful publication.
+    // The caller's stack owns the input and the quotation until the driver
+    // finishes successfully, pops them, and returns its result.
     input: Value,
     writer: heap.Owned(heap.LeafWriter(.leaf_i64)),
     index: usize = 0,
@@ -1161,10 +1185,11 @@ fn applyMatchEach(fiber: *Fiber, constant: Value) MachineError!void {
     });
 }
 
-/// `list width (constant match?) stencil`, admitted by
-/// `kernel_sequence.windowsMatchWidth`: the mask of windows that match the
-/// constant, without building the windows. The constant is borrowed from the
-/// quotation, so it takes a reference of its own before the quotation goes.
+/// Applies `list width (constant match?) stencil` after
+/// `kernel_sequence.windowsMatchWidth` accepts it, and pushes the mask of
+/// windows that match the constant without building the windows. The
+/// constant is borrowed from the quotation, so this function takes its own
+/// reference to the constant before the quotation is released.
 fn applyMatchStencil(fiber: *Fiber, constant: Value) MachineError!void {
     heap.retainValue(constant);
     var constant_owner = heap.OwnedValue.init(fiber.releases, constant);
@@ -1178,9 +1203,10 @@ fn applyMatchStencil(fiber: *Fiber, constant: Value) MachineError!void {
     try sequence.windowsMatch(fiber, &source, &constant_owner, @intCast(width.borrow().int));
 }
 
-/// The recognized `(constant match?) each` family writes its known boolean
-/// result representation directly. Atomic pairs stay in one bounded loop;
-/// structured pairs retain `match?`'s iterative, allocation-fallible cursor.
+/// The work driver for the recognized `(constant match?) each` family. It
+/// writes the boolean results directly into their known representation.
+/// Atomic pairs are compared in one bounded loop, and structured pairs use
+/// `match?`'s iterative cursor, which may fail to allocate.
 const MatchEachDriver = struct {
     input: Value,
     constant: Value,
@@ -1208,8 +1234,8 @@ const MatchEachDriver = struct {
                     self.cursor = null;
                     self.writer.borrowMut().fillRange(self.index, 1, @intFromBool(matches));
                     self.index += 1;
-                    // The comparison drew on the same budget, so the next
-                    // element continues within the turn while it lasts.
+                    // The comparison charged the same work budget, so the next
+                    // element continues within the turn while budget remains.
                     continue;
                 },
             }
@@ -1268,11 +1294,12 @@ fn binaryPrimitive(operation: numeric.BinaryOp) env.PrimitiveImpl {
     };
 }
 
-/// Whether a word can be a pattern word: anything but a local. A plain word
-/// resolves through its own slot wherever it runs, and recognition reads that
-/// same slot, so a word written in another root, as a caller's quotation run
-/// inside a prelude definition is, matches exactly when dispatch would run the
-/// expected binding; a root that shadows the name declines.
+/// Whether a word can be a pattern word, which is true for any word that is
+/// not a local. A plain word resolves through its own cell wherever it runs,
+/// and recognition reads that same cell. Therefore a word written in another
+/// root, such as a word in a caller's quotation that runs inside a prelude
+/// definition, matches exactly when dispatch would run the expected binding.
+/// When that root shadows the name, the word does not match.
 fn plainWord(slot_id: u32) bool {
     return env.wordTarget(slot_id) != .local;
 }

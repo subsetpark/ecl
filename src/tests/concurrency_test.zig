@@ -19,8 +19,8 @@ fn display(runtime: *session.Session) !session.RenderedText {
     return runtime.stackDisplay();
 }
 
-/// Runs a submission that is expected to fail and releases its error, so a test
-/// can observe what the failure left behind.
+/// Runs a submission that is expected to fail and releases its error, so that
+/// a test can check what the failure left behind.
 fn runErr(runtime: *session.Session, source: []const u8) !void {
     switch (try runtime.runUnit("concurrency.ecl", source)) {
         .ok => return error.ExpectedLanguageError,
@@ -87,8 +87,9 @@ test "concurrency: relocating a session handle preserves live runtime links" {
     var original = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .{ .worker_pool = 1 }, .evaluate);
     try runOk(&original, "((1) () while) @spawn `relocated-task set");
 
-    // Session is deliberately a movable handle. The live task, root scope, and
-    // environment must point only into the heap-stable core after this copy.
+    // Session is deliberately a movable handle. After this copy, the live task,
+    // the root task scope, and the environment must hold pointers only into the
+    // part of the Session that stays at a fixed heap address.
     var runtime = original;
     original = undefined;
     defer runtime.deinit();
@@ -176,8 +177,9 @@ test "concurrency: task module cancellation reaches a runnable child" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .{ .worker_pool = 1 }, .evaluate);
     defer runtime.deinit();
-    // Module resolution can yield before cancellation is requested. Keep the
-    // child active so this proves cancellation independently of dispatch order.
+    // Module resolution can yield before cancellation is requested. The child
+    // stays active, so that this case tests cancellation whatever the dispatch
+    // order is.
     try runOk(&runtime, "(((1) () while) @spawn dup task.cancel task.await) @spawn task.await");
     var actual = try display(&runtime);
     defer actual.deinit();
@@ -266,16 +268,18 @@ test "concurrency: transitioning reductions share inputs and remain cancellable"
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // Construct once in the parent; children borrow the same float leaf.
-    // Worker-count gates run this at both one and eight workers.
+    // The parent constructs the input once, and every child uses the same
+    // float list without copying it. The worker-count gates run this case at
+    // both one and eight workers.
     try runOk(&runtime, "131073 range 0.0 * 1.0 + `reduction-input set " ++
         "[0 1 2 3] (pop reduction-input 0 (+) fold reduction-input 0 (+) scan last pair) @each " ++
         "[[131073.0 131073.0] [131073.0 131073.0] [131073.0 131073.0] [131073.0 131073.0]] match?");
     var actual = try display(&runtime);
     try std.testing.expectEqualStrings("1", actual.bytes());
     actual.deinit();
-    // Repeated reductions keep the child alive independently of worker speed;
-    // a peer can finish and the child can then be cancelled and joined.
+    // The child repeats its reductions, so it stays alive whatever the worker
+    // speed is. A peer can finish, and then the child can be cancelled and
+    // joined.
     try runOk(&runtime, "pop ((1) (reduction-input 0 (+) fold pop reduction-input 0 (+) scan pop) while) @spawn " ++
         "(7) @spawn task.await pop dup task.cancel task.await `err at `kind at");
     actual = try display(&runtime);
@@ -288,16 +292,18 @@ test "concurrency: vector reductions own their accumulator across safe points" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // Children share the rows; each owns only its own accumulators. Rows are
-    // longer than one kernel quantum, so a step that has taken over its
-    // accumulator reaches a safe point mid-row.
+    // The children share the rows, and each child owns only its own
+    // accumulators. Each row is longer than one kernel quantum, so a step that
+    // has taken ownership of its accumulator reaches a safe point in the
+    // middle of a row.
     try runOk(&runtime, "3 range (pop 131073 range 0.0 * 1.0 +) each `rows set " ++
         "[0 1 2 3] (pop rows (+) fold1 first) @each [3.0 3.0 3.0 3.0] match?");
     var actual = try display(&runtime);
     try std.testing.expectEqualStrings("1", actual.bytes());
     actual.deinit();
-    // Cancellation can land while a cursor owns the handed-over accumulator;
-    // the testing allocator reports a leaked or doubly released root.
+    // Cancellation can arrive while a cursor owns the accumulator that was
+    // handed to it. If that accumulator were mishandled, the testing allocator
+    // would report a leaked or doubly released value.
     try runOk(&runtime, "pop ((1) (rows (+) fold1 pop) while) @spawn " ++
         "(7) @spawn task.await pop dup task.cancel task.await `err at `kind at");
     actual = try display(&runtime);
@@ -326,11 +332,11 @@ test "concurrency: a large built body and a large re-scope cannot starve a peer 
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .{ .worker_pool = 1 }, .evaluate);
     defer runtime.deinit();
-    // One worker, so the short task can only win if the long one yields. Both
-    // user-sized halves of opening a fiber are in the long task: a 70,000-value
-    // body built for a fresh substack, and a construction body relinked
-    // against a new image. If either ran to completion inside one scheduler
-    // step, the peer could not report first.
+    // There is one worker, so the short task can finish first only if the long
+    // task yields. The long task contains both user-sized parts of opening a
+    // fiber: a 70,000-value body built for a new substack, and a construction
+    // body relinked against a new image. If either part ran to completion
+    // inside one scheduler step, the peer could not report first.
     try runOk(
         &runtime,
         "(70000 range (69999 (pop) times) cat @attempt pop " ++
@@ -348,10 +354,10 @@ test "concurrency: a failing sibling cancels peers mid-construction" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .{ .worker_pool = 1 }, .evaluate);
     defer runtime.deinit();
-    // The leftmost child fails at once; its siblings are each part-way through
-    // building and running a large body. Cancellation has to reach them between slices, so a
-    // construction that only yielded at completion would hang this case rather
-    // than fail it.
+    // The leftmost child fails at once, while each of its siblings is part-way
+    // through building and running a large body. Cancellation must reach the
+    // siblings between slices. Therefore a construction that yielded only when
+    // it completed would make this case hang rather than fail.
     const failure = switch (try runtime.runUnit(
         "concurrency.ecl",
         "[0 1 2 3] ((0 =) (1 0 div) (30000 range (29999 (pop) times) cat @attempt pop 1) if) @each",
@@ -493,9 +499,10 @@ test "concurrency: a task spawned inside @attempt belongs to the enclosing scope
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .{ .worker_pool = 1 }, .evaluate);
     defer runtime.deinit();
-    // `@attempt` is a stack transaction, not a scope: it returns with the task
-    // alive, and the task then completes normally. A cancelled task could never
-    // yield this value, so the assertion is independent of timing.
+    // `@attempt` is a stack transaction, not a task scope. It returns while the
+    // task is still alive, and the task then completes normally. A cancelled
+    // task could never return this value, so the assertion does not depend on
+    // timing.
     try runOk(&runtime, "((20 clock.sleep 7) @spawn) @attempt `ok at first task.await");
     var actual = try display(&runtime);
     defer actual.deinit();
@@ -535,9 +542,10 @@ test "concurrency: a failing root unit cancels no spawned task" {
 
 test "concurrency: tasks see a redefinition at their next dispatch" {
     // Each task's loop body is a quotation applied at run time, so every
-    // dispatch of `v` reads the definition current then, while the root
-    // replaces it. Every sum lies between the all-old and all-new totals, and
-    // no replaced definition is reclaimed while a task can still reach it.
+    // dispatch of `v` reads the definition that is current at that moment,
+    // while the root replaces `v`. Every sum lies between the total with only
+    // old definitions and the total with only new ones, and no replaced
+    // definition is reclaimed while a task can still reach it.
     for ([_]usize{ 1, 8 }) |workers| {
         var heap: test_heap.SessionHeap = .init;
         defer test_heap.retire(&heap);

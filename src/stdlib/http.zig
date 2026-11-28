@@ -1,12 +1,14 @@
-//! The internal `http` module: a client over `std.http.Client`.
+//! The internal `http` module: an HTTP client built on `std.http.Client`.
 //!
-//! This is a builtin-backed module because TLS and sockets are host authority
-//! no ECL program can express and the native SDK deliberately withholds — an
-//! external module gets no allocator, no network, and no state that outlives a
-//! yield. It is not exposed as an SDK capability.
+//! The module is implemented with builtin primitives because TLS and sockets
+//! require host authority. No ECL program can express that authority, and
+//! the native SDK does not provide it on purpose: an external module receives
+//! no allocator, no network access, and no state that lasts across a yield.
+//! The SDK does not expose this client to native extensions.
 //!
-//! Exchanges run under Session-owned controller execution while this driver
-//! prepares and materializes values in bounded scheduler steps.
+//! Each request runs on a controller that the Session owns. Meanwhile, the
+//! driver in this file prepares the request values and builds the response
+//! values in bounded scheduler steps.
 const std = @import("std");
 const service = @import("../http_service.zig");
 const scheduler = @import("../scheduler.zig");
@@ -24,28 +26,31 @@ const MachineError = machine.MachineError;
 
 /// The module's documentation, which `module-doc` reflects.
 pub const doc =
-    \\Requests yield while awaiting network I/O, including under cooperative scheduling and with
-    \\one worker. Each invocation has one total 30-second monotonic deadline, including
-    \\preparation, redirects, transfer, and response construction. Expiry is `` `timeout ``; task
-    \\cancellation remains `` `cancelled ``. Neither returns a partial response.
+    \\A request yields while it waits for network I/O, even under cooperative scheduling with one
+    \\worker. Each call has one 30-second deadline on the monotonic clock, and the deadline covers
+    \\preparation, redirects, transfer, and building the response. When the deadline expires, the
+    \\call raises `` `timeout ``, and when the task is cancelled, the call raises `` `cancelled ``.
+    \\In neither case does it return a partial response.
     \\
-    \\Internal Session configuration defaults to 16 live requests, a 16 KiB target, 16 MiB
-    \\outbound body, 64 MiB encoded and 64 MiB decoded inbound bodies, and 64 KiB / 256
-    \\occurrences of supplied request headers and received response headers. Header byte counts
-    \\include field-line framing; received whitespace counts before normalization and repeated
-    \\fields count before deduplication. Redirect responses share cumulative inbound budgets; body
-    \\limits also apply to chunked and compressed transfers. The response transport holds at most
-    \\64 KiB and backend scratch at most 16 MiB per request. Admission remains reserved until
-    \\response construction and cleanup finish. Exceeding a limit is `` `overflow `` with the
-    \\target URL in error data; allocation failure remains `OutOfMemory`. Configuration is
-    \\internal: there are no new request fields or CLI options.
+    \\The session's internal configuration sets these defaults: 16 live requests; a 16 KiB target
+    \\URL; a 16 MiB outbound body; 64 MiB for the encoded inbound body and 64 MiB for the decoded
+    \\inbound body; and 64 KiB and 256 occurrences for the supplied request headers, and the same
+    \\for the received response headers. Header byte counts include the framing of each field
+    \\line. Received whitespace is counted before it is normalized, and repeated fields are counted
+    \\before duplicates are removed. All responses in a redirect chain count against the same
+    \\inbound limits, and the body limits also apply to chunked and compressed transfers. For each
+    \\request, the response transport holds at most 64 KiB, and the backend uses at most 16 MiB of
+    \\scratch memory. A request keeps its slot until its response has been built and its cleanup
+    \\has finished. A request that exceeds a limit raises `` `overflow `` with the target URL in
+    \\the error data, and an allocation failure raises `OutOfMemory`. The configuration is
+    \\internal, so no request field or command-line option changes it.
 ;
 
 pub const words = [_]env.BuiltinWord{
     .{
         .name = "send",
         .effect = "request -- response",
-        .doc = "Send a complete `http.request` value: string `` `method `` and `` `target `` URL fields are required. Optional fields:\n\n-- `` `headers `` are sent once per value in list order\n-- `` `body `` is sent exactly for POST, PUT, or PATCH.\n-- `` `follow-redirects `` (default 1), when 1, will follow the `Location` of a 3xx response up to three times; otherwise the 3xx is returned. Request `headers` are sent only to the origin the request names: a redirect to another scheme, host, or port drops them, and a redirect from HTTPS to HTTP fails.\n\nReturn `{status int, headers dict, body bytes}`",
+        .doc = "Send a complete `http.request` value, and return `{status int, headers dict, body bytes}`. The string fields `` `method `` and `` `target `` (a URL) are required. The optional fields are:\n\n-- `` `headers ``: each value is sent once, in list order.\n-- `` `body ``: sent exactly as given, and only for POST, PUT, or PATCH.\n-- `` `follow-redirects `` (default 1): when 1, `send` follows the `Location` of a 3xx response up to three times; when 0, it returns the 3xx response.\n\nThe request headers are sent only to the origin that the request names. A redirect to another scheme, host, or port drops them, and a redirect from HTTPS to HTTP fails. A POST, PUT, or PATCH request is never redirected, so its 3xx response is returned.",
         .primitive = send,
     },
 };
@@ -76,8 +81,8 @@ fn send(fiber: *Fiber) MachineError!void {
         .limits = access.limits(),
         .deadline = deadline,
         .allocator = fiber.allocator,
-        // The request driver parses and replaces this placeholder from the
-        // required `method field before it opens the URL.
+        // A placeholder. The request driver parses the required `method field
+        // and replaces this value before it opens the URL.
         .method = .GET,
         .follow_redirects = follow_redirects,
         .request_value = .init(request.take()),
@@ -409,8 +414,9 @@ const RequestDriver = struct {
                 };
             },
             .running => {
-                // Drain before waiting for completion: a full pipe is host
-                // backpressure, never a reason to wait for the producer to join.
+                // The driver drains the pipe before it waits for completion. A
+                // full pipe only makes the host wait, so it is never a reason
+                // to wait for the producer to finish.
                 const chunk = try self.chunks.writable(self.allocator);
                 switch (self.admitted.pipe().read(chunk.bytes[chunk.len..])) {
                     .data => |count| {
@@ -456,8 +462,9 @@ const RequestDriver = struct {
                     self.state = .{ .headers_dictionary_prepare = moved };
                 } else {
                     const fields = headers.exchange.fields.items;
-                    // The total encoded header budget bounds this comparison
-                    // pass even when every occurrence repeats the same name.
+                    // The limit on total encoded header bytes bounds this
+                    // comparison pass, even when every occurrence repeats the
+                    // same name.
                     for (fields[headers.index + 1 ..]) |later| {
                         if (std.ascii.eqlIgnoreCase(fields[headers.index].name, later.name)) {
                             headers.index += 1;
@@ -875,8 +882,10 @@ const RequestDriver = struct {
     }
 };
 
-/// Unknown-length bodies retain fixed chunks until one exact-size, polled
-/// materialization. Each removal is one bounded retirement step.
+/// The received body of unknown length, held as a list of fixed-size chunks.
+/// The chunks are kept until the driver copies them, in polled steps, into
+/// one buffer of the exact size. Removing one chunk is one bounded retirement
+/// step.
 const Chunks = struct {
     const Chunk = struct { next: ?*Chunk = null, len: usize = 0, bytes: [16 * 1024]u8 };
     first: ?*Chunk = null,

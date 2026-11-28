@@ -1,8 +1,8 @@
-//! Behavioral tests of word resolution: a word occurrence denotes a scope
-//! and a name fixed where it is written, and reads that scope's current
-//! definition when it is reached. Every case runs through a public Session
-//! and hands it nothing but source strings, so the traceless session heap
-//! serves.
+//! Behavioral tests of word resolution. A word occurrence denotes a place,
+//! which is the root and the name fixed where the word is written. When the
+//! word is reached, it reads the current definition of that place. Every case
+//! runs through a public Session and gives it nothing but source strings, so
+//! the traceless session heap is sufficient.
 const std = @import("std");
 const runtime_fixture = @import("runtime_fixture.zig");
 const session = @import("../session.zig");
@@ -57,8 +57,8 @@ test "word cells: a session definition may refer to a word defined later" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // Each definition is its own unit, so the first is published while the
-    // word its body calls has no definition.
+    // Each definition is its own unit, so the first definition is published
+    // while the word that its body calls has no definition.
     try expectOk(&runtime, "(later 1 +) `early def");
     try expectOk(&runtime, "(2) `later def");
     try expectStack(&runtime, "early", "3");
@@ -77,12 +77,12 @@ test "word cells: an unresolved word in a body fails where it is reached" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{ .output = &output.writer }), .default, .evaluate);
     defer runtime.deinit();
-    // The definitions publish, in the session and in a module.
+    // The definitions are published, in the session and in a module.
     try expectOk(&runtime, "(\"ran\" io.print missing) `f def");
     try expectOk(&runtime, "((\"ran\" io.print missing) `g def) `m @defm");
     try std.testing.expectEqualStrings("", output.written());
-    // The failure is the call's: the forms before the word have run, and the
-    // trace holds the caller's activation.
+    // The call reports the failure: the forms before the word have run, and
+    // the trace holds the caller's activation.
     try expectErrorContains(&runtime, "f", &.{ "kind undefined-word", "word missing", "trace (`missing `f)", "scope session" });
     try std.testing.expectEqualStrings("ran\n", output.written());
     try expectErrorContains(&runtime, "m.g", &.{ "kind undefined-word", "word missing", "trace (`missing `m.g)", "scope module" });
@@ -101,27 +101,29 @@ test "word cells: an import of a missing attribute fails where the word is reach
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{ .output = &output.writer }), .default, .evaluate);
     defer runtime.deinit();
-    // The import publishes a name the module lacks, a private one, and one
-    // of a module that is registered nowhere.
+    // The import publishes a name that the module lacks, a private name, and
+    // a name from a module that is not registered.
     try expectOk(&runtime, "(1 `one set 2 `hidden setp) `m @defm");
     try expectOk(&runtime, "`m (one missing hidden) import `nowhere (lost) import");
     try expectStack(&runtime, "one", "1");
     try expectErrorContains(&runtime, "missing", &.{ "kind undefined-word", "word missing" });
     try expectErrorContains(&runtime, "hidden", &.{ "kind undefined-word", "word hidden" });
     try expectErrorContains(&runtime, "lost", &.{ "kind undefined-word", "word lost" });
-    // In a module too: the body registers, and the failure is the call's.
+    // The same holds in a module: the body registers, and the call reports
+    // the failure.
     try expectOk(&runtime, "(`m (missing) importp (\"ran\" io.print missing) `f def) `user @defm");
     try std.testing.expectEqualStrings("", output.written());
     try expectErrorContains(&runtime, "user.f", &.{ "kind undefined-word", "word missing", "trace (`missing `user.f)" });
     try std.testing.expectEqualStrings("ran\n", output.written());
-    // The name follows its module: a registration that adds the attribute
-    // gives the imported word a definition.
+    // The alias follows its module: a registration that adds the name gives
+    // the imported word a definition.
     try expectOk(&runtime, "(1 `one set 3 `missing set) `m @defm");
     try expectStack(&runtime, "missing", "3");
 }
 
 test "word cells: two modules may import from each other" {
-    // Each order of first use loads the pair from the other end.
+    // The two orders of first use load the pair starting from opposite
+    // modules.
     for ([_][2][]const u8{ .{ "left.total right.total", "11 111" }, .{ "right.total left.total", "111 11" } }) |order| {
         var inputs = try runtime_fixture.Fixture.init();
         defer inputs.deinit();
@@ -152,12 +154,13 @@ test "word cells: a reload reaches a plain word of the module that has already r
     // calls `step` again.
     try expectOk(&runtime, "((1) `step def (|q| step q apply step) `run def) `looper @defm");
     try expectStack(&runtime, "() looper.run", "1 1");
-    // The quotation reloads the module while `run` is running: the second
-    // call reads the module as registered then. The reload drops `run`
-    // itself, which the activation running it outlives.
+    // The quotation reloads the module while `run` is running, so the second
+    // call reads the module as it is registered at that time. The reload
+    // removes `run` itself, but the activation that is running `run` stays
+    // alive.
     try expectStack(&runtime, "(((2) `step def) `looper @defm) looper.run", "1 2");
-    // A word of the module that loops calling a helper reaches each
-    // registration made between its calls.
+    // A module word that calls a helper in a loop reaches each registration
+    // made between its calls.
     try expectOk(&runtime, "((10 +) `bump def ((apply 1 bump) each) `sweep def) `looper @defm");
     try expectStack(
         &runtime,
@@ -173,14 +176,14 @@ test "word cells: a quotation that escaped a module resolves in the module's cur
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // The session has no `secret`, and the module's is private: only the
-    // quotation's own root reaches it.
+    // The session has no `secret`, and the module's `secret` is private. Only
+    // a word written in the module's root reaches it.
     try expectOk(&runtime, "((1) `secret defp ((secret)) `handle def) `vault @defm vault.handle `held set");
     try expectStack(&runtime, "held apply", "1");
     try expectOk(&runtime, "((2) `secret defp) `vault @defm");
     try expectStack(&runtime, "held apply", "2");
-    // A symbol the module's code builds at run time is written in the module
-    // too, so it follows the module the same way.
+    // A symbol that the module's code builds at run time is also linked to the
+    // module, so it follows the module in the same way.
     try expectOk(&runtime, "((3) `secret defp (\"secret\" intern) `spell def) `vault @defm vault.spell `built set");
     try expectStack(&runtime, "built execute", "3");
     try expectOk(&runtime, "((4) `secret defp) `vault @defm");
@@ -194,10 +197,11 @@ test "word cells: reloading a module under running tasks keeps live memory bound
         defer runtime_inputs.deinit();
         var runtime = try session.Session.init(counting.allocator(), &.{}, runtime_inputs.inputs(.{}), .{ .worker_pool = 2 }, .evaluate);
         defer runtime.deinit();
-        // Two tasks loop on a module's words for as long as the root reloads
-        // the module, so every reload replaces code that is running. Each
-        // batch is one root fiber and two tasks, which end before it does:
-        // the batches differ only in how many reloads they make.
+        // Two tasks loop on a module's words for as long as the root fiber
+        // reloads the module, so every reload replaces code that is running.
+        // Each batch is one root fiber and two tasks, which end before the
+        // root fiber does. The batches differ only in how many reloads they
+        // make.
         const reload = "((1) `step def ((step) () while) `forever def) `looped @defm";
         const tasks = "(looped.forever) @spawn (looped.forever) @spawn ";
         const stop = " dup task.cancel task.await pop dup task.cancel task.await pop";
@@ -205,11 +209,12 @@ test "word cells: reloading a module under running tasks keeps live memory bound
         const large = tasks ++ "[1] 256 take (pop " ++ reload ++ ") for" ++ stop;
         try expectOk(&runtime, reload);
         // The larger batch has more replaced code alive at once, and storage
-        // sized by that peak stays: warm with it.
+        // sized for that peak is not freed. Therefore the test warms up with
+        // the larger batch.
         try expectStack(&runtime, large, "");
-        // Storage that grows by doubling may land in either batch; a pair of
-        // rounds keeps the smaller growth of each, and retention per reload
-        // would show in both.
+        // A doubling of storage may happen in either batch. Therefore the test
+        // runs two rounds and keeps the smaller growth of each batch. Memory
+        // kept per reload would show in both rounds.
         var small_growth: usize = std.math.maxInt(usize);
         var large_growth: usize = std.math.maxInt(usize);
         for (0..2) |_| {
@@ -221,10 +226,11 @@ test "word cells: reloading a module under running tasks keeps live memory bound
             small_growth = @min(small_growth, after_small -| before_small);
             large_growth = @min(large_growth, after_large -| after_small);
         }
-        // How far reclamation lags behind the tasks sets the peak of live
-        // code lists, and the span archive's index grows one leaf at a time
-        // with that peak, in whichever batch reaches it. One leaf is allowed;
-        // retention per reload over 240 more reloads would exceed it.
+        // How far reclamation lags behind the tasks sets the peak number of
+        // live code lists. The span archive's index grows one leaf at a time
+        // with that peak, in whichever batch reaches it. The bound allows one
+        // leaf, and memory kept per reload over 240 more reloads would exceed
+        // it.
         std.testing.expect(large_growth <= small_growth + 16384) catch |err| {
             std.debug.print("module reload under tasks: small_growth={d} large_growth={d}\n", .{ small_growth, large_growth });
             return err;
@@ -241,13 +247,13 @@ test "word cells: a reload reaches a dotted name that has already run" {
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
     try expectOk(&runtime, "((1) `value def) `dotted @defm");
-    // One session word reaches the module by a dotted name on both sides of
-    // its caller's quotation.
+    // One session word reaches the module through a dotted name, both before
+    // and after it applies its caller's quotation.
     try expectOk(&runtime, "(|q| dotted.value q apply dotted.value) `around def");
     try expectStack(&runtime, "() around", "1 1");
     try expectStack(&runtime, "(((2) `value def) `dotted @defm) around", "1 2");
     try expectStack(&runtime, "() around", "2 2");
-    // One occurrence, reached again after each registration made between
+    // One word occurrence, reached again after each registration made between
     // its runs.
     try expectStack(
         &runtime,
@@ -261,7 +267,7 @@ test "word cells: a reload reaches a dotted name that has already run" {
         "[() (((5) `value def) `dotted @defm) (((6) `value def) `dotted @defm)] (apply value) each",
         "[4 5 6]",
     );
-    // A registration that drops the word leaves nothing to run.
+    // After a registration that removes the word, there is nothing to run.
     try expectOk(&runtime, "(dotted.value) `again def again pop");
     try expectOk(&runtime, "((7) `other def) `dotted @defm");
     try expectErrorContains(&runtime, "again", &.{ "kind undefined-word", "word dotted.value" });
@@ -281,7 +287,7 @@ test "word cells: a definition replacing an import reaches a word that has alrea
     // two uses of the name.
     try expectStack(&runtime, "((7) `answer def) around", "1 7");
     try expectStack(&runtime, "() around", "7 7");
-    // And an import replacing the definition reaches it the same way.
+    // An import that replaces the definition is reached in the same way.
     try expectStack(&runtime, "(`answers (answer) import) around", "7 1");
     try expectStack(&runtime, "((8) `answer def) around ((9) `answer def) around", "1 8 8 9");
 }
@@ -300,8 +306,8 @@ test "word cells: a session definition shadowing core reaches session code that 
     try expectStack(&runtime, "() around", "-1 -1");
     try expectStack(&runtime, "((pop 9) `neg def) around", "-1 9");
     try expectStack(&runtime, "() around 1 neg 1 core.neg", "9 9 9 -1");
-    // Code written in a module keeps core's word: the session's name is not
-    // in its chain.
+    // Code written in a module keeps core's word, because a word written in
+    // the module never resolves to a session definition.
     try expectOk(&runtime, "((1 neg) `negated def) `plain @defm");
     try expectStack(&runtime, "plain.negated ((pop 8) `neg def) around plain.negated", "-1 9 8 -1");
 }
@@ -315,16 +321,16 @@ test "word cells: a reload that adds a name shadows the core word its module's c
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(backing.allocator(), &.{}, runtime_inputs.inputs(.{ .output = &output.writer }), .default, .evaluate);
     defer runtime.deinit();
-    // `run` reaches core's `neg`: its module defines none.
+    // `run` reaches core's `neg`, because its module defines no `neg`.
     try expectOk(&runtime, "((|q| 1 neg q apply 1 neg) `run def) `shadowing @defm");
     try expectStack(&runtime, "() shadowing.run", "-1 -1");
-    // The reload gives the module a `neg` while `run` is running, and drops
-    // `run` itself, which the activation running it outlives.
+    // The reload gives the module a `neg` while `run` is running, and removes
+    // `run` itself. The activation that is running `run` stays alive.
     try expectStack(&runtime, "(((pop 9) `neg def) `shadowing @defm) shadowing.run", "-1 9");
-    // A reload that drops the name again uncovers core's word.
+    // A reload that removes the name again makes core's word visible again.
     try expectOk(&runtime, "((pop 9) `neg def (|q| 1 neg q apply 1 neg) `run def) `shadowing @defm");
     try expectStack(&runtime, "(((|q| 1 neg) `run def) `shadowing @defm) shadowing.run", "9 -1");
-    // The session's own `neg` was core's throughout.
+    // The session's own `neg` resolved to core's word throughout.
     try expectStack(&runtime, "1 neg", "-1");
 }
 
@@ -335,21 +341,23 @@ test "word cells: redefinition under running tasks keeps live memory bounded" {
         defer runtime_inputs.deinit();
         var runtime = try session.Session.init(counting.allocator(), &.{}, runtime_inputs.inputs(.{}), .{ .worker_pool = 2 }, .evaluate);
         defer runtime.deinit();
-        // Two tasks loop on a session word for as long as the root redefines
-        // it, so every definition replaces one that running code has read.
-        // Each batch is one root fiber and two tasks, which end before it
-        // does: the batches differ only in how many definitions they make.
+        // Two tasks loop on a session word for as long as the root fiber
+        // redefines it, so every definition replaces one that running code has
+        // read. Each batch is one root fiber and two tasks, which end before
+        // the root fiber does. The batches differ only in how many definitions
+        // they make.
         const tasks = "((step) () while) @spawn ((step) () while) @spawn ";
         const stop = " dup task.cancel task.await pop dup task.cancel task.await pop";
         const small = tasks ++ "[1] 16 take (pop (1) `step def) for" ++ stop;
         const large = tasks ++ "[1] 256 take (pop (1) `step def) for" ++ stop;
         try expectOk(&runtime, "(1) `step def");
         // The larger batch has more replaced definitions alive at once, and
-        // storage sized by that peak stays: warm with it.
+        // storage sized for that peak is not freed. Therefore the test warms
+        // up with the larger batch.
         try expectStack(&runtime, large, "");
-        // Storage that grows by doubling may land in either batch; a pair of
-        // rounds keeps the smaller growth of each, and retention per
-        // definition would show in both.
+        // A doubling of storage may happen in either batch. Therefore the test
+        // runs two rounds and keeps the smaller growth of each batch. Memory
+        // kept per definition would show in both rounds.
         var small_growth: usize = std.math.maxInt(usize);
         var large_growth: usize = std.math.maxInt(usize);
         for (0..2) |_| {

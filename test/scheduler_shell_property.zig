@@ -6,16 +6,18 @@ const cli = @import("cli_test_support.zig");
 
 const allocator = std.testing.allocator;
 const scenario_timeout_seconds: u64 = switch (build_options.optimize) {
-    // The installed Debug binary uses the tracing DebugAllocator. Its
-    // allocator-heavy task-tree teardown can exceed the release liveness
-    // deadline without being stuck, especially after many subprocess cases.
+    // The installed Debug binary uses the tracing DebugAllocator. With that
+    // allocator, the teardown of a task tree allocates heavily, so it can take
+    // longer than the release liveness deadline without being stuck. This is
+    // most likely after many subprocess cases.
     .debug => 30,
     .safe, .fast, .small => 5,
 };
 const cancel_tree_width: usize = switch (build_options.optimize) {
-    // At eight workers the tracing DebugAllocator serializes every child
-    // allocation and release on one mutex. Sixty-four children still exercise
-    // the real cancellation tree while the release gates retain the full load.
+    // At eight workers, the tracing DebugAllocator serializes every child's
+    // allocations and releases on one mutex. Sixty-four children still exercise
+    // the real cancellation tree, and the release builds still run the full
+    // width.
     .debug => 64,
     .safe, .fast, .small => 300,
 };
@@ -92,15 +94,19 @@ fn runShellScenario(encoded: u16) !void {
 
     switch (scenario.operation) {
         .kernel_fairness, .result_fairness, .raise_fairness, .infra_fairness => {
-            // Load the observer before spawning finite competitors. A cold
-            // qualified lookup can park the parent while both children finish;
-            // await-any then correctly chooses the lowest terminal index,
-            // which says nothing about cooperative fairness. The spawns then
-            // run inside a task: with one worker, that task holds the worker
-            // until it parks in await-any, so no competitor can start before
-            // the short task exists. Spawned from the root thread instead, an
-            // OS preemption between two spawns let the long competitor finish
-            // first, and the one-worker assertion failed under load.
+            // The source imports `await-any` before it spawns the finite
+            // competitors. Otherwise the first qualified lookup of the word,
+            // which is not yet loaded, can park the parent while both
+            // children finish. await-any then correctly chooses the lowest
+            // finished index, and that result says nothing about cooperative
+            // fairness.
+            //
+            // The spawns also run inside a task. With one worker, that task
+            // holds the worker until it parks in await-any, so no competitor
+            // can start before the short task exists. If the root thread
+            // spawned the competitors instead, an OS preemption between the
+            // two spawns could let the long competitor finish first, and the
+            // one-worker assertion would fail under load.
             try source_buffer.writer.writeAll("`task (await-any) import ");
         },
         else => {},
@@ -249,9 +255,10 @@ fn runShellScenario(encoded: u16) !void {
         .timeout = .{
             .duration = .{
                 .clock = .awake,
-                // Release builds retain the strict deadlock detector. Debug's
-                // separate budget is selected above rather than weakening the
-                // production liveness contract.
+                // Release builds keep the strict deadline as a deadlock
+                // detector. Debug builds get a separate, longer deadline, which
+                // is selected above, so that the release liveness contract is
+                // not weakened.
                 .raw = .fromSeconds(scenario_timeout_seconds),
             },
         },
@@ -269,10 +276,10 @@ fn runShellScenario(encoded: u16) !void {
         else => false,
     };
     if (concurrent_finite_race) {
-        // Both tasks are finite and run on different workers. await-any's
-        // winner is deliberately nondeterministic once either completion can
-        // reach the waiter first; the explicit one-worker cases below retain
-        // the exact cooperative-fairness assertion.
+        // Both tasks are finite, and they run on different workers. Either
+        // completion can reach the waiter first, so the result of await-any is
+        // deliberately nondeterministic. The one-worker cases still make the
+        // exact cooperative-fairness assertion.
         try result.expect(.{
             .exit_code = expected_exit,
             .stderr = "",
@@ -291,9 +298,10 @@ fn runShellScenario(encoded: u16) !void {
 }
 
 test "scheduler shell property: cancellation progresses while children replenish retirement" {
-    // Repeated public CLI runs retain the tracing DebugAllocator coverage.
-    // The root must reach task.cancel while allocating child loops keep the
-    // reclamation queue nonempty, then join the entire tree before exit.
+    // Repeated public CLI runs keep the coverage that the tracing
+    // DebugAllocator provides. The root must reach task.cancel while child
+    // loops that allocate keep the reclamation queue nonempty. Then the root
+    // must join the entire tree before the process exits.
     const operation_count: u16 = @typeInfo(Operation).@"enum".field_names.len;
     for (0..4) |_| {
         for ([_]u16{ 0, 3 }) |worker_index| {
@@ -320,9 +328,10 @@ test "scheduler shell property: generated public waits always quiesce" {
 }
 
 test "scheduler shell property: a cold builtin load finishes within its unit's turn" {
-    // Loading a builtin module is many small bounded steps. They spend the
-    // unit's own quota rather than a scheduler turn each, so on one worker
-    // the loading child finishes before a competitor that needs a few turns.
+    // Loading a builtin module takes many small bounded steps. The steps spend
+    // the unit's own work budget, rather than one scheduler turn each.
+    // Therefore, on one worker, the loading child finishes before a competitor
+    // that needs a few turns.
     const source =
         "`task (await-any) import " ++
         "(`json (parse) import 0) @spawn " ++

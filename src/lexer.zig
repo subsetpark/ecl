@@ -1,4 +1,5 @@
-//! UTF-8 cursor, source spans, diagnostics, and whole-token classification.
+//! The lexer's building blocks: a UTF-8 cursor, source spans, diagnostics,
+//! and the classification of whole tokens.
 
 const std = @import("std");
 const poll = @import("poll.zig");
@@ -8,9 +9,9 @@ pub const Span = struct {
     col: u32 = 1,
 };
 
-/// Allocation-free parse diagnostic storage. Messages longer than the fixed
-/// buffer fall back to a stable generic diagnostic rather than allocating on
-/// an error path.
+/// Storage for one parse diagnostic that needs no allocation. When a message is
+/// longer than the fixed buffer, the diagnostic stores a fixed generic message
+/// instead, so that the error path never allocates.
 pub const Diag = struct {
     span: Span = .{},
     message_buffer: [512]u8 = @splat(0),
@@ -56,7 +57,8 @@ pub const Classification = union(enum) {
     out_of_range: NumberKind,
 };
 
-/// The codepoint that starts already-validated UTF-8, and its byte length.
+/// Returns the codepoint at the start of `bytes`, and that codepoint's length
+/// in bytes. `bytes` must already be valid UTF-8.
 pub fn decodeValidated(bytes: []const u8) struct { u21, u3 } {
     const first = bytes[0];
     if (first < 0x80) return .{ first, 1 };
@@ -67,8 +69,9 @@ pub fn decodeValidated(bytes: []const u8) struct { u21, u3 } {
     return .{ codepoint, length };
 }
 
-/// Cursor positions count Unicode scalar values, matching the language's
-/// codepoint semantics. Construct only after `utf8ValidateSlice` succeeds.
+/// A cursor over UTF-8 source that tracks its line and column. Columns count
+/// Unicode scalar values, because the language treats text as codepoints. The
+/// source must already be valid UTF-8 when the cursor is created.
 pub const Cursor = struct {
     source: []const u8,
     index: usize = 0,
@@ -96,9 +99,11 @@ pub const Cursor = struct {
         return decodeValidated(self.source[self.index..])[0];
     }
 
-    /// Advances over at most `limit` bytes of plain string text: ASCII other
-    /// than the quote, the escape, and the newline, so the column moves with
-    /// the index and the line does not. Returns how many bytes it passed.
+    /// Advances over at most `limit` bytes of plain string text, which is ASCII
+    /// other than the double quote, the backslash, and the newline. Because
+    /// these bytes are single-byte codepoints and are not newlines, the column
+    /// advances by the byte count and the line does not change. Returns the
+    /// number of bytes that the cursor advanced.
     pub fn skipStringRun(self: *Cursor, limit: usize) usize {
         const end = @min(self.source.len, self.index + limit);
         var index = self.index;
@@ -131,19 +136,22 @@ pub fn classify(token: []const u8) Classification {
     return poll.drive(Classification, &cursor, .{});
 }
 
-/// The spellings of the slots, the implicit locals; a slot's position is its
-/// index plus one. None is a valid symbol, so no symbol can collide with one.
+/// The spellings of the slots, which are the implicit locals. A slot's position
+/// is its index in this array plus one. None of these spellings is a valid
+/// symbol, so no symbol can have the same spelling as a slot.
 pub const slot_spellings = [_][]const u8{ ".x", ".y", ".z" };
 
-/// A slot's position, 1 through 3, or null when the token is not a slot.
+/// Returns the slot's position, 1 through 3, or null when the token is not a
+/// slot.
 pub fn slotPosition(token: []const u8) ?u2 {
     for (slot_spellings, 1..) |spelling, position|
         if (std.mem.eql(u8, token, spelling)) return @intCast(position);
     return null;
 }
 
-/// The after portion of an effect is either all named slots or exactly this
-/// token, which declares a fixed before row and a variable after row.
+/// The token `...` in a stack effect. The after part of a stack effect either
+/// lists only named items or consists of exactly this token. This token
+/// declares a fixed before row and a variable after row.
 pub const row_token = "...";
 
 pub fn validSymbolSegment(token: []const u8) bool {
@@ -151,9 +159,10 @@ pub fn validSymbolSegment(token: []const u8) bool {
     return poll.drive(bool, &cursor, .{});
 }
 
-/// Whether a spelling reads back as the same symbol when printed bare. A
-/// spelling that would lex as a number, a display marker, or anything but
-/// one bare symbol token must print delimited as `'...'`.
+/// Whether a spelling, printed without delimiters, reads back as the same
+/// symbol. A spelling that would lex as a number, as a display marker, or as
+/// anything other than one bare symbol token must be printed delimited, as
+/// `'...'`.
 pub fn spellingReadsBare(spelling: []const u8) bool {
     var cursor = SymbolCursor.initSource(spelling);
     if (!poll.drive(bool, &cursor, .{})) return false;
@@ -164,11 +173,15 @@ pub fn spellingReadsBare(spelling: []const u8) bool {
 
 pub const SymbolProgress = poll.Progress(bool);
 
-/// The two symbol grammars. A *spelling* is the name itself: segments joined
-/// by `.`, each nonempty, free of `'` and control characters, and otherwise
-/// unrestricted. *Source* is how a token spells one: a bare segment uses the
-/// scalar symbol class, and a segment may instead be delimited as `'...'`,
-/// inside which only `'`, `.`, and control characters keep a meaning.
+/// The two symbol grammars.
+///
+/// - A *spelling* is the name itself. It consists of segments joined by `.`.
+///   Each segment is nonempty and contains no `'` and no control characters,
+///   and it is otherwise unrestricted.
+/// - *Source* is the way a token writes a spelling. A bare segment contains
+///   only codepoints of the scalar symbol class. Alternatively, a segment may
+///   be delimited as `'...'`. Inside the delimiters, only `'`, `.`, and
+///   control characters have a special meaning.
 pub const SymbolGrammar = enum { spelling, source };
 
 pub const SymbolCursor = struct {
@@ -178,7 +191,8 @@ pub const SymbolCursor = struct {
     index: usize = 0,
     segment_len: usize = 0,
     delimited: bool = false,
-    /// A delimiting `'` just closed a segment; only `.` or the end may follow.
+    /// Whether a delimiting `'` has just closed a segment. When it has, only
+    /// `.` or the end of the token may follow.
     closed: bool = false,
 
     pub fn init(token: []const u8) SymbolCursor {
@@ -190,14 +204,17 @@ pub const SymbolCursor = struct {
     pub fn initSegment(token: []const u8) SymbolCursor {
         return .{ .token = token, .grammar = .source, .allow_dots = false };
     }
-    /// One segment of a spelling: what a binding name may be.
+    /// Creates a cursor that accepts one segment of a spelling, which is the
+    /// form that a binding name must have.
     pub fn initSpellingSegment(token: []const u8) SymbolCursor {
         return .{ .token = token, .grammar = .spelling, .allow_dots = false };
     }
     pub fn advance(self: *SymbolCursor) SymbolProgress {
-        // The one dotted name the language spells for itself: the anonymous
-        // after row of a stack effect. It lexes as an ordinary symbol so an
-        // annotation needs no reader mode, and is reserved as a binding name.
+        // `...` is the only dotted name that the language itself defines: it
+        // denotes the anonymous after row of a stack effect. It lexes as an
+        // ordinary symbol, so an annotation needs no special reader mode. It
+        // is rejected as a single segment, which reserves it from use as a
+        // binding name.
         if (std.mem.eql(u8, self.token, row_token)) return .{ .complete = self.allow_dots };
         if (self.index == self.token.len) return .{ .complete = !self.delimited and self.segment_len != 0 };
         const byte = self.token[self.index];
@@ -266,8 +283,9 @@ pub const ClassifyCursor = struct {
     exponent_sign_seen: bool = false,
     exponent_negative: bool = false,
     explicit_exponent: i128 = 0,
-    // Binary64 rounding needs at most 768 significant decimal digits, plus
-    // whether any discarded digit is nonzero (also the std parser's bound).
+    // Correct binary64 rounding needs at most 768 significant decimal digits,
+    // plus a flag that records whether any discarded digit is nonzero. The
+    // standard library's float parser uses the same bound.
     significand: [768]u8,
     significand_digits: usize = 0,
     total_significant: usize = 0,
@@ -286,8 +304,9 @@ pub const ClassifyCursor = struct {
             .unsigned = if (hex) unsigned[2..] else unsigned,
             .negative = negative,
             .hex = hex,
-            // SAFETY: only the prefix counted by significand_digits is read;
-            // advance initializes each byte before extending that prefix.
+            // SAFETY: code reads only the prefix whose length is
+            // significand_digits, and advance writes each byte before it
+            // extends that prefix.
             .significand = undefined,
         };
     }
@@ -311,8 +330,9 @@ pub const ClassifyCursor = struct {
         const omitted = self.total_significant - self.significand_digits;
         var exponent = (if (self.exponent_negative) -self.explicit_exponent else self.explicit_exponent) -
             @as(i128, @intCast(self.mantissa_after)) + @as(i128, @intCast(omitted));
-        // Parse only bounded scratch, never the original user-sized token.
-        // Reserve a sign, a sticky digit, 'e', and a signed i128 exponent.
+        // The float parser reads only this bounded buffer, never the original
+        // token, whose size the user controls. The buffer reserves room for a
+        // sign, a sticky digit, 'e', and a signed i128 exponent.
         var buffer: [768 + 43]u8 = undefined;
         var index: usize = 0;
         if (self.negative) {
@@ -379,9 +399,10 @@ pub const ClassifyCursor = struct {
             }
             if (self.exponent_seen) {
                 self.exponent_digits += 1;
-                // Beyond this bound no mantissa in this token can cancel the
-                // exponent back into binary64 range. i128 also makes the
-                // accumulation and later usize-sized adjustments overflow-free.
+                // Beyond this bound, no mantissa in this token can bring the
+                // exponent back into the binary64 range. The i128 type also
+                // ensures that the accumulation and the later adjustments by
+                // usize-sized counts cannot overflow.
                 const limit = @as(i128, @intCast(self.token.len)) + 1024;
                 self.explicit_exponent = @min(limit, self.explicit_exponent * 10 + byte - '0');
             } else {
@@ -432,9 +453,10 @@ pub const ScalarClass = enum {
     dispatch,
 };
 
-/// The reader and every validated symbol brand share this scalar grammar.
-/// Token scanning treats dispatch characters specially only at token start;
-/// symbol validation rejects them wherever they occur.
+/// Returns the class of `codepoint` in the scalar grammar. The reader and every
+/// validated name type share this grammar. Token scanning treats dispatch
+/// characters specially only at the start of a token, and symbol validation
+/// rejects them at any position.
 pub fn classifyScalar(codepoint: u21) ScalarClass {
     if (isWhitespace(codepoint)) return .whitespace;
     return switch (codepoint) {

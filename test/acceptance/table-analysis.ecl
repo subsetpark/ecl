@@ -1,6 +1,6 @@
-# DoD-29: CSV text is explicitly converted, derived, filtered, grouped, and
-# aggregated with ordinary ECL quotations. No header or numeric inference
-# happens anywhere: every coercion below is requested by name.
+# CSV text is explicitly converted, derived, filtered, grouped, and aggregated
+# with ordinary ECL quotations. No header or numeric inference happens
+# anywhere: every coercion below is requested by name.
 `table (from-header-rows with-column group-by select) import
 
 `cwd "test/acceptance/sales.csv" fs.read-text csv.parse
@@ -8,7 +8,7 @@ from-header-rows `raw set
 raw io.pp
 raw "amount" at io.pp
 
-# Everything arrives as text; conversion is explicit.
+# Every field is read as text, and conversion is explicit.
 raw "amount" at first type io.pp
 raw {"amount" ((float) each) "quantity" ((int) each)} dict.evolve `sales set
 sales io.pp

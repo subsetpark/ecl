@@ -83,7 +83,7 @@
 `( body module-name -- )` — Construct a module image and register it under `module-name`. The body is run in a new unit.
 
 ### @give
-`( ports quotation -- task )` — Create a new task and evaluate `quotation`. The tasks's stack will be seeded with the contents of `ports`. Every port in `ports` additionally has its ownership transferred to the new task; the port's lifetime is determined by the lifetime of the task that owns it.
+`( ports quotation -- task )` — Create a new task and evaluate `quotation`. The task's stack will be seeded with the contents of `ports`. Every port in `ports` additionally has its ownership transferred to the new task; the port's lifetime is determined by the lifetime of the task that owns it.
 
 #### Examples
 
@@ -129,7 +129,7 @@ wrap (net.local-address `port at 0 >) @give task.await
 `( x y -- bool )` — Evaluate boolean `x` and `y`.
 
 ### any?
-`( list (p: a -- bool) -- bool )` — Return 1 when `q` returns 1 for at least one element of `list`; otherwise return 0.
+`( list (p: a -- bool) -- bool )` — Return 1 when `p` returns 1 for at least one element of `list`; otherwise return 0.
 
 ### apply
 `( quotation -- ... )` — Run `quotation` on the current stack.
@@ -294,10 +294,10 @@ wrap (net.local-address `port at 0 >) @give task.await
 ```
 
 ### def
-`( ... body name -- )` — Bind `name` to `body` in the current scope. Optionally, consume an annotation quotation below the body as binding metadata.
+`( ... body name -- )` — Bind `name` to `body` in the current namespace. Optionally, consume an annotation quotation below the body as binding metadata.
 
 ### defp
-`( ... body name -- )` — Bind `name` to `body` in the current scope. This is only valid in a module body, and prevents the binding from being accessed outside of the module image. Optionally, consume an annotation quotation below the body as binding metadata.
+`( ... body name -- )` — Bind `name` to `body` in the current namespace. This is only valid in a module body, and prevents the binding from being accessed outside of the module image. Optionally, consume an annotation quotation below the body as binding metadata.
 
 ### del
 `( collection selector -- collection )` — Remove the element at `selector` inside of `collection`. When `collection` is a list, selector behaviour is pervasive; when `collection` is a dict, `selector` is treated as a whole-value key.
@@ -306,7 +306,7 @@ wrap (net.local-address `port at 0 >) @give task.await
 `( x (q: ... -- ...) -- ... x )` — Run a quotation beneath a protected top stack value: evaluate `q` with `x` removed, then push `x` on top of its results.
 
 ### dip-n
-`( ... (q: ... -- ...) n -- ... )` — Run a quotation beneath the top `n` stack values: evaluate `q` with them removed, then they push them back in their original order after its results.
+`( ... (q: ... -- ...) n -- ... )` — Run a quotation beneath the top `n` stack values: evaluate `q` with them removed, then push them back in their original order after its results.
 
 ### dip2
 `( x y (q: ... -- ...) -- ... x y )` — Run `q` beneath `x y`, then push `x y` back in their original order after its results.
@@ -494,10 +494,10 @@ wrap (net.local-address `port at 0 >) @give task.await
 `( bool then else -- ... )` — Run `then` when the condition is 1, `else` when it is 0.
 
 ### import
-`( module-name bindings -- )` — For each value in `bindings`, create a public alias in the current scope from <value> to <module-name>.<value>.
+`( module-name bindings -- )` — For each value in `bindings`, create a public alias in the current namespace from <value> to <module-name>.<value>.
 
 ### importp
-`( module-name q -- )` — For each value in `bindings`, create a private alias in the current scope from <value> to <module-name>.<value>.
+`( module-name q -- )` — For each value in `bindings`, create a private alias in the current namespace from <value> to <module-name>.<value>.
 
 ### in?
 `( needle haystack -- bool )` — Return 1 if `needle` is in `haystack`. A list haystack pervades over `needle`; a dict haystack takes `needle` as one whole key.
@@ -798,7 +798,7 @@ Copy the operand stack into a bottom-to-top list while leaving every original va
 ```
 
 ### test
-`( ... body name -- )` — Create a test binding of `name` to `body` in module scope. The binding is only visible when run in a test session. A test descriptor for the program will be returned when `tests` is run inside the test session.
+`( ... body name -- )` — Create a test binding of `name` to `body` in the module's namespace. The binding is only visible when run in a test session. A test descriptor for the program will be returned when `tests` is run inside the test session.
 
 ### tests
 `( -- descriptors )` — When in a test session, return a list of test descriptors for every test defined by all currently-registered modules, sorted by (module, test name). Each dictionary contains symbol fields `` `module `` and `` `name `` plus optional declared `` `effect `` and `` `doc ``.
@@ -947,7 +947,7 @@ applications of `q`, until the result matches
 `( list (q: acc a -- acc) -- list )` — Fold `q` over `list`, using the first element of `list` as the accumulator and returning a list of each successive accumulator value.
 
 ### set
-`( ... value name -- )` — Bind `name` to `value` in the current scope. Accepts an optional annotation below `value` as metadata on the binding.
+`( ... value name -- )` — Bind `name` to `value` in the current namespace. Accepts an optional annotation below `value` as metadata on the binding.
 
 ### setp
 `( ... value name -- )` — Inside of a module, bind `name` to `value` only within that module.
@@ -975,7 +975,7 @@ applications of `q`, until the result matches
 ### case
 `( x clauses -- ... )` — Given a flat list of `case q` clauses, apply the first `q` whose `case` matches `x`.
 
-`clause` should be shaped:
+`clauses` should be shaped:
 
 ```
    [case1 q1
@@ -1066,18 +1066,18 @@ Turn the current task into an agent whose state is the current stack, then serve
 
 ## clock
 
-Scheduler-backed time. `now`, `elapsed`, and `sleep` read the one monotonic clock the Session's scheduler owns, so a program's instants, its sleeps, and every `task.await-for` deadline agree on the current time. `unix` reads the process realtime clock, which is always available to CLI programs.
+Time from the scheduler's clock. `now`, `elapsed`, and `sleep` read the single monotonic clock that the session's scheduler owns, so a program's instants, its sleeps, and every `task.await-for` deadline agree on the current time. `unix` reads the process realtime clock, which is always available to command-line programs.
 
-Every quantity is a whole number of milliseconds. A monotonic instant is the one-key dictionary `{monotonic ms}` counting from Session construction; a wall timestamp is `{unix ms}` counting from 1970-01-01T00:00:00Z. The tag is the clock domain: an instant handed to a `time` word, or a timestamp handed to `elapsed`, is `` `type ``. Monotonic instants are not portable across Sessions and carry no date; wall time may jump and is not suitable for scheduling.
+Every quantity is a whole number of milliseconds. A monotonic instant is the one-key dictionary `{monotonic ms}`, counted from the start of the session. A wall timestamp is `{unix ms}`, counted from 1970-01-01T00:00:00Z. The key identifies the clock, so an instant passed to a `time` word, or a timestamp passed to `elapsed`, raises `` `type ``. A monotonic instant has no meaning in another session and has no date. Wall time may jump, so it is not suitable for scheduling.
 
 ### elapsed
-`( instant -- milliseconds )` — Monotonic milliseconds from an instant produced by `now` to the present. Anything but `{monotonic int}` is `` `type ``.
+`( instant -- milliseconds )` — Return the monotonic milliseconds from an instant that `now` produced to the present. Any value other than `{monotonic int}` raises `` `type ``.
 
 ### now
-`( -- instant )` — Read the monotonic clock as `{monotonic ms}`. Successive reads never decrease. The first read of a fresh Session is close to `{monotonic 0}`.
+`( -- instant )` — Read the monotonic clock as `{monotonic ms}`. Successive reads never decrease. The first read in a new session returns a value close to `{monotonic 0}`.
 
 ### sleep
-`( milliseconds -- )` — Park the calling unit until the monotonic clock has advanced by a nonnegative int duration, then continue with nothing pushed. The unit holds no worker while parked; runnable work proceeds on a one-worker pool. The deadline is captured once, before any timer state is created, and a duration of `0` is already expired at that point: the unit yields to the scheduler and resumes on its next turn without starting the timer thread. Cancellation before or after registration wakes the unit with `` `cancelled `` and retires its timer entry. A negative duration is `` `domain ``, a non-int is `` `type ``, and a duration whose deadline lies beyond any instant the clock can report is `` `overflow ``; all three fail before anything is registered.
+`( milliseconds -- )` — Park the calling unit until the monotonic clock has advanced by `milliseconds`, a nonnegative integer, and then continue without pushing anything. The unit holds no worker while it is parked, so other runnable work proceeds even on a pool with one worker. The deadline is computed once, before any timer state is created, and a duration of `0` has already expired at that point: the unit yields to the scheduler and resumes on its next turn without starting the timer thread. Cancellation, before or after the timer is registered, wakes the unit with `` `cancelled `` and removes its timer entry. A negative duration raises `` `domain ``, a value that is not an integer raises `` `type ``, and a duration whose deadline lies beyond any instant the clock can report raises `` `overflow ``. All three fail before anything is registered.
 
 #### Examples
 
@@ -1161,7 +1161,7 @@ Operations on the primitive dict type.
 `( candidate declared -- bool )` — Return 1 when a dictionary has exactly the declared keys in any order, 0 otherwise.
 
 ### merge
-`( left right -- dict )` — Merge `left` and `right`. For any key present in both `left` and `right`, `dict` will contain the value in `right`.
+`( left right -- dict )` — Merge `left` and `right`. For a key present in both `left` and `right`, `dict` contains the value from `right`.
 
 #### Examples
 
@@ -1180,7 +1180,7 @@ Operations on the primitive dict type.
 `( dict -- pairs )` — Return the entries of `dict` as a list of `[key value]` pairs, in `dict.keys` order.
 
 ### put
-`( dict key value -- dict )` — Assign `key` to `value` in `dict`.
+`( dict key value -- dict )` — Return `dict` with `key` associated with `value`.
 
 ### reject
 `( dict (p: key value -- bool) -- dict )` — Apply `p` to every entry of `dict` and discard the entries for which it returns 1.
@@ -1247,7 +1247,7 @@ Words for manipulating the conventional `error` dict.
 `( kind -- error )` — Build the error dictionary `{kind kind}` from a kind symbol.
 
 ### valid?
-`( value -- bool )` — Return 1 when a value satisfies the error dictionary schema `raise` enforces: a required symbol `` `kind `` and well-typed optional `` `msg ``, `` `word ``, `` `trace ``, and `` `data `` fields. Extra fields are allowed.
+`( value -- bool )` — Return 1 when a value satisfies the error dictionary schema that `raise` enforces: a required symbol `` `kind `` and well-typed optional `` `msg ``, `` `word ``, `` `trace ``, and `` `data `` fields. Extra fields are allowed.
 
 ### kind-in?
 `( error kinds -- bool )` — Return 1 when `error`'s kind occurs in `kinds`.
@@ -1259,7 +1259,7 @@ Words for manipulating the conventional `error` dict.
 `( error data -- error )` — Validate both dictionaries and return the error with `` `data `` set to `data`.
 
 ### with-message
-`( error message -- error )` — Set the `` ` ``message field on `error` to `message`.
+`( error message -- error )` — Return `error` with its `` `msg `` field set to `message`.
 
 #### Examples
 
@@ -1270,78 +1270,78 @@ Words for manipulating the conventional `error` dict.
 
 ## fs
 
-Filesystem words accept a named `root` symbol or a directory resource and a `path` string. The command line uses `` `cwd `` for the startup working directory. Applications may explicitly open other host directories. All filesystem operations are available on each root, subject to operating-system permissions and runtime limits.
+Filesystem words take a root and a `path` string. The root is a symbol that refers to a filesystem root, or a directory resource. The command line provides `` `cwd `` for the startup working directory, and an application may open other host directories explicitly. Every filesystem operation is available on every root, subject to operating-system permissions and runtime limits.
 
-A path is a UTF-8 slash path in the canonical grammar: `.` denotes the root itself, and every other path is one or more nonempty components separated by exactly one `/`, with no `.`, `..`, or NUL component and no leading, trailing, or repeated separator. Backslash is an ordinary filename character. Paths are never normalized here; normalize with `path.normalize` and accept the result with `path.valid-relative?` first. Words that act on a child entry (`create-*`, `replace-*`, `mkdir`, `rename`, `remove-file`, `remove-dir`) reject `.`.
+A path is a UTF-8 slash path in the canonical grammar. The path `.` denotes the root itself. Every other path is one or more nonempty components separated by exactly one `/`. No component may be `.` or `..` or contain NUL, and a path has no leading, trailing, or repeated separator. Backslash is an ordinary filename character. These words never normalize a path, so normalize it with `path.normalize` and check the result with `path.valid-relative?` first. The words that act on a child entry (`create-*`, `replace-*`, `mkdir`, `rename`, `remove-file`, `remove-dir`) reject `.`.
 
-Resolution is descriptor-relative beneath the root's retained handle. An intermediate symlink is followed only while its target stays within the root; an absolute target, a relative target that would pop above the root, more than 40 followed links, or more than 64 KiB of expanded resolver input is refused. `child-dir`, `open-list`, `open-reader`, `read-bytes`, `read-text`, `stat`, `list`, and the source side of `copy` follow a final link under the same rule; every other word acts on the final entry itself. Containment is never a lexical prefix check.
+A path is resolved relative to the root's open directory handle. An intermediate symlink is followed only while its target stays within the root. Resolution refuses an absolute target, a relative target that would climb above the root, more than 40 followed links, and more than 64 KiB of expanded resolver input. `child-dir`, `open-list`, `open-reader`, `read-bytes`, `read-text`, `stat`, `list`, and the source side of `copy` follow a final link under the same rule, and every other word acts on the final entry itself. Containment is never checked by comparing path prefixes.
 
-Path-taking failures carry a data dictionary with `` `operation `` (the word's own symbol), `` `root `` and `` `path `` (or `` `source-root ``, `` `source-path ``, `` `destination-root ``, and `` `destination-path `` for `copy`), and a closed `` `reason `` symbol: `` `invalid-path ``, `` `unknown-root ``, `` `not-found ``, `` `already-exists ``, `` `not-directory ``, `` `is-directory ``, `` `not-regular ``, `` `not-empty ``, `` `symlink-loop ``, `` `symlink-escape ``, `` `invalid-utf8 ``, `` `limit ``, `` `access-denied ``, `` `read-only ``, `` `no-space ``, `` `busy ``, `` `cross-device ``, `` `unsupported ``, `` `changed ``, or `` `io ``. The kind is `` `type `` for wrong value kinds or byte-list members outside `0..255`, `` `domain `` for malformed paths and unknown roots, `` `overflow `` for a configured limit, `` `cancelled `` for cancellation, and `` `io `` for filesystem state and host failures. Host error names never appear as data.
+A failure of a word that takes a path carries a data dictionary. The dictionary holds `` `operation `` (the word's own symbol); `` `root `` and `` `path `` (or, for `copy`, `` `source-root ``, `` `source-path ``, `` `destination-root ``, and `` `destination-path ``); and a `` `reason `` symbol from this closed list: `` `invalid-path ``, `` `unknown-root ``, `` `not-found ``, `` `already-exists ``, `` `not-directory ``, `` `is-directory ``, `` `not-regular ``, `` `not-empty ``, `` `symlink-loop ``, `` `symlink-escape ``, `` `invalid-utf8 ``, `` `limit ``, `` `access-denied ``, `` `read-only ``, `` `no-space ``, `` `busy ``, `` `cross-device ``, `` `unsupported ``, `` `changed ``, or `` `io ``. The error kind is `` `type `` for a value of the wrong kind or a byte-list element outside `0..255`, `` `domain `` for a malformed path or an unknown root, `` `overflow `` for a configured limit, `` `cancelled `` for cancellation, and `` `io `` for filesystem state and host failures. Host error names never appear in the data.
 
-Reads, writes, and copies are bounded by the transfer limit (1 GiB by default) and advance in 64 KiB quanta; listings are bounded by an entry count (100,000) and aggregate name bytes (64 MiB). A Session runs at most 64 path operations at once; further ones wait, cancellably, in arrival order. Operations on an open writer, cursor, or stage, and a lock's contention, hold no such slot. Mutation stages complete contents in a private sibling entry and publishes with one atomic namespace operation, so failure or cancellation before the commit leaves the destination unchanged. Staged contents are flushed to the device before publication, so a crash after the commit cannot leave an empty file under the final name; directory entry durability, ownership, timestamps, and extended attributes are not promised. Created files use the host's ordinary creation mode under the process umask, a replaced file keeps its permission bits, and a copy carries the source's permission bits under the umask.
+The transfer limit (1 GiB by default) bounds reads, writes, and copies, and they proceed in 64 KiB steps. An entry count (100,000) and the total bytes of the names (64 MiB) bound a listing. A session runs at most 64 path operations at once. Further operations wait in arrival order, and the wait can be cancelled. Operations on an open writer, cursor, or stage, and the wait for a contended lock, do not hold one of those 64 slots. A mutation writes the complete contents into a private sibling entry and then publishes them with one atomic namespace operation, so a failure or cancellation before the commit leaves the destination unchanged. The staged contents are flushed to the device before publication, so a crash after the commit cannot leave an empty file under the final name. The durability of directory entries, ownership, timestamps, and extended attributes are not promised. A created file uses the host's ordinary creation mode under the process umask, a replaced file keeps its permission bits, and a copy receives the source's permission bits under the umask.
 
 ### child-dir
-`( root path -- directory )` — Acquire an independent directory resource beneath an existing root. Resolution, including final symlinks, is confined to that root. The acquired directory becomes the new containment boundary; closing its ordinary parent resource does not close it. Children of a staging resource, including further descendants, close when staging is sealed or closed even after task ownership transfer. `.` acquires the root itself.
+`( root path -- directory )` — Open a directory beneath an existing root as a separate directory resource. Resolution, including a final symlink, is confined to that root. The new directory becomes the containment boundary for paths beneath it. Closing an ordinary parent directory resource does not close the child. However, a child of a stage, and every further descendant, closes when the stage is sealed or closed, even after ownership of the child has been transferred to another task. `.` opens the root itself.
 
 ### commit-dir
-`( stage -- )` — Seal the stage, reject further operations, close its descendant resources, and wait for admitted operations before atomically publishing to the absent destination. Any existing entry causes an `` `io `` failure and is preserved; failure retains the sealed staging resource for joined cleanup with `port.close`. Success joins descriptor closure and keeps the published tree even if the task is subsequently cancelled. Namespace publication is atomic; directory-entry durability across a host crash is not promised.
+`( stage -- )` — Seal the stage: reject further operations on it, close its descendant resources, and wait for the operations already accepted. Then atomically publish the stage at the destination, which must be absent. If any entry exists at the destination, `commit-dir` fails with `` `io `` and leaves that entry unchanged. After a failure, the sealed stage remains, and `port.close` removes it and waits for cleanup. On success, `commit-dir` waits until the descriptors are closed, and the published tree stays in place even if the task is cancelled afterward. The publication is atomic in the namespace, but the durability of directory entries across a host crash is not promised.
 
 ### commit-file
-`( writer -- )` — Stop admission, flush the completed stream, and atomically publish its previously absent destination. Publication is serialized against cancellation. Success joins writer cleanup; failure retains unpublished private state for explicit or scope cleanup. No allocation is required after the publication permit is granted.
+`( writer -- )` — Stop accepting appends, flush the completed stream to the device, and atomically publish it at the destination, which must still be absent. Publication and cancellation do not overlap. On success, `commit-file` waits until the writer's cleanup has finished. On failure, the writer keeps its unpublished staged contents until `port.close` or the end of its task scope cleans them up. After the word has been permitted to publish, it does not need to allocate.
 
 ### copy
-`( source-root source-path destination-root destination-path -- )` — Copy a regular file, following a final source link within its root, into an absent destination entry; the roots may differ. The copy is staged and published atomically without replacing; an existing destination of any kind fails with `` `io `` and reason `` `already-exists ``, a non-regular source fails with `` `io `` and reason `` `not-regular `` or `` `is-directory ``, and the copy keeps the source file's permissions.
+`( source-root source-path destination-root destination-path -- )` — Copy a regular file to a destination entry that does not exist yet. A final link at the source is followed within the source root, and the two roots may differ. The copy is staged and then published atomically, and it never replaces an existing entry. An existing destination of any kind fails with `` `io `` and reason `` `already-exists ``. A source that is not a regular file fails with `` `io `` and reason `` `not-regular `` or `` `is-directory ``. The copy keeps the source file's permissions.
 
 ### create-bytes
-`( root path bytes -- )` — Atomically create an absent regular file holding exact bytes. Members are validated before any external state exists. An existing regular file, directory, symlink (including a dangling one), or other entry fails with `` `io `` and reason `` `already-exists ``; a missing parent fails with `` `io `` and reason `` `not-found ``.
+`( root path bytes -- )` — Atomically create a regular file that contains exactly `bytes`; the file must not exist yet. Every element of `bytes` is validated before anything is created on the filesystem. An existing regular file, directory, symlink (including a dangling one), or other entry fails with `` `io `` and reason `` `already-exists ``; a missing parent fails with `` `io `` and reason `` `not-found ``.
 
 ### create-text
 `( root path string -- )` — Atomically create an absent regular file holding the string as UTF-8, with the same collision contract as `create-bytes`.
 
 ### exists?
-`( root path -- bool )` — Return 1 when the final entry exists and 0 when it is definitely absent, without following a final link: a dangling link is 1. Malformed paths, unknown roots, denial, traversal failures such as a missing or escaping intermediate component, and host failures are errors rather than 0.
+`( root path -- bool )` — Return 1 when the final entry exists, and 0 when it is definitely absent. A final link is not followed, so a dangling link returns 1. A malformed path, an unknown root, denied access, a traversal failure such as a missing or escaping intermediate component, and a host failure raise an error instead of returning 0.
 
 ### list
-`( root path -- entries )` — Follow the path to a directory and return its children as `{name string kind file}`, `{name string kind directory}`, `{name string kind symlink}`, or `{name string kind other}`, classified without following, excluding `.` and `..`, and sorted by Unicode scalar order of `` `name ``. A child name that is not valid UTF-8, an entry that vanishes or cannot be classified, or an exceeded listing limit fails the whole listing; nothing is silently omitted.
+`( root path -- entries )` — Follow the path to a directory, and return its children as `{name string kind file}`, `{name string kind directory}`, `{name string kind symlink}`, or `{name string kind other}` dictionaries. Each child is classified without following it, `.` and `..` are excluded, and the children are sorted by the Unicode scalar order of `` `name ``. A child name that is not valid UTF-8, an entry that vanishes or cannot be classified, or a listing that exceeds a limit fails the whole listing, so no child is ever omitted silently.
 
 ### lock
-`( root path -- lock )` — Acquire an exclusive advisory lock on a regular file, creating an empty file if the path is absent. Existing contents are preserved; final symlinks and non-regular files are rejected. Contention parks the task between attempts and is cancellable. The returned port owns the lock until `port.close` or its owning scope exits. A lock is not a directory resource. The lock file remains after release. Coordinating applications must keep its directory entry in place: replacing or deleting it establishes a different lock identity. Advisory locking coordinates participating applications and does not prevent other filesystem access.
+`( root path -- lock )` — Acquire an exclusive advisory lock on a regular file, and create an empty file if `path` does not exist. Existing contents are kept. A final symlink, or an entry that is not a regular file, is rejected. While another holder has the lock, the task parks between attempts, and the wait can be cancelled. The returned port holds the lock until `port.close`, or until the task scope that owns it exits. A lock is not a directory resource. The lock file remains after the lock is released. Applications that coordinate through the lock must keep its directory entry in place, because replacing or deleting the file creates a different lock. An advisory lock coordinates only the applications that use it, and it does not prevent other access to the file.
 
 ### lstat
 `( root path -- metadata )` — Describe the final entry without following it: `{kind file size n}` for a regular file, `{kind directory}`, `{kind symlink}`, or `{kind other}`. An absent entry fails with `` `io `` and reason `` `not-found ``.
 
 ### mkdir
-`( root path -- )` — Create exactly one absent directory beneath an existing parent. There is no recursive parent creation; an existing entry of any kind fails with `` `io `` and reason `` `already-exists ``.
+`( root path -- )` — Create one directory, which must not exist yet, beneath an existing parent. `mkdir` does not create missing parents. An existing entry of any kind fails with `` `io `` and reason `` `already-exists ``.
 
 ### mkdirs
-`( root path -- )` — Create missing intermediate and final directories. Existing directories are preserved, including contained symlink targets. `.` is a no-op. Every component uses the ordinary confined resolver. Failure or cancellation may leave directories created before that point.
+`( root path -- )` — Create every missing directory on `path`, including the final one. Existing directories are kept, including directories reached through a symlink within the root. `.` does nothing. Every component is resolved by the ordinary confined resolution. After a failure or cancellation, the directories created before that point may remain.
 
 ### next-entry
-`( cursor -- entry )` — Return the next `{name string kind symbol}` dictionary, or `{}` at stable end. Kinds are `` `file ``, `` `directory ``, `` `symlink ``, and `` `other ``; dot entries are omitted and symlinks are described without following them. Names must be UTF-8. Order and visibility of concurrent namespace changes follow the host filesystem; this is not a directory snapshot. Concurrent calls reserve distinct entries, though their results may complete out of order. Each result owns its name independently of subsequent calls or cursor closure. A closed cursor raises `` `io ``. Reading does not materialize the whole directory or apply the aggregate limits of `list`; callers can stop and close at any entry.
+`( cursor -- entry )` — Return the next entry as a `{name string kind symbol}` dictionary, or `{}` after the last entry; every later call also returns `{}`. The kinds are `` `file ``, `` `directory ``, `` `symlink ``, and `` `other ``. The `.` and `..` entries are omitted, and a symlink is described without following it. Names must be valid UTF-8. The host filesystem decides the order of the entries and whether concurrent changes to the directory are visible, because the cursor does not take a snapshot of the directory. Concurrent calls receive distinct entries, although they may complete out of order. Each result keeps its name after later calls and after the cursor closes. A closed cursor raises `` `io ``. The cursor does not load the whole directory, and the total limits of `list` do not apply, so a caller can stop and close the cursor at any entry.
 
 ### open-dir
-`( host-path -- directory )` — Open an absolute host directory path, subject to OS permissions, and return a scope-owned port resource. Host symlinks may be followed while opening this explicit root. Relative paths are rejected. `port.close` closes the resource and joins cleanup; scope exit does the same. A closing directory rejects new operations with `` `io ``. Closure waits for admitted operations to release their independent descriptor leases, then joins backend cleanup.
+`( host-path -- directory )` — Open the directory at an absolute host path, subject to operating-system permissions, and return it as a directory resource that the calling task scope owns. Host symlinks may be followed while this root is opened. A relative path is rejected. `port.close` closes the resource and waits for cleanup, and the exit of the task scope does the same. A directory that is closing rejects new operations with `` `io ``. Closing first waits until the operations already accepted have released the descriptors they hold, and then it waits for the backend's cleanup.
 
 ### open-list
-`( root path -- cursor )` — Open a scope-owned incremental enumeration of a confined directory. The cursor is a port resource, distinct from a directory root. It owns its descriptor until `port.close` or scope exit. An enumeration opened through staging or its descendants also closes when staging seals.
+`( root path -- cursor )` — Open a cursor that enumerates a directory within the root one entry at a time. The calling task scope owns the cursor. The cursor is a port resource, and it is not a directory root. The cursor holds its directory descriptor until `port.close`, or until its task scope exits. A cursor opened through a stage, or through a descendant of a stage, also closes when the stage is sealed.
 
 ### open-reader
-`( root path -- stream )` — Open a regular file, following a final link within the root, as a readable byte endpoint for `stream.read`, `stream.read-line`, `stream.read-all` and the `io` readers, with no size limit: the stream is read a chunk at a time. The calling scope owns the file; `port.close` closes it earlier and joins cleanup, and a read after either is `` `io ``. A directory is `` `is-directory ``; a non-regular object is `` `not-regular ``.
+`( root path -- stream )` — Open a regular file, following a final link within the root, and return it as a readable byte stream for `stream.read`, `stream.read-line`, `stream.read-all`, and the `io` readers. The file has no size limit, because the stream is read one chunk at a time. The calling task scope owns the file. `port.close` closes the file before the task scope ends and waits for cleanup. A read after the file has been closed in either way raises `` `io ``. A directory fails with reason `` `is-directory ``, and an object that is not a regular file fails with reason `` `not-regular ``.
 
 ### open-writer
-`( root path -- writer )` — Open private storage for an absent regular file. The parent must exist and `.` is rejected. A writer is distinct from a directory. It retains root lifetime until joined cleanup. Staging dependencies survive task transfer. Closing an uncommitted writer removes its private contents and publishes no destination.
+`( root path -- writer )` — Open a writer that stages the contents of a regular file at `path`, which must not exist yet. The parent directory must exist, and `.` is rejected. A writer is not a directory resource. The writer keeps its root alive until its cleanup has finished. A writer opened through a stage stays dependent on that stage even after the writer is transferred to another task. Closing a writer that has not been committed removes its staged contents and creates nothing at the destination.
 
 ### publish-bytes
-`( root path bytes -- )` — Atomically publish complete file contents, creating an absent destination or replacing one that exists. An entry observed before staging must be a regular file; a symlink, directory, or other entry is `` `not-regular ``. Use the observed file's permissions, or host defaults on first creation. Publication replaces the final directory entry without following it; concurrent publications each succeed and the last commit wins. An intervening directory causes failure. A failed operation preserves its destination, and cancellation before commit removes staging. Cancellation after commit does not roll back publication. Visibility is atomic; directory-entry durability across a crash is not promised.
+`( root path bytes -- )` — Atomically publish complete file contents: create the destination if it does not exist, or replace it if it does. An entry that exists before staging must be a regular file; a symlink, a directory, or another entry fails with reason `` `not-regular ``. The published file keeps the permissions of the file it replaces, or it uses the host defaults when it is created. Publication replaces the final directory entry without following it. When several publications run concurrently, each one succeeds, and the last commit determines the contents. A directory that appears at the destination in the meantime causes a failure. A failed operation leaves its destination unchanged, and cancellation before the commit removes the staged contents. Cancellation after the commit does not undo the publication. The new contents become visible atomically, but the durability of directory entries across a crash is not promised.
 
 ### publish-text
 `( root path string -- )` — Publish UTF-8 text under the `publish-bytes` contract.
 
 ### read-bytes
-`( root path -- bytes )` — Read one regular file, following a final link within the root, and return its exact bytes as an integer list. The size observed at open is the size read; growth or shrink meanwhile fails with `` `io `` and reason `` `changed ``. A directory fails with `` `io `` and reason `` `is-directory ``; a non-regular object fails with `` `io `` and reason `` `not-regular ``; a file over the transfer limit is `` `overflow ``.
+`( root path -- bytes )` — Read one regular file, following a final link within the root, and return its exact bytes as an integer list. The word reads as many bytes as the file had when it was opened. If the file grows or shrinks during the read, the word fails with `` `io `` and reason `` `changed ``. A directory fails with `` `io `` and reason `` `is-directory ``; an object that is not a regular file fails with `` `io `` and reason `` `not-regular ``; a file larger than the transfer limit raises `` `overflow ``.
 
 ### read-text
-`( root path -- string )` — Read one regular file as `read-bytes` does and decode it as UTF-8. Invalid UTF-8 is `` `io `` with reason `` `invalid-utf8 ``.
+`( root path -- string )` — Read one regular file as `read-bytes` does, and decode it as UTF-8. Invalid UTF-8 fails with `` `io `` and reason `` `invalid-utf8 ``.
 
 ### remove-dir
 `( root path -- )` — Remove one empty directory without following a final link. A nonempty directory fails with `` `io `` and reason `` `not-empty ``; a file or symlink fails with `` `io `` and reason `` `not-directory ``.
@@ -1350,32 +1350,32 @@ Reads, writes, and copies are bounded by the transfer limit (1 GiB by default) a
 `( root path -- )` — Remove one non-directory entry, including a symlink itself, without following it. A directory fails with `` `io `` and reason `` `is-directory ``.
 
 ### remove-tree
-`( root path -- )` — Recursively remove a directory and its contents. The final entry must be a directory, and `.` is rejected. Symlinks inside the tree are removed without following their targets. Work is incremental and cancellable; failure may leave partially removed contents with temporary entry names. Removal uses bounded descriptor storage and needs no new allocations once the selected directory has been opened.
+`( root path -- )` — Remove a directory and all of its contents. The final entry must be a directory, and `.` is rejected. A symlink inside the tree is removed, and its target is not followed. The removal proceeds in steps and can be cancelled. After a failure, partly removed contents may remain under temporary entry names. The removal uses a bounded number of descriptors, and it does not allocate after it has opened the selected directory.
 
 ### rename
-`( root source-path destination-path -- )` — Rename an entry within one root without replacing. The source may be a regular file, symlink, or directory and is not followed; an existing destination fails with `` `io `` and reason `` `already-exists ``, and a destination on another device fails with `` `io `` and reason `` `cross-device `` rather than an emulated copy.
+`( root source-path destination-path -- )` — Rename an entry within one root, without replacing an existing entry. The source may be a regular file, a symlink, or a directory, and it is not followed. An existing destination fails with `` `io `` and reason `` `already-exists ``. A destination on another device fails with `` `io `` and reason `` `cross-device ``; `rename` does not fall back to a copy.
 
 ### replace-bytes
-`( root path bytes -- )` — Atomically replace an existing regular file with exact bytes. The final entry must be observed as a regular file without following: absence fails with `` `io `` and reason `` `not-found ``, and a symlink, directory, or other entry fails with `` `io `` and reason `` `not-regular ``. The replacement is a new inode published by an atomic exchange; the word never becomes create-or-replace.
+`( root path bytes -- )` — Atomically replace an existing regular file with exactly `bytes`. The final entry, checked without following a symlink, must be a regular file. An absent entry fails with `` `io `` and reason `` `not-found ``, and a symlink, directory, or other entry fails with `` `io `` and reason `` `not-regular ``. The replacement is a new inode, published by an atomic exchange. `replace-bytes` never creates a file that does not exist.
 
 ### replace-text
 `( root path string -- )` — Replace an existing regular file with UTF-8 text under the `replace-bytes` contract.
 
 ### stage-dir
-`( root destination -- stage )` — Create a private sibling of the destination and return a scope-owned directory resource. The destination parent must exist. Filesystem operations accept the stage as a root. `port.close` or scope exit joins descendant closure and recursive rollback; no destination is published. The staging directory uses mode `0700` under the process umask.
+`( root destination -- stage )` — Create a private sibling directory of `destination`, and return it as a directory resource that the calling task scope owns. The parent of `destination` must exist. Filesystem words accept the stage as a root. `port.close`, or the exit of the task scope, closes the stage's descendant resources, removes the staged tree recursively, and waits for both to finish; nothing is published at the destination. The staging directory uses mode `0700` under the process umask.
 
 ### stat
 `( root path -- metadata )` — Follow the path, including a final link within the root, and describe the object reached with the same shapes as `lstat`. A dangling link fails with `` `io `` and reason `` `not-found ``.
 
 ### write-chunk
-`( writer bytes -- )` — Append at most 65536 integer bytes. The streaming transfer limit (1 GiB by default) covers the complete stream, including previous chunks. A failed or cancelled append after writer admission prevents later publication of partial contents; a validation failure before admission does not.
+`( writer bytes -- )` — Append at most 65536 integer bytes to the writer's staged contents. The transfer limit (1 GiB by default) applies to the whole stream, including earlier chunks. If an append fails or is cancelled after the writer has accepted it, the writer can no longer publish its partial contents. A validation failure before the writer accepts the append does not have this effect.
 
 ## gzip
 
-Hostile-input-safe gzip decompression. Binary payloads are ordinary lists of integers in `0...255`.
+Gzip decompression that is safe against hostile input. Binary payloads are ordinary lists of integers in `0...255`.
 
 ### decompress
-`( bytes -- bytes )` — Decompress one gzip member and return its payload. The payload is limited to 1,073,741,824 bytes. Malformed gzip data, trailing input, a size or checksum that disagrees with the footer, an over-limit payload, and invalid byte items are `` `domain ``; a non-list input is `` `type ``.
+`( bytes -- bytes )` — Decompress one gzip member and return its payload. The payload is limited to 1,073,741,824 bytes. Malformed gzip data, trailing input, a size or checksum that disagrees with the footer, a payload over the limit, or an element that is not an integer in `0...255` raises `` `domain ``; an input that is not a list raises `` `type ``.
 
 #### Examples
 
@@ -1385,14 +1385,14 @@ Hostile-input-safe gzip decompression. Binary payloads are ordinary lists of int
 ```
 
 ### decompress-within
-`( bytes maximum -- bytes )` — Like `decompress`, with the payload limited to `maximum` bytes (itself at most 1,073,741,824) instead. The footer's declared size is checked against `maximum` before any output is allocated, so a small archive cannot cost more than `maximum`. A negative or over-limit `maximum` is `` `domain ``; a non-int `maximum` is `` `type ``.
+`( bytes maximum -- bytes )` — Decompress like `decompress`, but limit the payload to `maximum` bytes, which may be at most 1,073,741,824. The size that the footer declares is checked against `maximum` before any output is allocated, so a small archive cannot use more than `maximum` bytes. A `maximum` that is negative or over 1,073,741,824 raises `` `domain ``; a `maximum` that is not an integer raises `` `type ``.
 
 ## hash
 
 Exact content digests. Binary payloads are ordinary lists of integers in `0...255`.
 
 ### sha256
-`( bytes -- lowercase-hex )` — Return the SHA-256 digest of an integer byte list. Every item must be an integer in `0..255`; strings are not byte vectors and are not coerced.
+`( bytes -- lowercase-hex )` — Return the SHA-256 digest of an integer byte list. Every element must be an integer in `0..255`. A string is not a byte list, and it is not converted.
 
 #### Examples
 
@@ -1406,33 +1406,33 @@ Exact content digests. Binary payloads are ordinary lists of integers in `0...25
 Read-only metadata about the host process: its startup directory and the path of the running executable.
 
 ### cwd
-`( -- path )` — Return the absolute startup directory captured by the Session host.
+`( -- path )` — Return the absolute startup directory, which the host recorded when the session started.
 
 ### executable
 `( -- path )` — Return the absolute path to the currently executing ecl binary.
 
 ## http
 
-Requests yield while awaiting network I/O, including under cooperative scheduling and with one worker. Each invocation has one total 30-second monotonic deadline, including preparation, redirects, transfer, and response construction. Expiry is `` `timeout ``; task cancellation remains `` `cancelled ``. Neither returns a partial response.
+A request yields while it waits for network I/O, even under cooperative scheduling with one worker. Each call has one 30-second deadline on the monotonic clock, and the deadline covers preparation, redirects, transfer, and building the response. When the deadline expires, the call raises `` `timeout ``, and when the task is cancelled, the call raises `` `cancelled ``. In neither case does it return a partial response.
 
-Internal Session configuration defaults to 16 live requests, a 16 KiB target, 16 MiB outbound body, 64 MiB encoded and 64 MiB decoded inbound bodies, and 64 KiB / 256 occurrences of supplied request headers and received response headers. Header byte counts include field-line framing; received whitespace counts before normalization and repeated fields count before deduplication. Redirect responses share cumulative inbound budgets; body limits also apply to chunked and compressed transfers. The response transport holds at most 64 KiB and backend scratch at most 16 MiB per request. Admission remains reserved until response construction and cleanup finish. Exceeding a limit is `` `overflow `` with the target URL in error data; allocation failure remains `OutOfMemory`. Configuration is internal: there are no new request fields or CLI options.
+The session's internal configuration sets these defaults: 16 live requests; a 16 KiB target URL; a 16 MiB outbound body; 64 MiB for the encoded inbound body and 64 MiB for the decoded inbound body; and 64 KiB and 256 occurrences for the supplied request headers, and the same for the received response headers. Header byte counts include the framing of each field line. Received whitespace is counted before it is normalized, and repeated fields are counted before duplicates are removed. All responses in a redirect chain count against the same inbound limits, and the body limits also apply to chunked and compressed transfers. For each request, the response transport holds at most 64 KiB, and the backend uses at most 16 MiB of scratch memory. A request keeps its slot until its response has been built and its cleanup has finished. A request that exceeds a limit raises `` `overflow `` with the target URL in the error data, and an allocation failure raises `OutOfMemory`. The configuration is internal, so no request field or command-line option changes it.
 
 ### send
-`( request -- response )` — Send a complete `http.request` value: string `` `method `` and `` `target `` URL fields are required. Optional fields:
+`( request -- response )` — Send a complete `http.request` value, and return `{status int, headers dict, body bytes}`. The string fields `` `method `` and `` `target `` (a URL) are required. The optional fields are:
 
--- `` `headers `` are sent once per value in list order -- `` `body `` is sent exactly for POST, PUT, or PATCH. -- `` `follow-redirects `` (default 1), when 1, will follow the `Location` of a 3xx response up to three times; otherwise the 3xx is returned. Request `headers` are sent only to the origin the request names: a redirect to another scheme, host, or port drops them, and a redirect from HTTPS to HTTP fails.
+-- `` `headers ``: each value is sent once, in list order. -- `` `body ``: sent exactly as given, and only for POST, PUT, or PATCH. -- `` `follow-redirects `` (default 1): when 1, `send` follows the `Location` of a 3xx response up to three times; when 0, it returns the 3xx response.
 
-Return `{status int, headers dict, body bytes}`
+The request headers are sent only to the origin that the request names. A redirect to another scheme, host, or port drops them, and a redirect from HTTPS to HTTP fails. A POST, PUT, or PATCH request is never redirected, so its 3xx response is returned.
 
 ## http.request
 
-Words over partial or complete request dictionaries. Recognized optional fields are `` `method ``, `` `target ``, `` `path ``, `` `query ``, `` `headers ``, `` `body ``, `` `peer ``, `` `params ``, and `` `follow-redirects ``. `http.server` handlers receive every field except `` `params ``, which `http.server.route` may add, and `` `follow-redirects ``, which only `http.send` reads. The words here build an outbound request, read absent headers/query/body using empty defaults, and return updated copies; the original is never changed. A word given a malformed request dictionary, or a name that is not a string, is `` `type ``.
+Words that build and read partial or complete request dictionaries. The recognized fields are `` `method ``, `` `target ``, `` `path ``, `` `query ``, `` `headers ``, `` `body ``, `` `peer ``, `` `params ``, and `` `follow-redirects ``, and every field is optional. `http.server` handlers receive every field except `` `params `` and `` `follow-redirects ``: `http.server.route` may add `` `params ``, and only `http.send` reads `` `follow-redirects ``. The words here build an outbound request, read an absent `` `headers ``, `` `query ``, or `` `body `` as its empty default, and return updated copies; they never change the original. A word given a malformed request dictionary, or a name that is not a string, raises `` `type ``.
 
 ### new
-`( method target -- request )` — Return an outbound request with the method, the target URL, `{}` headers, and `[]` body, ready for `http.send`. The `` `path ``, `` `query ``, and `` `peer `` fields describe a received request, so only `http.server` sets them. A non-string method or target is `` `type ``.
+`( method target -- request )` — Return an outbound request with the method, the target URL, `{}` headers, and `[]` body, ready for `http.send`. The `` `path ``, `` `query ``, and `` `peer `` fields describe a received request, so only `http.server` sets them. A method or target that is not a string raises `` `type ``.
 
 ### query
-`( request -- params )` — Parse the request's `` `query `` string, such as `"a=1&b=%2Fx&c"`, into a dictionary from string keys to string values, such as `{"a" "1" "b" "/x" "c" ""}`: `&`-separated pairs, each split at its first `=`, a pair without `=` mapping its key to `""`, empty pieces ignored, and a later duplicate key replacing an earlier one. `%XX` escapes are decoded in keys and values and the decoded text must be valid UTF-8; `+` is left as it is. An empty query is `{}`. A `%` not followed by two hexadecimal digits, or a decoded key or value that is not valid UTF-8, is `` `domain ``; a non-request is `` `type ``.
+`( request -- params )` — Parse the request's `` `query `` string, such as `"a=1&b=%2Fx&c"`, into a dictionary from string keys to string values, such as `{"a" "1" "b" "/x" "c" ""}`. The string is split into `&`-separated pairs, and each pair is split at its first `=`. A pair without `=` maps its key to `""`, empty pieces are ignored, and a later duplicate key replaces an earlier one. `%XX` escapes are decoded in keys and values, and the decoded text must be valid UTF-8; `+` is left as it is. An empty query returns `{}`. A `%` that is not followed by two hexadecimal digits, or a decoded key or value that is not valid UTF-8, raises `` `domain ``. A value that is not a request raises `` `type ``.
 
 #### Examples
 
@@ -1442,71 +1442,71 @@ Words over partial or complete request dictionaries. Recognized optional fields 
 ```
 
 ### valid?
-`( value -- bool )` — Return 1 for a partial or complete request dictionary containing only recognized fields: string `` `method ``, `` `target ``, `` `path ``, `` `query ``, and `` `peer ``; a `` `headers `` dictionary from ASCII-lowercased string names to lists of strings; a byte-list `` `body ``; a `` `params `` dictionary from string names to string values; and a 0 or 1 `` `follow-redirects ``. Every field is optional. Never raises.
+`( value -- bool )` — Return 1 for a partial or complete request dictionary that contains only recognized fields: string `` `method ``, `` `target ``, `` `path ``, `` `query ``, and `` `peer ``; a `` `headers `` dictionary from ASCII-lowercased string names to lists of strings; a byte-list `` `body ``; a `` `params `` dictionary from string names to string values; and a 0 or 1 `` `follow-redirects ``. Every field is optional. Return 0 for any other value; `valid?` never raises.
 
 ### header
-`( request name -- values )` — Return the list of values of a header, matching the name regardless of letter case, or `()` when it is absent. A non-request or non-string name is `` `type ``.
+`( request name -- values )` — Return the list of values of a header, matching the name regardless of letter case, or `()` when the header is absent. A value that is not a request, or a name that is not a string, raises `` `type ``.
 
 ### param
-`( request name -- value )` — Return the route parameter bound under the name by `http.server.route`. A request without that parameter is `` `domain ``; a non-request or non-string name is `` `type ``.
+`( request name -- value )` — Return the route parameter that `http.server.route` bound under the name. A request without that parameter raises `` `domain ``. A value that is not a request, or a name that is not a string, raises `` `type ``.
 
 ### text
-`( request -- string )` — Return the body decoded as UTF-8 text. A body that is not valid UTF-8 is `domain, as for chars.
+`( request -- string )` — Return the body decoded as UTF-8 text. A body that is not valid UTF-8 raises `` `domain ``, as `chars` does.
 
 ### with-body
-`( request body -- request )` — Return the request with a new body: a byte list as given, or a string encoded as UTF-8. Another kind is `type.
+`( request body -- request )` — Return the request with a new body: a byte list as given, or a string encoded as UTF-8. A value of another kind raises `` `type ``.
 
 ### with-header
-`( request name value -- request )` — Return the request with a value added under the ASCII-lowercased header name: a string or a list of strings, appended to the values already there. A non-string name or a bad value is `` `type ``.
+`( request name value -- request )` — Return the request with a value added under the ASCII-lowercased header name. The value is a string or a list of strings, and it is appended to the values already there. A name that is not a string, or a value of another kind, raises `` `type ``.
 
 ### with-param
-`( request name value -- request )` — Return the request with a route parameter bound under the name, as `http.server.route` does. A non-string name or value is `` `type ``.
+`( request name value -- request )` — Return the request with a route parameter bound under the name, as `http.server.route` does. A name or value that is not a string raises `` `type ``.
 
 ### header?
 `( request name -- bool )` — Return 1 when the request carries the header under any letter case.
 
 ### json
-`( request -- value )` — Return the body parsed as JSON: `chars` then `json.parse`, so a body that is not UTF-8 or not JSON fails as they do.
+`( request -- value )` — Return the body parsed as JSON. The word applies `chars` and then `json.parse`, so a body that is not UTF-8 or not JSON fails as those words fail.
 
 ## http.response
 
-Words over the response dictionary `{status headers body}`: the value `http.send` returns and the value an `http.server` handler leaves. They build a response, read its headers by name regardless of letter case, classify its status, and return updated copies. `valid?` accepts every well-shaped value; the wire rules a server enforces (no 1xx, reserved header names, no CR or LF) belong to `http.server.render-response`. A word given a value that is not a response dictionary, a status outside `100...599`, or a name that is not a string is `` `type ``.
+Words for the response dictionary `{status headers body}`, which `http.send` returns and which an `http.server` handler leaves. The words build a response, read its headers by name regardless of letter case, classify its status, and return updated copies. `valid?` accepts every well-shaped value. The wire rules that a server enforces (no 1xx status, reserved header names, no CR or LF) are checked by `http.server.render-response`. A word given a value that is not a response dictionary, a status outside `100...599`, or a name that is not a string raises `` `type ``.
 
 ### redirect
-`( location -- response )` — Return a 302 response with `{"location" (location)}` as its headers and an empty body. A non-string location is `` `type ``.
+`( location -- response )` — Return a 302 response with `{"location" (location)}` as its headers and an empty body. A location that is not a string raises `` `type ``.
 
 ### json
-`( status value -- response )` — Return a response whose body is the value rendered with `json.emit` and whose headers are `{"content-type" ("application/json")}`. A bad status is `` `type ``; a value `json.emit` rejects fails as `json.emit` does.
+`( status value -- response )` — Return a response whose body is the value rendered with `json.emit` and whose headers are `{"content-type" ("application/json")}`. An invalid status raises `` `type ``, and a value that `json.emit` rejects fails as `json.emit` does.
 
 ### new
-`( status -- response )` — Return `{status status headers {} body ""}`. A status outside `100...599` is `` `type ``.
+`( status -- response )` — Return `{status status headers {} body ""}`. A status outside `100...599` raises `` `type ``.
 
 ### text
-`( status string -- response )` — Return a response with the string as its body and `{"content-type" ("text/plain; charset=utf-8")}` as its headers. A bad status or a non-string body is `` `type ``.
+`( status string -- response )` — Return a response with the string as its body and `{"content-type" ("text/plain; charset=utf-8")}` as its headers. An invalid status, or a body that is not a string, raises `` `type ``.
 
 ### not-found
 `( -- response )` — Return 404 "not found" text.
 
 ### valid?
-`( value -- bool )` — Return 1 for a response dictionary: exactly `` `status ``, `` `headers ``, and `` `body ``, with an integer status in `100...599`, a headers dictionary from string names to a string or a list of strings, and a string or byte-list body. Never raises.
+`( value -- bool )` — Return 1 for a response dictionary: exactly `` `status ``, `` `headers ``, and `` `body ``, with an integer status in `100...599`, a headers dictionary from string names to a string or a list of strings, and a string or byte-list body. Return 0 for any other value; `valid?` never raises.
 
 ### class
 `( response -- class )` — Return the status class: 2 for 200...299, 4 for 400...499, and so on.
 
 ### header
-`( response name -- values )` — Return every value of a header as a list, matching the name regardless of letter case; a string value counts as one. `()` when the header is absent. A non-response or non-string name is `` `type ``.
+`( response name -- values )` — Return every value of a header as a list, matching the name regardless of letter case; a string value counts as one value. Return `()` when the header is absent. A value that is not a response, or a name that is not a string, raises `` `type ``.
 
 ### with-body
-`( response body -- response )` — Return the response with a new string or byte-list body; another kind is `type.
+`( response body -- response )` — Return the response with a new string or byte-list body. A value of another kind raises `` `type ``.
 
 ### with-header
-`( response name value -- response )` — Return the response with a value added under the header name exactly as given: a string or a list of strings, appended to any values already under that name; an existing string value, even the empty string, counts as one. A non-string name or a bad value is `` `type ``.
+`( response name value -- response )` — Return the response with a value added under the header name exactly as given. The value is a string or a list of strings, and it is appended to any values already under that name; an existing string value, even the empty string, counts as one value. A name that is not a string, or a value of another kind, raises `` `type ``.
 
 ### with-headers
-`( response headers -- response )` — Return the response with a headers dictionary merged over its own; a right-hand name replaces a left-hand one exactly. A value that is not a dictionary of string names to header values is `` `type ``.
+`( response headers -- response )` — Return the response with a headers dictionary merged over its own; a name on the right replaces the same name on the left exactly. A value that is not a dictionary from string names to header values raises `` `type ``.
 
 ### with-status
-`( response status -- response )` — Return the response with a new status. A bad status is `` `type ``.
+`( response status -- response )` — Return the response with a new status. An invalid status raises `` `type ``.
 
 ### header?
 `( response name -- bool )` — Return 1 when the response carries the header under any letter case.
@@ -1516,7 +1516,7 @@ Words over the response dictionary `{status headers body}`: the value `http.send
 
 ## http.server
 
-HTTP/1.1 serving over `net` connections, defined in ECL. The module holds no authority of its own: `@serve` takes a listener the program already obtained through `net.listen`, so a Session that cannot bind cannot serve, and every socket operation is one of the `net` words. The parsers, the response renderer, and `route` take and return ordinary values and never touch a connection, so they can be used and tested without a socket. Requests and responses are the dictionaries `http.request` and `http.response` build and read.
+HTTP/1.1 serving over `net` connections, written in ECL. The module has no authority of its own: `@serve` takes a listener that the program already obtained through `net.listen`, so a program that cannot bind cannot serve, and every socket operation is one of the `net` words. The parsers, the response renderer, and `route` take and return ordinary values and never use a connection, so they can be used and tested without a socket. Requests and responses are the dictionaries `http.request` and `http.response` build and read.
 
 A request is the dictionary `{method target path query headers body peer}`:
 
@@ -1526,19 +1526,19 @@ A request is the dictionary `{method target path query headers body peer}`:
 - `` `body `` is the exact byte list `Content-Length` specifies, `[]` when the request has none; and
 - `` `peer `` is the peer's `address:port` formatted from `net.peer-address`, with an IPv6 address in brackets.
 
-A response is the dictionary `{status headers body}` with exactly those keys: an integer status in `200...599`, since interim 1xx responses are not served, with an empty body when the status is 204, 205, or 304; a headers dictionary whose keys are strings and whose values are a string or a list of strings, written once per value in the given order and with the name as given; and a body that is a string, written as UTF-8, or a byte list. The names `content-length`, `connection`, and `transfer-encoding` are reserved in any letter case: the server writes `Content-Length` and `Connection: close` itself, and a response carrying one of them is `` `domain ``. Header names must be nonempty HTTP tokens and values may not contain CR, LF, NUL, or a control character other than tab, so a value built from request data cannot split the response.
+A response is the dictionary `{status headers body}` with exactly those keys: an integer status in `200...599`, since interim 1xx responses are not served, with an empty body when the status is 204, 205, or 304; a headers dictionary whose keys are strings and whose values are a string or a list of strings, written once per value in the given order and with the name as given; and a body that is a string, written as UTF-8, or a byte list. The names `content-length`, `connection`, and `transfer-encoding` are reserved in any letter case: the server writes `Content-Length` and `Connection: close` itself, and a response that contains one of them raises `` `domain ``. Header names must be nonempty HTTP tokens, and values may not contain CR, LF, NUL, or a control character other than tab, so a value built from request data cannot split the response.
 
-Framing is HTTP/1.1 with `Content-Length` bodies only; an HTTP/1.0 request is answered the same way, and only HTTP/1.1 requests must carry one `Host` header. A HEAD request is answered with the handler's status and headers and no body. Any `Transfer-Encoding` header is answered 411 and a version other than `HTTP/1.1` or `HTTP/1.0` is answered 505. There is no keep-alive: every response carries `Connection: close`, and the connection is closed once the response is written. TLS, chunked bodies, pipelining, and upgrades belong to a proxy in front of the server.
+Framing is HTTP/1.1 with `Content-Length` bodies only. The server responds to an HTTP/1.0 request in the same way, and only an HTTP/1.1 request must contain one `Host` header. The response to a HEAD request has the handler's status and headers and no body. The server responds to any `Transfer-Encoding` header with 411, and to a version other than `HTTP/1.1` or `HTTP/1.0` with 505. There is no keep-alive: every response contains `Connection: close`, and the connection is closed after the response has been written. TLS, chunked bodies, pipelining, and upgrades are the responsibility of a proxy in front of the server.
 
 The `@serve` configuration is a dictionary whose keys are all optional; `{}` is valid. Each limit is an integer greater than zero.
 
-- `` `max-header-bytes `` (default `32768`): the most bytes accepted before the CRLFCRLF that ends the head; more is 431.
-- `` `max-body-bytes `` (default `1048576`): the largest `Content-Length` accepted; a larger one is 413 before any body byte is read.
+- `` `max-header-bytes `` (default `32768`): the most bytes accepted before the CRLFCRLF that ends the head; more bytes receive a 431 response.
+- `` `max-body-bytes `` (default `1048576`): the largest `Content-Length` accepted; a larger one receives a 413 response before any body byte is read.
 - `` `max-in-flight `` (default `128`): the number of acceptor children, each handling one connection at a time.
-- `` `read-timeout-ms `` (default `10000`): the deadline for reading one whole request, head and body; expiry is 408.
-- `` `on-failure `` (default `(str io.eprint)`): a quotation `( error -- )` applied to the error dictionary of every request the server answers 500; a failure of the quotation itself is discarded.
+- `` `read-timeout-ms `` (default `10000`): the deadline for reading one whole request, head and body; when it expires, the server responds with 408.
+- `` `on-failure `` (default `(str io.eprint)`): a quotation `( error -- )` applied to the error dictionary of every request that receives a 500 response; a failure of the quotation itself is discarded.
 
-The server answers a request it cannot serve with a minimal `text/plain` response of the status below and then closes the connection:
+When the server cannot serve a request, it responds with a minimal `text/plain` response that has one of the statuses below, and then it closes the connection:
 
 - 400: a malformed request line; a header line without `:` or beginning with space or tab (obsolete folding); an HTTP/1.1 request without exactly one `Host` header of the form `uri-host [":" port]`; non-UTF-8 bytes in the head; a `Content-Length` that is not a digit string or whose repeated values differ; end of stream after some bytes arrived but before the head or the body is complete.
 - 408: `` `read-timeout-ms `` elapses while the request is being read.
@@ -1550,11 +1550,11 @@ The server answers a request it cannot serve with a minimal `text/plain` respons
 
 A peer that connects and closes without sending a byte, or that resets or otherwise fails during the read or the write, is closed silently: nothing is written and `` `on-failure `` is not applied.
 
-The handler is a quotation with the contract `( request -- response )`. Each request applies it as `[request] handler @attempt` in a fresh unit, so a handler's failure is data to the server and the ambient stack never crosses the boundary. A successful handler leaves exactly one value, and that value must satisfy `render-response`. Any other outcome — a raised error, an empty or multi-valued result, a malformed response — answers 500 and applies the `` `on-failure `` quotation to the error dictionary (for a wrong result count, a `` `contract `` error reporting the observed count); the serving unit and every other in-flight request are unaffected. Every response the server writes, whether the handler's or its own, is validated in full before any byte is written.
+The handler is a quotation with the contract `( request -- response )`. For each request, the server applies it as `[request] handler @attempt` in a fresh unit, so a handler's failure is data to the server, and the caller's stack never crosses the boundary. A successful handler leaves exactly one value, and `render-response` must accept that value. Any other outcome (a raised error, an empty or multi-valued result, or a malformed response) produces a 500 response, and the server applies the `` `on-failure `` quotation to the error dictionary. For a wrong result count, the error is a `` `contract `` error that reports the count. The serving unit and every other request in flight are unaffected. Every response the server writes, whether it is the handler's or the server's own, is validated in full before any byte is written.
 
 `@serve` serves up to `` `max-in-flight `` connections at a time, each in a child unit that owns its connection, so a connection is closed on every path. Beyond that bound, and at the host's live-connection maximum, further connections wait in the kernel backlog.
 
-`@serve` does not return. The serving unit ends only when it is cancelled, failing `` `cancelled ``, or when an acceptor's `net.accept` fails, in which case that error is raised from `@serve`. Abortive listener closure cancels an admitted accept; graceful shutdown may instead report backend closure as `` `io ``. Admission after closure raises `` `io ``. Either ending cancels and quiesces every acceptor, reader, and handler child by the ordinary scope rules and closes every connection those children own. The listener itself is untouched: `@serve` never calls `port.shutdown` on the listener it was given, which stays the caller's to close explicitly or through its own scope and may be served again.
+`@serve` does not return. The serving unit ends only in two cases: when it is cancelled, and `@serve` raises `` `cancelled ``; or when an acceptor's `net.accept` fails, and `@serve` raises that error. An abortive close of the listener, such as `port.close`, cancels an accept in progress, while `port.shutdown` may instead make it raise `` `io `` for the closed backend. An accept that begins after the listener has closed raises `` `io ``. In either case, the ordinary task scope rules cancel every acceptor, reader, and handler child and wait for them, and every connection those children own is closed. The listener itself is not changed: `@serve` never calls `port.shutdown` on the listener it was given. The caller closes the listener explicitly or through its own task scope, and it may serve the listener again.
 
 #### Examples
 
@@ -1570,13 +1570,13 @@ l {read-timeout-ms 5000} (handler) http.server.@serve
 ```
 
 ### content-length
-`( headers -- length )` — Return the request body length specified by a headers dictionary as `parse-headers` builds it: `0` when `content-length` is absent, otherwise the integer every occurrence spells, leading zeros allowed, so `{"content-length" ("5")}` is 5. A value that is not a nonempty string of decimal digits, or repeated values that differ, is `` `domain `` with `` `data {status 400} ``; a value too large for a 64-bit integer exceeds every body limit and is `` `domain `` with `` `data {status 413} ``. A non-dictionary is `` `type ``.
+`( headers -- length )` — Return the request body length specified by a headers dictionary as `parse-headers` builds it: `0` when `content-length` is absent, otherwise the integer every occurrence spells, leading zeros allowed, so `{"content-length" ("5")}` returns 5. A value that is not a nonempty string of decimal digits, or repeated values that differ, raise `` `domain `` with `` `data {status 400} ``. A value too large for a 64-bit integer exceeds every body limit, so it raises `` `domain `` with `` `data {status 413} ``. A value that is not a dictionary raises `` `type ``.
 
 ### parse-headers
-`( lines -- headers )` — Fold a list of header-line strings into a dictionary from ASCII-lowercased name to the list of its values in arrival order, so `("Host: a" "host: b")` yields `{"host" ("a" "b")}`. The name is the text before the first `:`, and the value is the rest with surrounding ASCII whitespace removed. `()` is `{}`. A line that has no `:`, has an empty name or a name containing whitespace, or begins with a space or tab (obsolete line folding) is `` `domain `` with `` `data {status 400} ``. A non-list or a non-string line is `` `type ``.
+`( lines -- headers )` — Fold a list of header-line strings into a dictionary from ASCII-lowercased name to the list of its values in arrival order, so `("Host: a" "host: b")` yields `{"host" ("a" "b")}`. The name is the text before the first `:`, and the value is the rest with surrounding ASCII whitespace removed. `()` returns `{}`. A line that has no `:`, has an empty name or a name that contains whitespace, or begins with a space or tab (obsolete line folding) raises `` `domain `` with `` `data {status 400} ``. A value that is not a list, or a line that is not a string, raises `` `type ``.
 
 ### parse-request-line
-`( line -- request-line )` — Parse a request line such as `"GET /users?id=42 HTTP/1.1"` into `{method target path query version}`: three space-separated tokens, with `` `path `` and `` `query `` the target split at its first `?`, undecoded, and `` `query `` `""` when there is no `?`. Any other token count is `` `domain `` with `` `data {status 400} ``; a version other than `HTTP/1.1` or `HTTP/1.0` is `` `domain `` with `` `data {status 505} ``. A non-string is `` `type ``.
+`( line -- request-line )` — Parse a request line such as `"GET /users?id=42 HTTP/1.1"` into `{method target path query version}`: three space-separated tokens, with `` `path `` and `` `query `` the target split at its first `?`, undecoded, and `` `query `` `""` when there is no `?`. Any other token count raises `` `domain `` with `` `data {status 400} ``, and a version other than `HTTP/1.1` or `HTTP/1.0` raises `` `domain `` with `` `data {status 505} ``. A value that is not a string raises `` `type ``.
 
 #### Examples
 
@@ -1588,12 +1588,12 @@ l {read-timeout-ms 5000} (handler) http.server.@serve
 ### route
 `( request routes -- response )` — Dispatch a request over a list of `[method pattern handler]` rows. The method is a string compared exactly against the request's `` `method ``. A pattern is a slash path such as `"/users/:id"` whose segments must equal the request's `` `path `` segments one for one, except that a segment beginning with `:` binds any nonempty path segment under its name in a string dictionary. The first row whose pattern and method both match has the request, with `` `params `` set to that dictionary, passed to its handler, which is applied inline with the contract `( request -- response )`. Middleware is composition: wrap the handler quotation with `cat`.
 
-When some pattern matches but no matching row's method does, the result is `405 "method not allowed" text` with an `allow` header joining the matching rows' methods with `,`; when no pattern matches, the result is `http.response.not-found`. Every row is checked before any comparison: a non-list routes value is `` `type ``, a row that is not a list of three elements is `` `shape ``, and a non-string method, non-string pattern, or non-quotation handler is `` `type ``.
+When some pattern matches but no matching row's method does, the result is `405 "method not allowed" text` with an `allow` header joining the matching rows' methods with `,`; when no pattern matches, the result is `http.response.not-found`. Every row is checked before any comparison: a routes value that is not a list raises `` `type ``; a row that is not a list of three elements raises `` `shape ``; and a method or pattern that is not a string, or a handler that is not a quotation, raises `` `type ``.
 
 ### render-response
 `( response -- bytes )` — Validate a response dictionary in full and return the exact bytes the server writes for it: `HTTP/1.1 <status> <reason>` CRLF, one `name: value` line per header value in the given order with the name as given, so `{"set-cookie" ("a=1" "b=2")}` writes two lines, `Content-Length: <n>` CRLF (omitted for 204 and 304, whose length is not the empty body's), `Connection: close` CRLF, CRLF, then the body bytes, a string written as UTF-8. The reason phrase comes from a fixed table covering 200, 201, 204, 301, 302, 304, 400, 401, 403, 404, 405, 408, 411, 413, 431, 500, 503, and 505 and is empty for any other status, with the space before it always written. Every byte the server writes has passed this word.
 
-A non-dictionary is `` `type ``. The following are `` `domain ``: keys other than exactly `` `status ``, `` `headers ``, and `` `body ``; a status that is not an integer in `200...599`, since interim 1xx responses are not served; a nonempty body with status 204, 205, or 304; a headers value that is not a dictionary; a header name that is not a nonempty string of HTTP token characters; a header value that is neither a string nor a list of strings, or that contains CR, LF, NUL, or a control character other than tab; a header whose lowercased name is `content-length`, `connection`, or `transfer-encoding`; and a body that is neither a string nor a list of integers in `0...255`.
+A value that is not a dictionary raises `` `type ``. Each of the following raises `` `domain ``: keys other than exactly `` `status ``, `` `headers ``, and `` `body ``; a status that is not an integer in `200...599`, since interim 1xx responses are not served; a nonempty body with status 204, 205, or 304; a headers value that is not a dictionary; a header name that is not a nonempty string of HTTP token characters; a header value that is neither a string nor a list of strings, or that contains CR, LF, NUL, or a control character other than tab; a header whose lowercased name is `content-length`, `connection`, or `transfer-encoding`; and a body that is neither a string nor a list of integers in `0...255`.
 
 #### Examples
 
@@ -1609,15 +1609,15 @@ http.server.render-response chars
 The request is the dictionary `{method target path query headers body peer}`: `` `method `` and `` `target `` are the request-line tokens; `` `path `` and `` `query `` are the target split at the first `?`, undecoded, with `` `query `` `""` when absent; `` `headers `` maps each ASCII-lowercased header name to the list of its trimmed values in arrival order; `` `body `` is the exact `Content-Length` byte list, `[]` when there is none; `` `peer `` is the peer's `address:port`, an IPv6 address in brackets. The response is the dictionary `{status headers body}` that `render-response` accepts; every byte written to a connection has passed `render-response`.
 
 The configuration is a dictionary whose keys are all optional, so `{}` is valid. Each limit is an int greater than zero.
-- `` `max-header-bytes `` (32768): most head bytes accepted before the CRLFCRLF terminator; more is 431.
-- `` `max-body-bytes `` (1048576): largest `Content-Length` accepted; more is 413 before any body byte is read.
-- `` `max-in-flight `` (128): most connections served at once; accepting waits for a free slot.
-- `` `read-timeout-ms `` (10000): deadline for reading one whole request; expiry is 408.
-- `` `on-failure `` (`(str io.eprint)`): a `( error -- )` quotation applied to the error of every request answered 500; a failure of the quotation itself is discarded.
+- `` `max-header-bytes `` (32768): the most head bytes accepted before the CRLFCRLF terminator; more bytes receive a 431 response.
+- `` `max-body-bytes `` (1048576): the largest `Content-Length` accepted; a larger one receives a 413 response before any body byte is read.
+- `` `max-in-flight `` (128): the most connections served at once; accepting waits for a free slot.
+- `` `read-timeout-ms `` (10000): the deadline for reading one whole request; when it expires, the server responds with 408.
+- `` `on-failure `` (`(str io.eprint)`): a `( error -- )` quotation applied to the error of every request that receives a 500 response; a failure of the quotation itself is discarded.
 
-A HEAD request is answered with the handler's status and headers and no body. Requests the server cannot serve are answered with a minimal `text/plain` response and closed: 400 for a malformed request line or header, an HTTP/1.1 request without exactly one well-formed Host header, non-UTF-8 head bytes, a bad `Content-Length`, or end of stream after some bytes; 411 for any `Transfer-Encoding`; 505 for a version other than HTTP/1.1 or HTTP/1.0; 431 and 413 for the size limits; 408 for the deadline; 500 when the handler fails, leaves other than one value, or leaves a response `render-response` rejects, in which case `` `on-failure `` receives the error. A peer that sends nothing before closing, or resets during the exchange, is closed silently.
+The response to a HEAD request has the handler's status and headers and no body. When the server cannot serve a request, it sends a minimal `text/plain` response and closes the connection: 400 for a malformed request line or header, an HTTP/1.1 request without exactly one well-formed Host header, non-UTF-8 head bytes, a bad `Content-Length`, or end of stream after some bytes; 411 for any `Transfer-Encoding`; 505 for a version other than HTTP/1.1 or HTTP/1.0; 431 and 413 for the size limits; 408 for the deadline; 500 when the handler fails, leaves other than one value, or leaves a response that `render-response` rejects, in which case `` `on-failure `` receives the error. The connection to a peer that sends nothing before closing, or that resets during the request, is closed silently.
 
-Validation of the arguments completes before any request is accepted. A non-port listener, a non-dictionary configuration, a non-quotation handler, a non-int limit, or a non-quotation `` `on-failure `` is `` `type ``; an unknown configuration key or a limit not greater than zero is `` `domain ``. The word fails `` `cancelled `` when the serving unit is cancelled and re-raises an acceptor's `` `io `` failure of `net.accept`. Closing the listener ends an admitted accept with `` `io `` or `` `cancelled ``; admission after closure fails `` `io ``. Every child is quiesced by scope rules, and every connection a child owns is closed with it. It never closes the listener, which stays the caller's to close.
+The arguments are validated completely before any request is accepted. A listener that is not a port, a configuration that is not a dictionary, a handler that is not a quotation, a limit that is not an integer, or an `` `on-failure `` that is not a quotation raises `` `type ``. An unknown configuration key, or a limit that is not greater than zero, raises `` `domain ``. The word raises `` `cancelled `` when the serving unit is cancelled, and it re-raises an acceptor's `` `io `` failure of `net.accept`. Closing the listener ends an accept in progress with `` `io `` or `` `cancelled ``, and an accept that begins after closure raises `` `io ``. The task scope rules cancel every child and wait for it, and every connection a child owns is closed with that child. `@serve` never closes the listener; the caller closes it.
 
 ## io
 
@@ -1633,7 +1633,7 @@ Text over byte streams. Every word here that touches a stream encodes or decodes
 `( value -- value )` — Pretty-print a value while leaving it on the stack.
 
 ### pp
-`( value -- )` — Print any value plus newline as a diagnostic display: strings and lists longer than 256 elements print as an elision marker with their length, and matrices print one row per line.
+`( value -- )` — Print any value and a newline as a diagnostic display. A string or list longer than 256 elements prints as an elision marker with its length, and a matrix prints one row per line.
 
 ### prin
 `( string -- )` — Write a string to standard output without adding a newline.
@@ -1664,10 +1664,10 @@ Text over byte streams. Every word here that touches a stream encodes or decodes
 
 ## json
 
-RFC 8259 JSON. `parse` reads JSON text into ECL values and `emit` renders a value as JSON text.
+RFC 8259 JSON. `parse` reads JSON text into ECL values, and `emit` renders a value as JSON text.
 
 ### emit
-`( value -- text )` — Render an ECL value as RFC 8259 JSON. Dict keys must be strings or symbols; the only emitted symbol values are `` `null ``, `` `true ``, and `` `false ``.
+`( value -- text )` — Render an ECL value as RFC 8259 JSON. Dict keys must be strings or symbols. The only symbols that may appear as values are `` `null ``, `` `true ``, and `` `false ``.
 
 ### parse
 `( text -- value )` — Parse RFC 8259 JSON. Objects become string-keyed dicts, arrays become lists, in-range integral numbers become ints, and other numbers become floats. JSON null and booleans become the ordinary symbols `` `null ``, `` `true ``, and `` `false ``.
@@ -1681,32 +1681,32 @@ RFC 8259 JSON. `parse` reads JSON text into ECL values and `emit` renders a valu
 
 ## net
 
-TCP listeners and connections. Any local IP literal and port can be requested, subject to operating-system restrictions and runtime resource limits. Port zero requests an ephemeral bind. Names are never resolved. IPv4-mapped IPv6 literals normalize to IPv4. Binding uses address reuse, so a closed connection's `TIME_WAIT` does not prevent rebinding; two live listeners cannot hold the same address and port.
+TCP listeners and connections. A program may request any local IP literal and any port number, subject to operating-system restrictions and runtime resource limits. Port number zero requests an ephemeral port. Names are never resolved. An IPv4-mapped IPv6 literal is normalized to IPv4. Binding uses address reuse, so a closed connection in `TIME_WAIT` does not prevent binding the address again. However, two live listeners cannot hold the same address and port.
 
-An accept occupies its FIFO lane until completion or cancellation; address queries use an independent control lane.
+An accept occupies its operation lane, which serves accepts in the order they arrive, until it completes or is cancelled. Address queries use a separate control lane.
 
-Listeners and connections belong to task scopes. Retaining or sending a port shares use; `@give` transfers ownership. A newly accepted connection remains provisionally owned by its exchange until `port.result` publishes it into the receiving scope. Failed publication retains that provisional ownership, and closing an unclaimed exchange closes the connection. Accepted connections are independent of their listener, including after listener closure. Scope closure aborts its resources and joins socket cleanup even while identities remain retained elsewhere.
+A task scope owns each listener and each connection. Keeping a port value or sending it to another task shares its use; only `@give` transfers ownership. A newly accepted connection remains provisionally owned by its exchange until `port.result` transfers it to the receiving task scope. If that transfer fails, the exchange keeps provisional ownership, and closing the unclaimed exchange closes the connection. An accepted connection is independent of its listener, and it stays open after the listener closes. When a task scope closes, it aborts its resources and waits until their socket cleanup has finished, even if copies of the port values are stored elsewhere.
 
-A listener takes a connection from the kernel backlog only for an active accept with connection capacity available. At capacity, accept parks until a connection closes. A waiting accept holds no connection slot. Admission itself is bounded by the resource's operation capacity; additional callers park. Competing accepts consume distinct connections and do not broadcast. A peer that aborts before acceptance is skipped. The runtime does not retry a failed operation or reopen a failed resource.
+A listener takes a connection from the kernel backlog only while an accept is active and connection capacity is available. When the connection capacity is full, an accept parks until a connection closes, and a waiting accept does not hold a connection slot. The resource's operation capacity also bounds how many operations may be admitted, and further callers park. Competing accepts receive distinct connections; a connection is never delivered to more than one of them. A peer that aborts before it is accepted is skipped. The runtime does not retry a failed operation or reopen a failed resource.
 
-Byte endpoints preserve exact integer bytes in `0...255`; they perform no text decoding. Reads have a single-pending-reader rule. Writes execute FIFO and each call stays contiguous under bounded pressure. `port.finish` on `net.output` rejects new writers and sends EOF after admitted writers and queued bytes drain, while the input direction remains readable. Framing, TLS, encoding, and protocol limits belong to libraries. Deadlines compose tasks with `task.await-for`, cancellation, and joining.
+The byte endpoints carry exact integer bytes in `0...255`, and they do not decode text. Only one read may be pending on an endpoint at a time. Writes are performed in the order they begin, and each call's bytes stay contiguous while the bounded queue makes writers wait. `port.finish` on `net.output` rejects new writers. After the accepted writes and the queued bytes have been sent, it sends the end of output, and the input direction remains readable. Framing, TLS, encoding, and protocol limits are the responsibility of libraries. To apply a deadline, combine tasks with `task.await-for`, cancellation, and waiting for the task to finish.
 
 ### accept
-`( listener -- connection )` — Wait for a peer and claim the accepted connection port into the calling task scope. Accepted connections remain usable after their listener closes. At host connection capacity, wait until a slot is free; competing accepts receive distinct connections. A non-listener is `` `type ``. Abortive listener closure cancels admitted accepts; graceful shutdown may instead report backend closure as `` `io ``. A new call after closure is `` `io ``. Socket or buffer exhaustion and host failures are `` `io ``. Cancelling an accept closes any connection still provisionally owned by that exchange, so none is lost before delivery. Completed exchanges retain their own result and cleanup lifetime independently of the listener.
+`( listener -- connection )` — Wait for a peer, and claim the accepted connection for the calling task scope. An accepted connection remains usable after its listener closes. When the host connection capacity is full, `accept` waits until a slot is free. Competing accepts receive distinct connections. A value that is not a listener raises `` `type ``. An abortive close of the listener, such as `port.close`, cancels the accepts in progress; `port.shutdown` may instead make them raise `` `io `` for the closed backend. A new call after the listener has closed raises `` `io ``. Socket or buffer exhaustion and host failures raise `` `io ``. Cancelling an accept closes any connection that the exchange still owns provisionally, so no connection is lost before delivery. A completed exchange keeps its own result and its own cleanup, independently of the listener.
 
 ### input
-`( connection -- stream )` — The connection's receiving direction as a readable byte stream for `stream.read`, `stream.read-line`, `stream.read-all`, and the `io` readers. Each call borrows a new endpoint value over the same socket, and a line reader's read-ahead belongs to the value, so read lines through one value. The stream closes with the connection.
+`( connection -- stream )` — Return the connection's receiving direction as a readable byte stream for `stream.read`, `stream.read-line`, `stream.read-all`, and the `io` readers. Each call returns a new borrowed endpoint value for the same socket. A line reader's read-ahead belongs to the endpoint value, so read all lines through one value. The stream closes with the connection.
 
 ### listen
-`( config -- listener )` — Bind a TCP listener with a configuration of exactly these two symbol-keyed fields; neither has a default:
+`( config -- listener )` — Bind a TCP listener. The configuration has exactly these two symbol-keyed fields, and neither has a default:
 - `` `address ``: an IPv4 or IPv6 literal string without IPv6 brackets, such as `"127.0.0.1"`, `"::1"`, `"0.0.0.0"`, or `"::"`.
 - `` `port ``: an integer in `0...65535`, such as `8080`; `0` requests an ephemeral port.
 
-Loopback addresses accept local connections; wildcard addresses `"0.0.0.0"` and `"::"` bind available interfaces of their address family, subject to operating-system restrictions. Hostnames are not resolved: do not use a hostname such as `"localhost"`, a URL, or an address with an embedded port. Backlog and buffer capacities are runtime limits, not configuration fields. Inspect the assigned port with `net.local-address` after a port-zero bind.
+A loopback address accepts local connections. The wildcard addresses `"0.0.0.0"` and `"::"` bind the available interfaces of their address family, subject to operating-system restrictions. Hostnames are not resolved, so do not use a hostname such as `"localhost"`, a URL, or an address with an embedded port. Backlog and buffer capacities are runtime limits, not configuration fields. After binding port 0, read the assigned port with `net.local-address`.
 
-The returned listener port is already listening and belongs to the calling task scope. Use `net.accept` for connections. `port.shutdown` on a listener closes its socket and stops accepting; its admitted accepts end with `` `io `` or `` `cancelled ``. On a connection it delivers accepted writes to the kernel before closing the socket, which does not establish peer receipt. `port.close` is the abortive, idempotent alternative. A non-dictionary or wrongly typed field is `` `type ``; missing or unknown fields, invalid literals or ports, or exhausted listener capacity is `` `domain ``. Common structured-value limits also apply. Host bind and listen failures are `` `io ``. Configuration failures include the requested address, port, and reason where available; controller and lifecycle failures report the common error kind and message.
+The returned listener is already listening, and the calling task scope owns it. Use `net.accept` to accept connections. `port.shutdown` on a listener closes its socket and stops accepting, and the accepts already in progress end with `` `io `` or `` `cancelled ``. `port.shutdown` on a connection delivers the accepted writes to the kernel before it closes the socket, which does not prove that the peer received them. `port.close` closes abortively, and closing again has no effect. A configuration that is not a dictionary, or a field of the wrong type, raises `` `type ``. A missing or unknown field, an invalid literal or port, or exhausted listener capacity raises `` `domain ``. The structured-value limits of `port` also apply. A host bind or listen failure raises `` `io ``. A configuration failure includes the requested address, port, and reason where they are available; a controller or lifecycle failure reports the ordinary error kind and message.
 
-This module provides listeners and accepted TCP connections, with no outbound-connect word. TCP is a byte stream: a read can return less than requested or combine data from multiple peer writes. Supply framing in the application, and assemble complete UTF-8 sequences before calling `chars`. For a write-side half-close that keeps the connection readable, use `dup net.output port.finish`.
+This module provides listeners and accepted TCP connections, and it has no word for outbound connections. TCP is a byte stream: a read can return fewer bytes than requested, or combine data from several writes by the peer. Supply framing in the application, and assemble complete UTF-8 sequences before calling `chars`. For a write-side half-close that keeps the connection readable, use `dup net.output port.finish`.
 
 #### Examples
 
@@ -1720,7 +1720,8 @@ swap port.shutdown
 ```
 
 A one-connection greeting server, which blocks until a peer connects. The
-first close drains and closes the connection; the second closes the listener.
+first `port.shutdown` delivers the queued bytes and closes the connection, and
+the second `port.shutdown` closes the listener.
 
 ```ecl
 {address "127.0.0.1" port 8080} net.listen
@@ -1731,19 +1732,19 @@ port.shutdown
 ```
 
 ### local-address
-`( resource -- address )` — Return `{address string port int}` for an open listener or connection. IPv4 uses dotted-quad text; IPv6 uses RFC 5952 text without brackets. A listener bound to port 0 reports its assigned port; a connection accepted through a wildcard listener reports its actual local endpoint. A wrong resource kind is `` `type ``; closure or backend failure is `` `io ``.
+`( resource -- address )` — Return `{address string port int}` for an open listener or connection. An IPv4 address is dotted-quad text, and an IPv6 address is RFC 5952 text without brackets. A listener bound to port 0 reports its assigned port. A connection accepted through a wildcard listener reports its actual local address. A resource of the wrong kind raises `` `type ``; a closed resource or a backend failure raises `` `io ``.
 
 ### output
-`( connection -- stream )` — The connection's sending direction as a writable byte stream for `stream.write` and `port.finish`. Finishing it sends EOF after admitted writes drain while the input direction stays readable. Each call borrows a new endpoint value over the same socket; the stream closes with the connection.
+`( connection -- stream )` — Return the connection's sending direction as a writable byte stream for `stream.write` and `port.finish`. Finishing the stream sends the end of output after the accepted writes have been sent, and the input direction stays readable. Each call returns a new borrowed endpoint value for the same socket, and the stream closes with the connection.
 
 ### peer-address
-`( connection -- address )` — Return the remote endpoint of an open connection in the same `{address string port int}` shape and canonical text as `net.local-address`; a listener has no peer. A non-connection is `` `type ``; closure or backend failure is `` `io ``.
+`( connection -- address )` — Return the peer's address of an open connection, in the same `{address string port int}` shape and canonical text as `net.local-address`. A listener has no peer. A value that is not a connection raises `` `type ``; a closed connection or a backend failure raises `` `io ``.
 
 ### read
-`( connection max -- bytes )` — Read at most positive integer `max` bytes, also bounded by the host receive capacity. Park when no data is ready; short reads are normal and do not mark message boundaries. Return exact integer bytes in `0...255`, or `[]` only at stable EOF; later reads also return `[]`. A wrong capability or non-integer maximum is `` `type ``; a nonpositive maximum is `` `domain ``; an overlapping read is `` `contract ``. Buffered bytes precede a transport failure, which raises `` `io ``. Abortive closure may discard buffered bytes. No text decoding is performed; use `chars` only on complete UTF-8 sequences.
+`( connection max -- bytes )` — Read at most `max` bytes, where `max` is a positive integer. The host receive capacity also limits the read. The read parks when no data is ready. A short read is normal and does not mark a message boundary. The result is a list of integers in `0...255`, or `[]` only at the end of input, and every later read also returns `[]`. A value of the wrong kind, or a `max` that is not an integer, raises `` `type ``; a `max` that is not positive raises `` `domain ``; an overlapping read raises `` `contract ``. Bytes already buffered are returned before a transport failure raises `` `io ``. An abortive close may discard buffered bytes. No text is decoded, so use `chars` only on complete UTF-8 sequences.
 
 ### write
-`( connection bytes -- )` — Accept a complete list of integer bytes in `0...255` in FIFO order, parking under bounded pressure. Each call stays contiguous, but TCP does not preserve message boundaries. Convert strings explicitly with `bytes`. A non-list or a string is `` `type ``; an element outside `0...255` is `` `domain ``; finished output, closure, peer reset, or other transport failure is `` `io ``. Acceptance is distinct from delivery, output EOF, and resource cleanup, and does not establish peer receipt. To send EOF while retaining input, use `net.output port.finish`.
+`( connection bytes -- )` — Queue `bytes`, a complete list of integers in `0...255`, for sending. Writes are served in the order they begin, and a write parks while the bounded queue is full. Each call's bytes stay contiguous, but TCP does not preserve message boundaries. Convert a string explicitly with `bytes`. A value that is not a list, or a string, raises `` `type ``; an element outside `0...255` raises `` `domain ``; finished output, a closed connection, a peer reset, or another transport failure raises `` `io ``. When `write` returns, the bytes have been accepted. That is separate from delivery, from the end of output, and from resource cleanup, and it does not prove that the peer received them. To send the end of output and keep reading input, use `net.output port.finish`.
 
 ## path
 
@@ -1774,98 +1775,98 @@ Lexical operations over slash-separated path strings. Every argument and result 
 `( path -- path )` — Return the normalized directory portion before the last slash, or `.` when the path has no slash. `dirname` of `/a` is `/`.
 
 ### join
-`( segments -- path )` — Join a list of string segments with `/` and normalize the result. Empty segments are ignored; an empty or all-empty list yields `.`. A non-list or a non-string member is `` `type ``.
+`( segments -- path )` — Join a list of string segments with `/` and normalize the result. Empty segments are ignored; an empty or all-empty list yields `.`. A value that is not a list, or a member that is not a string, raises `` `type ``.
 
 ## port
 
-Factories, operation selectors, and endpoint selectors are opaque `` `port `` values exported through ordinary library bindings. Repeated lookup preserves identity. Selectors belong to their issuing module instance and resource kind; using another kind or the wrong capability variant raises `` `type ``. These borrowed capabilities are not transferable scope owners.
+Words that open host resources and run operations on them. A library exports its factories, operation selectors, and endpoint selectors as opaque `` `port `` values in ordinary bindings. Each lookup of the same binding returns the same port value. A selector belongs to the module instance that issued it and to one resource kind. Using a selector with a resource of another kind, or using the wrong kind of port where a selector is expected, raises `` `type ``. Factories and selectors are borrowed: no task scope owns them, so `@give` cannot transfer them.
 
-Exchanges are opaque `` `port `` values with their own task-scope ownership. An exchange survives the invocation that created it. Retaining or sending its value shares use; `@give` transfers its scope ownership. Exiting the owning scope aborts outstanding work and joins cancellation cleanup.
+An exchange is an opaque `` `port `` value for one running operation, and a task scope owns it. An exchange outlives the invocation that created it. Keeping the exchange value or sending it to another task shares its use; only `@give` transfers its ownership. When the owning task scope exits, the exchange aborts its outstanding work, and the exit waits until the exchange's cancellation cleanup has finished.
 
-New child resources carried by a result or message remain provisionally owned until `port.result` or `port.receive` succeeds. A claim publishes all attached children into the receiving scope together; failed publication retains the source and its owners. Discarding an unclaimed result or queued message closes its provisional children, and exchange cleanup joins their retirement. Already published capabilities share use without moving scope ownership. Children declare whether they depend on their issuing parent. Parent closure closes and joins dependent children even after `@give`; independent children remain usable in their receiving scope. Closed children remain opaque identities.
+A result or a message may contain new child resources. Those children remain provisionally owned until `port.result` or `port.receive` succeeds. A successful claim transfers all of the attached children to the receiving task scope at once. If that transfer fails, the result or message keeps its children, and their owners do not change. Discarding an unclaimed result or a queued message closes its provisional children, and the exchange's cleanup waits until those children have been destroyed. A port that already had an owner before it was attached shares its use and keeps its owner. Each child declares whether it depends on the parent that issued it. Closing a parent closes its dependent children and waits for them, even after `@give` has moved them. An independent child remains usable in the task scope that received it. A closed child remains an opaque value that keeps its identity.
 
-For TCP resources, `port.shutdown` closes a listener or delivers a connection's accepted writes before closing its socket. Accepted connections remain independent of their listener. `port.close` may discard queued connection bytes. Both words join socket cleanup. For a process, `port.shutdown` requests process-group termination with the host's escalation policy; `port.close` requests immediate process-group kill. Both join process cleanup, including blocked pipe transport. A completed process wait exchange remains observable after resource closure; new wait operations require an open resource.
+For a TCP listener, `port.shutdown` closes the listener. For a TCP connection, `port.shutdown` first delivers the writes that the connection has accepted, and then it closes the socket. A connection that a listener accepted remains open when the listener closes. `port.close` may discard connection bytes that are still queued. Both words wait until the socket's cleanup has finished. For a process, `port.shutdown` requests termination of the process group, escalating as the host's policy specifies, and `port.close` requests that the process group be killed at once. Both words wait until the process cleanup has finished, including any pipe transfer that is blocked. A process wait exchange that has completed remains observable after the resource closes, but a new wait operation requires an open resource.
 
-A cancelled exchange raises `` `cancelled `` from `port.await` and `port.result`. Observation does not consume the result. Operations that produce only stream output have `[]` as their result. Input finish, output EOF, completion, and cleanup are distinct events. An active cancellation releases its controller lane only after acknowledgement and return; a controller that cannot restore reusable state closes its resource.
+`port.await` and `port.result` raise `` `cancelled `` for a cancelled exchange. Observing an exchange does not consume its result. An operation that produces only stream output has `[]` as its result. Finishing input, reaching the end of output, completion, and cleanup are four separate events. When an operation is cancelled while it runs, its operation lane becomes free only after the controller acknowledges the cancellation and returns. A controller that cannot restore a reusable state closes its resource.
 
-Endpoints may belong to a resource or to one exchange. Resource endpoints retain their direction and buffered data across exchange completion; finishing a resource endpoint or closing its resource ends that direction. A message may carry a sender through which its recipient replies to a backend request. Such a sender retains only its permitted direction; request identifiers, notifications, and response ordering follow the issuing library's protocol. Endpoint capabilities preserve the source identity and cannot be transferred independently with `@give`. A selector from another issuing kind, or a read or write through the wrong direction, raises `` `type ``; an endpoint not permitted by its source raises `` `domain ``. Buffered output remains readable before a terminal failure is raised. Once observed, EOF remains stable through later exchange failure or resource cleanup. An early input consumer exit wakes blocked writers with `` `io ``. Streaming callers must drain independent outputs concurrently when necessary for progress; waiting for completion does not drain them.
+An endpoint belongs either to a resource or to one exchange. An endpoint of a resource keeps its direction and its buffered data after an exchange completes. Finishing that endpoint, or closing its resource, ends that direction. A message may contain a sender, which the recipient uses to reply to a request from the resource's backend. Such a sender permits only its own direction. The issuing library's protocol defines request identifiers, notifications, and the order of responses. An endpoint keeps the identity of its source, and `@give` cannot transfer an endpoint separately from its source. An endpoint selector of another resource kind, or a read or write in the wrong direction, raises `` `type ``. An endpoint that its source does not permit raises `` `domain ``. A program can read buffered output before the terminal failure is raised. After a read returns the end of input, every later read also returns the end of input, even if the exchange later fails or the resource is cleaned up. When the consumer of an input exits early, the writers that are blocked on that input wake and raise `` `io ``. Waiting for completion does not drain the outputs, so a program that streams independent outputs must drain them concurrently when the operation needs that in order to make progress.
 
-`port.call` is an ECL composition. It closes the exchange before returning its result or re-raising its terminal error. It leaves the resource with its owner.
+`port.call` is written in ECL from the other words of this module. It closes the exchange before it returns the result or re-raises the exchange's terminal error, and it does not change the resource's owner.
 
-Configuration and initial requests may contain integers, floats, characters, symbols, lists, dictionaries, and port capabilities. Executable words, tasks, and modules are rejected recursively with `` `type ``. Each value is bounded by 64 KiB of scalar/text bytes, 4,096 nodes, and 16 capability occurrences; exceeding a bound raises `` `overflow `` before initialization or admission. Retaining an existing resource in a request shares use and does not transfer its scope.
+A configuration or an initial request may contain integers, floats, characters, symbols, lists, dictionaries, and ports. An executable word, a task, or a module anywhere inside the value raises `` `type ``. Each value is limited to 64 KiB of scalar and text bytes, 4,096 nodes, and 16 port occurrences. A value that exceeds a limit raises `` `overflow `` before the resource is initialized or the operation is accepted. Including an existing resource in a request shares its use and does not transfer its ownership.
 
-Messages and terminal results use the same structured-value bounds. Default message capacity is 16 per endpoint and a shared 1 MiB byte budget per resource. A controller-held message retains its capacity reservation until forwarded, returned as a result, or discarded. This permits forwarding when the shared budget is full. Exceeding the resource's entire byte budget raises `` `overflow ``; temporary saturation parks the producer. Receiving is competing consumption, not broadcast. Event construction failure leaves the message queued. A receiving scope that has begun closing cannot consume a message or result; the claim fails with `` `cancelled `` without consuming the source. Abortive close discards queued messages and unclaimed results; a discarded successful result raises `` `io `` if claimed later. Completion observation remains repeatable. Existing capabilities in messages share use and retain their owner.
+Messages and terminal results have the same limits as requests. By default, each endpoint holds at most 16 messages, and all endpoints of a resource share a budget of 1 MiB of message bytes. A message that a controller holds keeps its reserved capacity until the controller forwards it, returns it as a result, or discards it, so the controller can forward a message even when the shared budget is full. A message larger than the resource's whole byte budget raises `` `overflow ``. When the budget is only temporarily full, the sender parks until capacity is available. Receivers compete for messages: each message goes to one receiver and is not broadcast. If the event for a message cannot be constructed, the message stays queued. A receiver whose task scope has begun closing cannot consume a message or a result: the claim raises `` `cancelled `` and does not consume the message or result. An abortive close, by `port.close` or by the owning task scope exiting, discards queued messages and unclaimed results, and a later claim of a discarded successful result raises `` `io ``. Reading completion can be repeated. A port that already existed before it was placed in a message shares its use and keeps its owner.
 
 #### Operations
 
 | Word | Effect | Contract |
 |---|---|---|
-| `port.open` | `( factory config -- resource )` | Initialize a resource and publish it into the calling scope. Failure joins cleanup through that scope. |
-| `port.begin` | `( resource operation request -- exchange )` | Admit a registered operation on its declared FIFO lane, parking while admission capacity is full. |
-| `port.call` | `( resource operation request -- value )` | Begin, claim the result, and close the exchange. Requires no additional streaming input or output. |
-| `port.endpoint` | `( source selector -- endpoint )` | Borrow a direction-specific endpoint supported by its resource or permitted by its exchange's operation. Supports registered byte and message endpoints; a byte endpoint is a stream for the `stream` words. |
-| `port.send` | `( sender message -- )` | Enqueue one complete structured message atomically, parking under pressure. Empty values are valid messages. |
-| `port.receive` | `( receiver -- event )` | Return `{kind message value value}` or `{kind eof}`. Overlapping receivers raise `` `contract ``. |
-| `port.finish` | `( endpoint -- )` | Finish a writable byte endpoint or message sender after accepted writes or sends drain, so its reader sees EOF or `{kind eof}`. Idempotent; later writes or sends raise `` `io ``. |
-| `port.await` | `( exchange -- )` | Wait for successful completion or raise the terminal error. Repeatable; does not drain output. |
-| `port.result` | `( exchange -- value )` | Wait and claim the terminal result once. A later successful-result claim raises `` `contract ``. |
-| `port.cancel` | `( exchange -- )` | Request cancellation idempotently. Completion remains observable and waits for controller return. |
-| `port.shutdown` | `( resource -- )` | Stop new admission, perform registered graceful shutdown, and join cleanup. Unsupported resources raise `` `domain ``. Repeated calls observe the same outcome. |
-| `port.close` | `( resource-or-exchange -- )` | Abort and join cleanup. Idempotent for every resource and exchange. |
+| `port.open` | `( factory config -- resource )` | Initialize a resource and transfer it to the calling task scope. If initialization fails, the word waits until the resource's cleanup has finished before it raises. |
+| `port.begin` | `( resource operation request -- exchange )` | Begin a registered operation on its declared operation lane, which serves operations in the order they arrive. The word parks while the lane's capacity is full. |
+| `port.call` | `( resource operation request -- value )` | Begin an operation, claim its result, and close the exchange. Use it only when the operation needs no streaming input or output. |
+| `port.endpoint` | `( source selector -- endpoint )` | Return a borrowed endpoint for one direction. The resource must support the endpoint, or the exchange's operation must permit it. Registered byte endpoints and message endpoints are supported, and a byte endpoint is a stream for the `stream` words. |
+| `port.send` | `( sender message -- )` | Queue one complete structured message: the whole message is queued, or none of it is. The word parks while the queue is full. An empty value is a valid message. |
+| `port.receive` | `( receiver -- event )` | Return `{kind message value value}` or `{kind eof}`. A receive that overlaps another receive on the same endpoint raises `` `contract ``. |
+| `port.finish` | `( endpoint -- )` | Finish a writable byte endpoint or a message sender. After the accepted writes or sends are delivered, its reader reads the end of input or receives `{kind eof}`. Finishing it again has no effect, and a later write or send raises `` `io ``. |
+| `port.await` | `( exchange -- )` | Wait for successful completion, or raise the terminal error. The word may be repeated, and it does not drain output. |
+| `port.result` | `( exchange -- value )` | Wait, and claim the terminal result. A result can be claimed once; a later claim of a successful result raises `` `contract ``. |
+| `port.cancel` | `( exchange -- )` | Request cancellation; requesting it again has no effect. Completion can still be awaited, and it happens only after the controller returns. |
+| `port.shutdown` | `( resource -- )` | Stop accepting new operations, perform the kind's registered graceful shutdown, and wait until cleanup has finished. A resource whose kind has no graceful shutdown raises `` `domain ``. A repeated call has the same outcome. |
+| `port.close` | `( resource-or-exchange -- )` | Abort, and wait until cleanup has finished. Closing any resource or exchange again has no effect. |
 
 ### await
-`( exchange -- )` — Observe completion without consuming the result or draining output.
+`( exchange -- )` — Wait until `exchange` completes, without consuming its result or draining its output.
 
 ### begin
-`( resource operation request -- exchange )` — Admit an operation with bounded structured parameters.
+`( resource operation request -- exchange )` — Begin the operation that `operation` selects on `resource`, with `request` as its parameters, and return the exchange. `request` must fit the structured-value limits.
 
 ### call
-`( resource operation request -- value )` — Begin an operation, claim its result, and close the exchange. Use only when no additional streaming input or output is required. Close the exchange before returning or re-raising its error.
+`( resource operation request -- value )` — Begin an operation, claim its result, and close the exchange. The exchange is closed before `call` returns the result or re-raises the exchange's error. Use `call` only when the operation needs no streaming input or output.
 
 ### cancel
-`( exchange -- )` — Request cancellation. Completion remains observable.
+`( exchange -- )` — Request cancellation of `exchange`. The exchange's completion can still be awaited afterward.
 
 ### close
-`( resource-or-exchange -- )` — Abort and join cleanup. Idempotent.
+`( resource-or-exchange -- )` — Abort a resource or an exchange, and wait until its cleanup has finished. Closing it again has no effect.
 
 ### endpoint
-`( source selector -- endpoint )` — Borrow an attenuated endpoint supported by its source.
+`( source selector -- endpoint )` — Return the endpoint of `source` that `selector` selects. The endpoint is borrowed from `source` and permits only the operations of its direction. A source that does not support the endpoint raises `domain.
 
 ### finish
-`( endpoint -- )` — Finish a writable endpoint after admitted writes or sends drain: a byte reader sees EOF, a message receiver {kind eof}. Idempotent; later writes or sends raise `io.
+`( endpoint -- )` — Finish a writable endpoint. After the writes or sends that it has already accepted are delivered, a byte reader reads the end of input and a message receiver receives {kind eof}. Finishing the endpoint again has no effect, and a later write or send raises `io.
 
 ### open
-`( factory config -- resource )` — Initialize a registered resource in the calling scope.
+`( factory config -- resource )` — Initialize a resource of the factory's registered kind from `config`. The calling task scope owns the resource.
 
 ### receive
-`( receiver -- event )` — Receive {kind message value value} or {kind eof}; one receiver may wait.
+`( receiver -- event )` — Receive the next message as {kind message value value}, or {kind eof}. Only one receiver may wait on an endpoint at a time; a second receiver raises `contract.
 
 ### result
-`( exchange -- value )` — Wait and claim a result once; a later claim raises `contract.
+`( exchange -- value )` — Wait until `exchange` completes, and claim its result. A result can be claimed only once; a later claim raises `contract.
 
 ### send
-`( sender message -- )` — Atomically enqueue one bounded structured message, including an empty value.
+`( sender message -- )` — Queue `message` on `sender` as one message: the whole message is queued, or none of it is. An empty value is a valid message. `message` must fit the structured-value limits.
 
 ### shutdown
-`( resource -- )` — Perform registered graceful shutdown and join cleanup. Unsupported resources raise `domain.
+`( resource -- )` — Shut `resource` down gracefully, as its kind specifies, and wait until its cleanup has finished. A resource whose kind has no graceful shutdown raises `domain.
 
 ## proc
 
-Subprocess ports with bounded live counts, queues, and capture sizes. Process creation is available as an ordinary standard-library operation. Executable access is determined by the operating system.
+Subprocess ports. The number of live processes, the queue sizes, and the capture sizes are bounded. Creating a process is an ordinary standard-library operation, and the operating system decides whether the program may run a given executable.
 
-`proc.spawn` creates a process resource subject to the common structured-value and process limits. The resource supports the process words and the common `port` lifecycle words.
+`proc.spawn` creates a process resource, subject to the structured-value limits of `port` and to the process limits. The resource supports the words of this module and the lifecycle words of `port`.
 
-`proc.wait` has its own FIFO lane; `proc.terminate` and `proc.kill` share an independent control lane and do not wait for exit. Cancelling a wait leaves the process running. Process exit leaves the resource open for further operations; closing the resource prevents new operations and joins backend cleanup.
+`proc.wait` runs on its own operation lane, which serves waits in the order they arrive. `proc.terminate` and `proc.kill` share a separate control lane, and they do not wait for the process to exit. Cancelling a wait leaves the process running. When the process exits, the resource stays open for further operations. Closing the resource prevents new operations and waits until the backend's cleanup has finished.
 
-`proc.stdin`, `proc.stdout`, and `proc.stderr` borrow the process's byte streams. Stdin grants writing and finishing, so `stream.write` and `port.finish` apply; stdout and stderr grant reading, so `stream.read`, `stream.read-line`, `stream.read-all`, and the `io` readers apply. An endpoint is borrowed, so `port.close` on it is `` `type ``; close the resource instead. Their byte, EOF, and single-reader contracts are shared with the corresponding process words. Finishing stdin delivers accepted bytes before closing that direction, is idempotent, and rejects subsequent writes, including empty writes. Endpoints share permitted use without owning the resource; they cannot be transferred with `@give`.
+`proc.stdin`, `proc.stdout`, and `proc.stderr` return the process's byte streams as borrowed endpoints. The stdin endpoint permits writing and finishing, so `stream.write` and `port.finish` work on it. The stdout and stderr endpoints permit reading, so `stream.read`, `stream.read-line`, `stream.read-all`, and the `io` readers work on them. Because an endpoint is borrowed, `port.close` on it raises `` `type ``; close the resource instead. The endpoints follow the same rules for bytes, end of input, and single readers as the corresponding process words. Finishing stdin delivers the bytes already accepted and then closes that direction. Finishing stdin again has no effect, and every later write, including an empty write, is rejected. An endpoint permits its operations but does not own the resource, and `@give` cannot transfer it.
 
-A spawn specification is a dictionary whose keys are symbols, with only the fields `` `executable `` (required), `` `args ``, `` `cwd ``, and `` `env ``. The nested environment dictionary uses **string** keys.
+A spawn specification is a dictionary whose keys are symbols. Its only fields are `` `executable `` (required), `` `args ``, `` `cwd ``, and `` `env ``. The nested environment dictionary uses **string** keys.
 
-Paths, arguments, and environment strings cannot contain NUL. Environment names must be nonempty and contain no `=`. The child inherits nothing from the interpreter's environment: `` `env `` is exactly what it sees, and omitting it starts the child with an empty environment. Forward a host variable explicitly with `getenv`, for example `{} "HOME" dup getenv put`. There is no shell-command form, expansion, or `PATH` search: spaces and shell metacharacters in an argument are passed literally. Unknown fields and missing `` `executable `` are `` `domain ``; non-symbol keys and wrongly typed fields are `` `type ``; invalid field values are `` `domain ``. Validation precedes process creation.
+Paths, arguments, and environment strings cannot contain NUL. Environment names must be nonempty and contain no `=`. The child inherits nothing from the interpreter's environment: its environment is exactly `` `env ``, and a specification without `` `env `` starts the child with an empty environment. Forward a host variable explicitly with `getenv`, for example `{} "HOME" dup getenv put`. There is no shell-command form, no expansion, and no `PATH` search, so spaces and shell metacharacters in an argument are passed literally. An unknown field or a missing `` `executable `` raises `` `domain ``. A key that is not a symbol, or a field of the wrong type, raises `` `type ``. An invalid field value raises `` `domain ``. The specification is validated before the process is created.
 
-Prefer `proc.run` when the output fits a known bound. With `proc.spawn`, feed stdin and drain **both** output pipes concurrently when they can fill. A child may wait for stdin EOF before exiting, so finish it with `proc.stdin port.finish` when feeding is complete. `proc.wait` does not drain output: waiting first can deadlock on a full pipe. Reads may split text characters or application messages across chunks. Close the resource with `port.close` when finished; waiting for exit does not close it.
+Prefer `proc.run` when the output fits a known bound. With `proc.spawn`, a program must feed stdin and drain **both** output pipes concurrently when the pipes can fill. A child may wait for the end of stdin before it exits, so finish stdin with `proc.stdin port.finish` after feeding it. `proc.wait` does not drain output, so a program that waits before it drains can deadlock on a full pipe. One read may split a text character or an application message across chunks. Close the resource with `port.close` after use, because waiting for exit does not close it.
 
-Bytes are ordinary integer lists whose elements are all in `0...255`. Process streams do not decode Unicode. A port is an opaque identity capability that prints `<port:N>` and has type `` `port ``; it exposes no PID and cannot be passed through JSON. Native words can view and forward its opaque identity.
+Bytes are ordinary lists of integers in `0...255`. Process streams do not decode Unicode. A process resource is an opaque `` `port `` value that prints as `<port:N>`. It does not expose the process id, and it cannot be passed through JSON. Native words can read its opaque identity and forward it.
 
 #### Spawn specification
 
@@ -1905,59 +1906,59 @@ text for stdin and `chars` to decode complete UTF-8 output. Arbitrary process
 output may not be valid UTF-8.
 
 ### kill
-`( resource -- )` — Request force termination of the process group and arrange direct-child reap. Idempotent and safe after natural exit while the resource remains open. This does not wait for exit; use `proc.wait` to observe termination and `port.close` to join cleanup.
+`( resource -- )` — Request forced termination of the process group, and arrange for the direct child to be reaped. `kill` does not wait for exit. Calling `kill` again has no further effect, and it is safe after the process has exited on its own, as long as the resource is open. Use `proc.wait` to wait for termination, and `port.close` to close the resource and wait for cleanup.
 
 ### spawn
-`( spec -- resource )` — Start the directly specified, authorized executable with stdin, stdout, and stderr pipes. `spec` is a symbol-keyed dictionary:
+`( spec -- resource )` — Start the executable that `spec` specifies, with pipes for stdin, stdout, and stderr, and return the process resource. `spec` is a symbol-keyed dictionary:
 - `` `executable ``, required: an absolute path string.
 - `` `args ``: a list of argument strings, default `[]`; it excludes the executable name.
 - `` `cwd ``: an absolute path string without `.` or `..` components, default the host-configured starting directory.
 - `` `env ``: a string-to-string dictionary that is the child's complete environment, default `{}`. Nothing is inherited; forward host variables explicitly with `getenv`.
 
-Strings must not contain NUL, and environment names must be nonempty and contain no `=`. There is no shell expansion or `PATH` search. Unknown fields, invalid values, or denied authority are `` `domain ``; wrong field types are `` `type ``; launch failures are `` `io ``.
+Strings must not contain NUL, and environment names must be nonempty and contain no `=`. There is no shell expansion and no `PATH` search. An unknown field, an invalid value, or denied authority raises `` `domain ``; a field of the wrong type raises `` `type ``; a launch failure raises `` `io ``.
 
-The child and its process group, pipe tasks, and spawning task-scope membership commit before the port becomes visible. The calling task scope owns the live child: scope closure cancels the process group and waits for reap even if a port value remains stored elsewhere. Returning or storing the port does not detach it; `@give` is the one way to change owner, and the unit it is given to kills the group when it ends. Use `proc.run` for bounded capture, or drain both output streams concurrently.
+The child, its process group, its pipe tasks, and its membership in the calling task scope are all established before `spawn` returns the port. The calling task scope owns the live child. When that task scope closes, it signals the process group and waits until the child is reaped, even if a copy of the port value is stored elsewhere. Returning or storing the port does not change its owner. Only `@give` changes the owner, and the unit that receives the port kills the process group when that unit ends. Use `proc.run` for bounded capture, or drain both output streams concurrently.
 
 ### stderr
-`( resource -- stream )` — The process's stderr as a readable byte endpoint, with `stdout`'s contract.
+`( resource -- stream )` — Return the process's stderr as a readable byte endpoint. It follows the same rules as `stdout`.
 
 ### stdin
-`( resource -- stream )` — The process's stdin as a writable byte endpoint for `stream.write` and `port.finish`. Each call borrows a new endpoint value over the same pipe; the pipe closes with the process resource, so the value is `` `type `` to `port.close`.
+`( resource -- stream )` — Return the process's stdin as a writable byte endpoint for `stream.write` and `port.finish`. Each call returns a new borrowed endpoint value for the same pipe. The pipe closes with the process resource, so `port.close` on the endpoint raises `` `type ``.
 
 ### stdout
-`( resource -- stream )` — The process's stdout as a readable byte endpoint for `stream.read`, `stream.read-line`, `stream.read-all`, and the `io` readers. Each call borrows a new endpoint value over the same pipe, and a line reader's read-ahead belongs to the value, so read lines through one value. Drain stderr concurrently when it can fill, or use `proc.run` to capture both streams.
+`( resource -- stream )` — Return the process's stdout as a readable byte endpoint for `stream.read`, `stream.read-line`, `stream.read-all`, and the `io` readers. Each call returns a new borrowed endpoint value for the same pipe. A line reader's read-ahead belongs to the endpoint value, so read all lines through one value. Drain stderr concurrently when it can fill, or use `proc.run` to capture both streams.
 
 ### terminate
-`( resource -- )` — Request ordinary termination of the process group without waiting for exit, escalating to force termination during cleanup when needed. Idempotent and safe after natural exit while the resource remains open. Use `proc.wait` to observe termination and `port.close` to join cleanup.
+`( resource -- )` — Request ordinary termination of the process group, and return without waiting for exit. During cleanup, the termination escalates to forced termination when needed. Calling `terminate` again has no further effect, and it is safe after the process has exited on its own, as long as the resource is open. Use `proc.wait` to wait for termination, and `port.close` to close the resource and wait for cleanup.
 
 ### wait
-`( resource -- termination )` — Park until direct-child termination without draining stdout or stderr, and return the immutable terminal result:
+`( resource -- termination )` — Park until the direct child terminates, and return its termination as one of these dictionaries:
 - `{kind exited code n}`;
 - `{kind signaled signal n}`;
 - `{kind stopped signal n}`; or
 - `{kind unknown status n}`.
 
-Any number of waiters and later calls receive the same dictionary. A nonzero exit code is ordinary termination data, not an ECL error. A pipe failure raises `` `io ``. Output pipes can fill and prevent exit, so drain both concurrently or use `proc.run`. Waiting requires an open resource; after closure, observe a previously completed exchange instead of admitting another wait. This leaves the resource open; use `port.close` to join cleanup.
+`wait` does not drain stdout or stderr. Every waiter, and every later call, receives the same dictionary. A nonzero exit code is ordinary termination data, not an ECL error. A pipe failure raises `` `io ``. Full output pipes can prevent the child from exiting, so drain both pipes concurrently or use `proc.run`. `wait` requires an open resource. After the resource closes, a program can await a wait exchange that completed earlier, but it cannot begin another wait. `wait` leaves the resource open; use `port.close` to close it and wait for cleanup.
 
 ### read-stderr
-`( resource max -- bytes )` — Read at most positive integer `max` bytes from stderr, parking when no data is ready. Return exact integer bytes in `0...255`; `[]` means stable EOF, and later reads also return `[]`. Reads may be shorter than `max`. A non-integer maximum is `` `type ``; a nonpositive maximum is `` `domain ``; at most one stderr read may be pending, so overlap is `` `contract ``; pipe failure is `` `io ``. Drain stdout concurrently when it can fill, or use `proc.run` to capture both streams.
+`( resource max -- bytes )` — Read at most `max` bytes from stderr, where `max` is a positive integer. The read parks when no data is ready. The result is a list of integers in `0...255`, and it may be shorter than `max`. The result `[]` means the end of output, and every later read also returns `[]`. A `max` that is not an integer raises `` `type ``, and a `max` that is not positive raises `` `domain ``. Only one stderr read may be pending at a time, so an overlapping read raises `` `contract ``. A pipe failure raises `` `io ``. Drain stdout concurrently when it can fill, or use `proc.run` to capture both streams.
 
 ### read-stdout
-`( resource max -- bytes )` — Read at most positive integer `max` bytes from stdout, parking when no data is ready. Return exact integer bytes in `0...255`; `[]` means stable EOF, and later reads also return `[]`. Reads may be shorter than `max`. A non-integer maximum is `` `type ``; a nonpositive maximum is `` `domain ``; at most one stdout read may be pending, so overlap is `` `contract ``; pipe failure is `` `io ``. Use `chars` to decode UTF-8. Drain stderr concurrently when it can fill, or use `proc.run` to capture both streams.
+`( resource max -- bytes )` — Read at most `max` bytes from stdout, where `max` is a positive integer. The read parks when no data is ready. The result is a list of integers in `0...255`, and it may be shorter than `max`. The result `[]` means the end of output, and every later read also returns `[]`. A `max` that is not an integer raises `` `type ``, and a `max` that is not positive raises `` `domain ``. Only one stdout read may be pending at a time, so an overlapping read raises `` `contract ``. A pipe failure raises `` `io ``. Use `chars` to decode UTF-8. Drain stderr concurrently when it can fill, or use `proc.run` to capture both streams.
 
 ### write
-`( resource bytes -- )` — Queue exact stdin bytes, a list of integers in `0...255`, parking under bounded pressure. Convert text with `bytes`. Calls are serialized in scheduler-arrival order and each call's bytes remain contiguous. A non-list is `` `type ``; invalid byte elements are `` `domain ``; finished, closed, or broken stdin is `` `io ``. Acceptance does not mean all bytes have reached the child. Drain stdout and stderr concurrently to avoid pipe deadlock.
+`( resource bytes -- )` — Queue `bytes`, a list of integers in `0...255`, for the process's stdin. The write parks while the bounded queue is full. Convert text with `bytes`. Concurrent calls are served in the order in which they reach the scheduler, and each call's bytes stay contiguous. A value that is not a list raises `` `type ``; an element outside `0...255` raises `` `domain ``; a write to a finished, closed, or broken stdin raises `` `io ``. When `write` returns, the bytes have been accepted, but they may not all have reached the child yet. Drain stdout and stderr concurrently to avoid a pipe deadlock.
 
 ### run
-`( spec -- result )` — Spawn through the ordinary port controller, supply all stdin while draining stdout and stderr concurrently, wait for direct-child reap, join cleanup, and return `{term termination stdout stdout-bytes stderr stderr-bytes}`. `spec` takes the `proc.spawn` fields under the same path, string, and host-authority rules, plus these optional run-only fields, which `proc.spawn` rejects:
-- `` `stdin ``: a list of integer bytes in `0...255`, default `[]`; strings require explicit `bytes` conversion.
+`( spec -- result )` — Run a process to completion and return `{term termination stdout stdout-bytes stderr stderr-bytes}`. `run` spawns the process through the ordinary port controller, writes all of stdin while it drains stdout and stderr concurrently, waits until the direct child is reaped, and waits for cleanup. `spec` takes the `proc.spawn` fields, under the same rules for paths, strings, and host authority, plus these optional run-only fields, which `proc.spawn` rejects:
+- `` `stdin ``: a list of integer bytes in `0...255`, default `[]`; convert a string with `bytes`.
 - `` `stdout-limit ``: a nonnegative integer maximum of total captured stdout bytes, default the host stdout capture maximum.
 - `` `stderr-limit ``: a nonnegative integer maximum of total captured stderr bytes, default the host stderr capture maximum.
-- `` `timeout-ms ``: a nonnegative integer deadline in milliseconds covering spawn and execution; omitted means no process deadline, while scheduler cancellation remains effective.
+- `` `timeout-ms ``: a nonnegative integer deadline in milliseconds that covers spawning and execution. Without it, the process has no deadline, but cancellation still applies.
 
-Each capture limit must be no larger than its host maximum, and zero permits only empty output on that stream. Stdin is finished after feeding, including when omitted. The result always contains all three keys: `` `term `` has the `proc.wait` shape, and `` `stdout `` and `` `stderr `` are byte lists, empty when nothing was captured. Nonzero exit codes are returned as data; inspect `` `term `` to decide whether the command succeeded, and decode output explicitly with `chars`.
+Each capture limit must be no larger than its host maximum, and a limit of zero permits only empty output on that stream. Stdin is finished after it is written, even when `` `stdin `` is omitted. The result always contains all three keys: `` `term `` has the `proc.wait` shape, and `` `stdout `` and `` `stderr `` are byte lists, which are empty when nothing was captured. A nonzero exit code is returned as data, so inspect `` `term `` to decide whether the command succeeded, and decode output explicitly with `chars`.
 
-Capture overflow kills and cleans the process before raising `` `overflow ``. Deadline expiry does the same before raising `` `timeout ``; task cancellation raises `` `cancelled ``, also after joined cleanup. Wrong field types are `` `type ``; invalid values or denied authority are `` `domain ``; spawn, pipe, broken-input, and reap failures are `` `io ``. The deadline covers the child task that opens and runs the process. Output collectors enforce their limits independently; a failed collector cancels the remaining work and joins resource cleanup. Successful input acceptance is distinct from backend pipe completion, and a later broken pipe still fails the run.
+When a capture exceeds its limit, `run` kills and cleans up the process, and then raises `` `overflow ``. When the deadline expires, `run` does the same and then raises `` `timeout ``. When the task is cancelled, `run` raises `` `cancelled ``, also after cleanup has finished. A field of the wrong type raises `` `type ``; an invalid value or denied authority raises `` `domain ``; a failure to spawn, a pipe failure, broken input, or a failure to reap raises `` `io ``. The deadline covers the child task that opens and runs the process. Each output collector enforces its own limit, and a collector that fails cancels the remaining work and waits for the resource's cleanup. Writing stdin successfully does not mean that the pipe has delivered the bytes, so a pipe that breaks later still fails the run.
 
 ## rand
 
@@ -2078,7 +2079,7 @@ Operations on the conventional `result` dict.
 Inert inspection of ECL source: what a source declares, found by the reader's discovery rule without evaluating it.
 
 ### declarations
-`( quotation -- list )` — Inspect parsed source without executing it. Return the symbols immediately preceding top-level `@defm` words, in source order. Preserve duplicate names and report literal spellings without validating namespace or export policy. Ignore computed names and declarations inside quotations, lists, dictionaries, strings, or comments.
+`( quotation -- list )` — Inspect parsed source without executing it, and return the symbols that immediately precede top-level `@defm` words, in source order. Duplicate names are kept, and each name is reported as it is spelled, without checking the namespace or export rules. Computed names, and declarations inside quotations, lists, dictionaries, strings, or comments, are ignored.
 
 #### Examples
 
@@ -2092,7 +2093,7 @@ Inert inspection of ECL source: what a source declares, found by the reader's di
 Operations on strings.
 
 ### format
-`( values template -- string )` — Interpolate positional `{}` placeholders. Strings are rendered verbatim; other values are rendered with `str`. User `{{` and `}}` to emit literal braces.
+`( values template -- string )` — Interpolate positional `{}` placeholders. Strings are rendered verbatim; other values are rendered with `str`. Use `{{` and `}}` to emit literal braces.
 
 #### Examples
 
@@ -2105,7 +2106,7 @@ Operations on strings.
 `( strings separator -- string )` — Join `strings` with `separator`.
 
 ### split
-`( string separator -- parts )` — Split `string` at every occurrence of `separator`. When `separator` is "", then `parts` will be a list of single-codepoint strings.
+`( string separator -- parts )` — Split `string` at every occurrence of `separator`. When `separator` is "", `parts` is a list of single-codepoint strings.
 
 #### Examples
 
@@ -2186,28 +2187,28 @@ Operations on strings.
 
 ## stream
 
-Byte streams. A stream is a byte endpoint: the standard devices, a file opened with `fs.open-reader`, a process pipe from `proc.stdin`, `proc.stdout`, or `proc.stderr`, and a connection's endpoints are all one kind to the words here, which provide the operations every byte endpoint shares. Nothing in `stream` decodes or encodes text: that is `io`. A read of either kind may leave bytes read ahead with the endpoint value, so a program that reads lines keeps the value it reads them through.
+Byte streams. A stream is a byte endpoint. The standard streams, a file opened with `fs.open-reader`, the process pipes that `proc.stdin`, `proc.stdout`, and `proc.stderr` return, and the two directions of a connection are all streams, and every word in this module works on each of them. The words in `stream` do not decode or encode text; the `io` module does that. Both `read` and `read-line` may leave bytes read ahead with the stream value, so a program that reads lines must keep the value that it reads them through.
 
 ### err
-`( -- stream )` — Return a handle to stderr.
+`( -- stream )` — Return the standard error stream.
 
 ### in
-`( -- stream )` — Return a handle to stdin.
+`( -- stream )` — Return the standard input stream.
 
 ### out
-`( -- stream )` — Return a handle to stdout.
+`( -- stream )` — Return the standard output stream.
 
 ### read
-`( stream max -- bytes )` — Read at most `max` bytes from `stream`, parking until data or EOF.
+`( stream max -- bytes )` — Read at most `max` bytes from `stream`. The read parks until data is available or the stream reaches the end of input.
 
 ### read-all
-`( stream -- bytes )` — Read to EOF and return every byte as one list. A later `read-all` on the same endpoint returns `[]`. Errors are `read`'s.
+`( stream -- bytes )` — Read to the end of input and return every byte as one list. A later `read-all` on the same stream returns `[]`. `read-all` raises the same errors as `read`.
 
 ### read-line
 `( stream -- bytes )` — Read through the next newline and return those bytes, including \n.
 
 ### write
-`( stream data -- )` — Write bytes. `data` is a list of integer bytes in `0...255`, or a list of such lists, written contiguously in order, so a program assembling output from pieces need not join them first. A string is `` `type ``: encode text with `io.write`. Invalid byte elements are `` `domain ``; a finished endpoint or transport failure is `` `io ``.
+`( stream data -- )` — Write bytes. `data` is a list of integer bytes in `0...255`, or a list of such lists. The lists are written contiguously and in order, so a program that assembles output from pieces does not need to join them first. A string raises `` `type ``; use `io.write` to encode and write text. A byte element outside `0...255` raises `` `domain ``. A write to a finished stream, or a transport failure, raises `` `io ``.
 
 ## table
 
@@ -2311,13 +2312,13 @@ dup ["region"] table.select ((first) each) each
 
 ## tar
 
-Hostile-input-safe tar reading and extraction. Binary payloads are ordinary lists of integers in `0...255`; compressed archives pass through [`gzip`](#gzip) first. `unpack` validates the whole archive before touching the filesystem, then publishes through the [`fs`](#fs) staging words.
+Tar reading and extraction that are safe against hostile input. Binary payloads are ordinary lists of integers in `0...255`, and a compressed archive must pass through [`gzip`](#gzip) first. `unpack` validates the whole archive before it changes the filesystem, and then it publishes the members through the [`fs`](#fs) staging words.
 
 ### read
-`( bytes -- members )` — Validate a tar byte list with the hostile-input parser and limits that `unpack` relies on, without filesystem writes, and return its members in archive order as `{path string kind symbol bytes list}`. Kinds are `` `file `` and `` `directory ``; a directory's bytes are `[]`. Unsafe, linked, special, duplicate, malformed, or over-limit members and invalid byte items are `` `domain ``; a non-list input is `` `type ``.
+`( bytes -- members )` — Validate a tar byte list with the same parser and limits for hostile input that `unpack` relies on, and return its members in archive order as `{path string kind symbol bytes list}` dictionaries. `read` writes nothing to the filesystem. The kinds are `` `file `` and `` `directory ``, and a directory's bytes are `[]`. An unsafe, linked, special, duplicate, malformed, or over-limit member, or an element that is not an integer in `0...255`, raises `` `domain ``; an input that is not a list raises `` `type ``.
 
 ### unpack
-`( root destination bytes -- regular-file-paths )` — Validate and atomically unpack a tar byte list beneath a previously absent `destination`, a canonical relative path under a filesystem root or directory resource. Return normalized regular-file paths in archive order.
+`( root destination bytes -- regular-file-paths )` — Validate a tar byte list and unpack it atomically at `destination`, which must not exist yet. `destination` is a canonical relative path under a filesystem root or a directory resource. Return the normalized paths of the regular files, in archive order.
 
 ## task
 
@@ -2377,7 +2378,7 @@ Request and reply:
 
 ## test.default
 
-The bundled runner is ordinary ECL policy over the closed `tests` / `@test` substrate. Projects may replace it with any public qualified runner word. The host supplies only catalog discovery, protected invocation, and root dispatch.
+The bundled test runner, written in ordinary ECL on top of the `tests` and `@test` words, which exist only in a test session. A project may replace it with any public qualified runner word. The host supplies only the discovery of the test catalog, protected invocation, and dispatch from the root.
 
 ### run
 `( -- )` — Discover every module's tests and invoke them sequentially, printing one `ok` or `FAIL` line to stderr for every result. Exit with status code 1 if any test failed.

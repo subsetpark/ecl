@@ -1,77 +1,92 @@
 ### module port
-(: "Factories, operation selectors, and endpoint selectors are opaque `` `port `` values exported
-    through ordinary library bindings. Repeated lookup preserves identity. Selectors belong to their
-    issuing module instance and resource kind; using another kind or the wrong capability variant
-    raises `` `type ``. These borrowed capabilities are not transferable scope owners.
+(: "Words that open host resources and run operations on them. A library exports its factories,
+    operation selectors, and endpoint selectors as opaque `` `port `` values in ordinary bindings.
+    Each lookup of the same binding returns the same port value. A selector belongs to the module
+    instance that issued it and to one resource kind. Using a selector with a resource of another
+    kind, or using the wrong kind of port where a selector is expected, raises `` `type ``.
+    Factories and selectors are borrowed: no task scope owns them, so `@give` cannot transfer them.
 
-    Exchanges are opaque `` `port `` values with their own task-scope ownership. An exchange
-    survives the invocation that created it. Retaining or sending its value shares use; `@give`
-    transfers its scope ownership. Exiting the owning scope aborts outstanding work and joins
-    cancellation cleanup.
+    An exchange is an opaque `` `port `` value for one running operation, and a task scope owns it.
+    An exchange outlives the invocation that created it. Keeping the exchange value or sending it to
+    another task shares its use; only `@give` transfers its ownership. When the owning task scope
+    exits, the exchange aborts its outstanding work, and the exit waits until the exchange's
+    cancellation cleanup has finished.
 
-    New child resources carried by a result or message remain provisionally owned until
-    `port.result` or `port.receive` succeeds. A claim publishes all attached children into the
-    receiving scope together; failed publication retains the source and its owners. Discarding an
-    unclaimed result or queued message closes its provisional children, and exchange cleanup joins
-    their retirement. Already published capabilities share use without moving scope ownership.
-    Children declare whether they depend on their issuing parent. Parent closure closes and joins
-    dependent children even after `@give`; independent children remain usable in their receiving
-    scope. Closed children remain opaque identities.
+    A result or a message may contain new child resources. Those children remain provisionally owned
+    until `port.result` or `port.receive` succeeds. A successful claim transfers all of the attached
+    children to the receiving task scope at once. If that transfer fails, the result or message
+    keeps its children, and their owners do not change. Discarding an unclaimed result or a queued
+    message closes its provisional children, and the exchange's cleanup waits until those children
+    have been destroyed. A port that already had an owner before it was attached shares its use and
+    keeps its owner. Each child declares whether it depends on the parent that issued it. Closing a
+    parent closes its dependent children and waits for them, even after `@give` has moved them. An
+    independent child remains usable in the task scope that received it. A closed child remains an
+    opaque value that keeps its identity.
 
-    For TCP resources, `port.shutdown` closes a listener or delivers a connection's accepted writes
-    before closing its socket. Accepted connections remain independent of their listener.
-    `port.close` may discard queued connection bytes. Both words join socket cleanup. For a process,
-    `port.shutdown` requests process-group termination with the host's escalation policy;
-    `port.close` requests immediate process-group kill. Both join process cleanup, including blocked
-    pipe transport. A completed process wait exchange remains observable after resource closure; new
-    wait operations require an open resource.
+    For a TCP listener, `port.shutdown` closes the listener. For a TCP connection, `port.shutdown`
+    first delivers the writes that the connection has accepted, and then it closes the socket. A
+    connection that a listener accepted remains open when the listener closes. `port.close` may
+    discard connection bytes that are still queued. Both words wait until the socket's cleanup has
+    finished. For a process, `port.shutdown` requests termination of the process group, escalating
+    as the host's policy specifies, and `port.close` requests that the process group be killed at
+    once. Both words wait until the process cleanup has finished, including any pipe transfer that
+    is blocked. A process wait exchange that has completed remains observable after the resource
+    closes, but a new wait operation requires an open resource.
 
-    A cancelled exchange raises `` `cancelled `` from `port.await` and `port.result`. Observation
-    does not consume the result. Operations that produce only stream output have `[]` as their
-    result. Input finish, output EOF, completion, and cleanup are distinct events. An active
-    cancellation releases its controller lane only after acknowledgement and return; a controller
-    that cannot restore reusable state closes its resource.
+    `port.await` and `port.result` raise `` `cancelled `` for a cancelled exchange. Observing an
+    exchange does not consume its result. An operation that produces only stream output has `[]` as
+    its result. Finishing input, reaching the end of output, completion, and cleanup are four
+    separate events. When an operation is cancelled while it runs, its operation lane becomes free
+    only after the controller acknowledges the cancellation and returns. A controller that cannot
+    restore a reusable state closes its resource.
 
-    Endpoints may belong to a resource or to one exchange. Resource endpoints retain their direction
-    and buffered data across exchange completion; finishing a resource endpoint or closing its
-    resource ends that direction. A message may carry a sender through which its recipient replies
-    to a backend request. Such a sender retains only its permitted direction; request identifiers,
-    notifications, and response ordering follow the issuing library's protocol. Endpoint
-    capabilities preserve the source identity and cannot be transferred independently with `@give`.
-    A selector from another issuing kind, or a read or write through the wrong direction, raises ``
-    `type ``; an endpoint not permitted by its source raises `` `domain ``. Buffered output remains
-    readable before a terminal failure is raised. Once observed, EOF remains stable through later
-    exchange failure or resource cleanup. An early input consumer exit wakes blocked writers with ``
-    `io ``. Streaming callers must drain independent outputs concurrently when necessary for
-    progress; waiting for completion does not drain them.
+    An endpoint belongs either to a resource or to one exchange. An endpoint of a resource keeps its
+    direction and its buffered data after an exchange completes. Finishing that endpoint, or closing
+    its resource, ends that direction. A message may contain a sender, which the recipient uses to
+    reply to a request from the resource's backend. Such a sender permits only its own direction.
+    The issuing library's protocol defines request identifiers, notifications, and the order of
+    responses. An endpoint keeps the identity of its source, and `@give` cannot transfer an endpoint
+    separately from its source. An endpoint selector of another resource kind, or a read or write in
+    the wrong direction, raises `` `type ``. An endpoint that its source does not permit raises ``
+    `domain ``. A program can read buffered output before the terminal failure is raised. After a
+    read returns the end of input, every later read also returns the end of input, even if the
+    exchange later fails or the resource is cleaned up. When the consumer of an input exits early,
+    the writers that are blocked on that input wake and raise `` `io ``. Waiting for completion does
+    not drain the outputs, so a program that streams independent outputs must drain them
+    concurrently when the operation needs that in order to make progress.
 
-    `port.call` is an ECL composition. It closes the exchange before returning its result or
-    re-raising its terminal error. It leaves the resource with its owner.
+    `port.call` is written in ECL from the other words of this module. It closes the exchange before
+    it returns the result or re-raises the exchange's terminal error, and it does not change the
+    resource's owner.
 
-    Configuration and initial requests may contain integers, floats, characters, symbols, lists,
-    dictionaries, and port capabilities. Executable words, tasks, and modules are rejected
-    recursively with `` `type ``. Each value is bounded by 64 KiB of scalar/text bytes, 4,096 nodes,
-    and 16 capability occurrences; exceeding a bound raises `` `overflow `` before initialization or
-    admission. Retaining an existing resource in a request shares use and does not transfer its
-    scope.
+    A configuration or an initial request may contain integers, floats, characters, symbols, lists,
+    dictionaries, and ports. An executable word, a task, or a module anywhere inside the value
+    raises `` `type ``. Each value is limited to 64 KiB of scalar and text bytes, 4,096 nodes, and
+    16 port occurrences. A value that exceeds a limit raises `` `overflow `` before the resource is
+    initialized or the operation is accepted. Including an existing resource in a request shares its
+    use and does not transfer its ownership.
 
-    Messages and terminal results use the same structured-value bounds. Default message capacity is
-    16 per endpoint and a shared 1 MiB byte budget per resource. A controller-held message retains
-    its capacity reservation until forwarded, returned as a result, or discarded. This permits
-    forwarding when the shared budget is full. Exceeding the resource's entire byte budget raises ``
-    `overflow ``; temporary saturation parks the producer. Receiving is competing consumption, not
-    broadcast. Event construction failure leaves the message queued. A receiving scope that has
-    begun closing cannot consume a message or result; the claim fails with `` `cancelled `` without
-    consuming the source. Abortive close discards queued messages and unclaimed results; a discarded
-    successful result raises `` `io `` if claimed later. Completion observation remains repeatable.
-    Existing capabilities in messages share use and retain their owner.")
+    Messages and terminal results have the same limits as requests. By default, each endpoint holds
+    at most 16 messages, and all endpoints of a resource share a budget of 1 MiB of message bytes. A
+    message that a controller holds keeps its reserved capacity until the controller forwards it,
+    returns it as a result, or discards it, so the controller can forward a message even when the
+    shared budget is full. A message larger than the resource's whole byte budget raises ``
+    `overflow ``. When the budget is only temporarily full, the sender parks until capacity is
+    available. Receivers compete for messages: each message goes to one receiver and is not
+    broadcast. If the event for a message cannot be constructed, the message stays queued. A
+    receiver whose task scope has begun closing cannot consume a message or a result: the claim
+    raises `` `cancelled `` and does not consume the message or result. An abortive close, by
+    `port.close` or by the owning task scope exiting, discards queued messages and unclaimed
+    results, and a later claim of a discarded successful result raises `` `io ``. Reading completion
+    can be repeated. A port that already existed before it was placed in a message shares its use
+    and keeps its owner.")
 (
  `port.core [open begin endpoint send receive finish await result cancel shutdown close] import
 
  ### def call
  (resource operation request -- value :
-  "Begin an operation, claim its result, and close the exchange. Use only when no additional
-   streaming input or output is required. Close the exchange before returning or re-raising its
-   error.")
+  "Begin an operation, claim its result, and close the exchange. The exchange is closed before
+   `call` returns the result or re-raises the exchange's error. Use `call` only when the operation
+   needs no streaming input or output.")
  (begin dup (result) cons @attempt swap close result.or-raise first) `call def
 ) `port @defm

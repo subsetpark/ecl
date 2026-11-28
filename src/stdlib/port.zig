@@ -1,4 +1,8 @@
-//! Common exchange observation and cleanup, independent of native invocations.
+//! Host primitives for the `port` module, and the byte-stream primitives that
+//! the `stream` module imports. The primitives open resources, begin and
+//! observe exchanges, move bytes and messages through endpoints, and clean up
+//! resources and exchanges. They do not depend on how a native library
+//! invokes an operation.
 const env = @import("../env.zig");
 const heap = @import("../heap.zig");
 const machine = @import("../machine.zig");
@@ -19,21 +23,21 @@ const exchanges = @import("../port_exchange.zig");
 
 /// The module's documentation, which `module-doc` reflects.
 pub const doc =
-    \\Host primitives behind the `port` module, which composes them into its public words.
+    \\Host primitives for the `port` module, which builds its public words from them.
 ;
 
 pub const words = [_]env.BuiltinWord{
-    .{ .name = "open", .effect = "factory config -- resource", .doc = "Initialize a registered resource in the calling scope.", .primitive = open },
-    .{ .name = "begin", .effect = "resource operation request -- exchange", .doc = "Admit an operation with bounded structured parameters.", .primitive = begin },
-    .{ .name = "endpoint", .effect = "source selector -- endpoint", .doc = "Borrow an attenuated endpoint supported by its source.", .primitive = endpoint },
-    .{ .name = "send", .effect = "sender message --", .doc = "Atomically enqueue one bounded structured message, including an empty value.", .primitive = send },
-    .{ .name = "receive", .effect = "receiver -- event", .doc = "Receive {kind message value value} or {kind eof}; one receiver may wait.", .primitive = receive },
-    .{ .name = "finish", .effect = "endpoint --", .doc = "Finish a writable endpoint after admitted writes or sends drain: a byte reader sees EOF, a message receiver {kind eof}. Idempotent; later writes or sends raise `io.", .primitive = finish },
-    .{ .name = "cancel", .effect = "exchange --", .doc = "Request cancellation. Completion remains observable.", .primitive = cancel },
-    .{ .name = "shutdown", .effect = "resource --", .doc = "Perform registered graceful shutdown and join cleanup. Unsupported resources raise `domain.", .primitive = shutdown },
-    .{ .name = "close", .effect = "resource-or-exchange --", .doc = "Abort and join cleanup. Idempotent.", .primitive = close },
-    .{ .name = "await", .effect = "exchange --", .doc = "Observe completion without consuming the result or draining output.", .primitive = awaitExchange },
-    .{ .name = "result", .effect = "exchange -- value", .doc = "Wait and claim a result once; a later claim raises `contract.", .primitive = result },
+    .{ .name = "open", .effect = "factory config -- resource", .doc = "Initialize a resource of the factory's registered kind from `config`. The calling task scope owns the resource.", .primitive = open },
+    .{ .name = "begin", .effect = "resource operation request -- exchange", .doc = "Begin the operation that `operation` selects on `resource`, with `request` as its parameters, and return the exchange. `request` must fit the structured-value limits.", .primitive = begin },
+    .{ .name = "endpoint", .effect = "source selector -- endpoint", .doc = "Return the endpoint of `source` that `selector` selects. The endpoint is borrowed from `source` and permits only the operations of its direction. A source that does not support the endpoint raises `domain.", .primitive = endpoint },
+    .{ .name = "send", .effect = "sender message --", .doc = "Queue `message` on `sender` as one message: the whole message is queued, or none of it is. An empty value is a valid message. `message` must fit the structured-value limits.", .primitive = send },
+    .{ .name = "receive", .effect = "receiver -- event", .doc = "Receive the next message as {kind message value value}, or {kind eof}. Only one receiver may wait on an endpoint at a time; a second receiver raises `contract.", .primitive = receive },
+    .{ .name = "finish", .effect = "endpoint --", .doc = "Finish a writable endpoint. After the writes or sends that it has already accepted are delivered, a byte reader reads the end of input and a message receiver receives {kind eof}. Finishing the endpoint again has no effect, and a later write or send raises `io.", .primitive = finish },
+    .{ .name = "cancel", .effect = "exchange --", .doc = "Request cancellation of `exchange`. The exchange's completion can still be awaited afterward.", .primitive = cancel },
+    .{ .name = "shutdown", .effect = "resource --", .doc = "Shut `resource` down gracefully, as its kind specifies, and wait until its cleanup has finished. A resource whose kind has no graceful shutdown raises `domain.", .primitive = shutdown },
+    .{ .name = "close", .effect = "resource-or-exchange --", .doc = "Abort a resource or an exchange, and wait until its cleanup has finished. Closing it again has no effect.", .primitive = close },
+    .{ .name = "await", .effect = "exchange --", .doc = "Wait until `exchange` completes, without consuming its result or draining its output.", .primitive = awaitExchange },
+    .{ .name = "result", .effect = "exchange -- value", .doc = "Wait until `exchange` completes, and claim its result. A result can be claimed only once; a later claim raises `contract.", .primitive = result },
 };
 
 fn endpoint(fiber: *machine.Fiber) machine.MachineError!void {
@@ -50,9 +54,11 @@ fn endpoint(fiber: *machine.Fiber) machine.MachineError!void {
     try fiber.pushOwned(item);
 }
 
-/// The byte-stream primitives belong to the `stream` module; `port` keeps the
-/// resource and exchange words. They live here because they share the
-/// endpoint and transfer machinery with the message words.
+/// Reads at most the requested number of bytes from a readable endpoint
+/// (`stream.read`). The byte-stream primitives belong to the `stream` module,
+/// and `port` keeps the resource and exchange words. The byte-stream
+/// primitives are defined here because they use the same endpoint and
+/// transfer code as the message words.
 pub fn read(fiber: *machine.Fiber) machine.MachineError!void {
     var maximum = try fiber.popValue();
     defer maximum.deinit();
@@ -70,10 +76,12 @@ pub fn read(fiber: *machine.Fiber) machine.MachineError!void {
     fiber.adoptDriver(driver);
 }
 
-/// `stream.read-line`: the bytes through the next newline, read a transport
-/// chunk at a time into the endpoint's read-ahead; what follows the newline
-/// stays there for the next read. At EOF the rest of the stream is the line,
-/// so `[]` means EOF and only EOF.
+/// Reads the bytes through the next newline (`stream.read-line`). The driver
+/// reads one transport chunk at a time into the endpoint's read-ahead buffer,
+/// and the bytes that follow the newline stay in that buffer for the next
+/// read. At the end of input, the rest of the stream is the line. Because
+/// every other line ends with a newline, the result is `[]` only at the end
+/// of input.
 pub fn readLine(fiber: *machine.Fiber) machine.MachineError!void {
     var item = try fiber.popValue();
     errdefer item.deinit();
@@ -88,8 +96,9 @@ pub fn readLine(fiber: *machine.Fiber) machine.MachineError!void {
 const LineReadDriver = struct {
     pub const address_stable_driver = {};
     pub const ownership: heap.DriverOwnership = .self_owned;
-    /// One transport read per step: a pipe hands over what it has, a file
-    /// this much.
+    /// The most bytes that one step requests from the transport. A pipe
+    /// returns the bytes it has available, and a file returns this many
+    /// unless it reaches the end.
     const chunk: usize = 64 * 1024;
     allocator: std.mem.Allocator,
     port: Value,
@@ -529,8 +538,9 @@ fn close(fiber: *machine.Fiber) machine.MachineError!void {
     });
 }
 
-/// Closing an endpoint that is its own resource: request the close, then
-/// park until its cleanup has joined, as closing the resource would.
+/// The driver that closes an endpoint that is its own resource. The driver
+/// first requests the close, and then it parks until the endpoint's cleanup
+/// has finished, as closing a resource does.
 const CloseEndpoint = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     owner: heap.Owned(Value),

@@ -1,4 +1,5 @@
-//! Language adapters for structured task operations.
+//! The builtin words for structured tasks and mailboxes: `@spawn`, `@give`,
+//! and the task module's words.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -14,8 +15,8 @@ const Value = value.Value;
 const Fiber = machine.Fiber;
 const MachineError = machine.MachineError;
 
-/// Whether `primitive` starts a task, whose code runs unseen and may
-/// change definitions.
+/// Whether `primitive` starts a task. A task's code is not visible to the
+/// caller, and that code may change definitions.
 pub fn starts(primitive: env.PrimitiveImpl) bool {
     return primitive == &spawn or primitive == &give;
 }
@@ -23,7 +24,7 @@ pub fn starts(primitive: env.PrimitiveImpl) bool {
 pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
     const definitions = comptime [_]env.BuiltinWord{
         .{ .name = "@spawn", .primitive = spawn, .effect = "quotation -- task", .doc = "Create a new task and evaluate `quotation`." },
-        .{ .name = "@give", .primitive = give, .effect = "ports quotation -- task", .doc = "Create a new task and evaluate `quotation`. The tasks's stack will be seeded with the contents of `ports`. Every port in `ports` additionally has its ownership transferred to the new task; the port's lifetime is determined by the lifetime of the task that owns it." },
+        .{ .name = "@give", .primitive = give, .effect = "ports quotation -- task", .doc = "Create a new task and evaluate `quotation`. The task's stack will be seeded with the contents of `ports`. Every port in `ports` additionally has its ownership transferred to the new task; the port's lifetime is determined by the lifetime of the task that owns it." },
     };
     try core.installBuiltins(&definitions);
 }
@@ -65,15 +66,16 @@ fn spawnTask(
     }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Io => fiber.fail(.io, "could not start scheduler worker threads"),
-        // Only a request carrying a transfer can refuse, and those callers
-        // replace this with the reason they recorded.
+        // Only a request that includes a transfer can be refused, and those
+        // callers replace this message with the reason they recorded.
         error.Transfer => fiber.fail(.domain, "could not give a port to the new unit"),
     };
 }
 
-/// A module body defines words and starts no tasks. Refusing at the
-/// constructor, before any operand is consumed, keeps every task owned by a
-/// task or the session root and never by an image under construction.
+/// Fails if the fiber is constructing a module. A module body defines words
+/// and starts no tasks. The constructor refuses before it consumes any
+/// operand, so every task is owned by a task or by the root task scope, and
+/// never by a module image under construction.
 fn refuseDuringConstruction(fiber: *Fiber, comptime constructor: []const u8) MachineError!void {
     if (fiber.inModuleConstruction()) return fiber.fail(
         .domain,
@@ -89,18 +91,22 @@ fn spawn(fiber: *Fiber) MachineError!void {
     try fiber.pushOwned(task);
 }
 
-/// The single source of truth for one `@give`: which ports it must move, how
-/// far each phase has got, and what has to be undone if a later port refuses.
-/// Storage is fixed, so the cursor is bounded by construction rather than by
-/// the caller's input, and every phase advances by a slice of a shared work
-/// budget. The same cursor serves both drivers: the prim's bounded driver
-/// advances validation and yields between slices, while preparation, rollback
-/// and commit are driven synchronously from inside `spawn`, where the child's
-/// scope already exists and a yield would expose half-moved ownership.
+/// The complete state of one `@give`: which ports it must move, how far each
+/// phase has progressed, and what must be undone if a later port is refused.
+/// The storage has a fixed size, so the cursor's work is bounded by that size
+/// rather than by the caller's input, and every phase advances in slices of a
+/// shared work budget. Two drivers use the same cursor:
+///
+/// - The primitive's bounded driver advances validation, and yields between
+///   slices.
+/// - `spawn` runs preparation, rollback, and commit synchronously, because at
+///   that point the child's task scope already exists, and a yield would
+///   expose ports whose ownership has only partly moved.
 pub const GiveCursor = struct {
     const Phase = enum { validating, preparing, rolling_back, committing, done };
 
-    /// What stopped the cursor, for the prim to turn into a language error.
+    /// The reason the cursor stopped, which the primitive turns into a
+    /// language error.
     const Refusal = union(enum) {
         none,
         not_a_port,
@@ -110,13 +116,14 @@ pub const GiveCursor = struct {
     origin: *heap.ScopeIdentity,
     moved: Value,
     count: usize,
-    /// Filled by validation, then read by preparation. An unused slot is
-    /// `null` rather than uninitialized, so the cursor has no garbage state.
+    /// The ports to move. Validation fills this array, and preparation reads
+    /// it. An unused entry is `null` rather than uninitialized, so the cursor
+    /// never holds undefined state.
     ports: [max_given_ports]?Value = @splat(null),
     prepared: [max_given_ports]?heap.PortTransfer = @splat(null),
     destination: ?*scheduler_api.TaskScope = null,
-    /// Room on the child's stack for every port, reserved by prepare and
-    /// filled by commit, so the child holds a port only once it owns it.
+    /// Space on the child's stack for every port. Preparation reserves it and
+    /// commit fills it, so the child holds a port only after it owns it.
     child_stack: ?machine.StackReservation = null,
     phase: Phase = .validating,
     index: usize = 0,
@@ -183,9 +190,9 @@ pub const GiveCursor = struct {
         return .complete;
     }
 
-    /// Run one phase to its end without yielding. Used for the phases that
-    /// must not be interrupted; the work is bounded by the cursor's fixed
-    /// storage, not by the caller's input.
+    /// Runs one phase to its end without yielding. The phases that must not be
+    /// interrupted use this function. Their work is bounded by the cursor's
+    /// fixed storage, not by the caller's input.
     fn run(self: *GiveCursor, phase: Phase) void {
         self.phase = phase;
         var budget = poll.unbounded();
@@ -227,8 +234,8 @@ pub const GiveCursor = struct {
         std.debug.assert(stack.complete());
     }
 
-    /// The reservation needs no undo: the spawn that failed discards the
-    /// child, and its stack is still empty.
+    /// Aborts the transfer. The stack reservation needs no undo, because the
+    /// failed spawn discards the child, and the child's stack is still empty.
     pub fn abortScopeTransfer(self: *GiveCursor) void {
         self.child_stack = null;
         self.run(.rolling_back);
@@ -237,8 +244,9 @@ pub const GiveCursor = struct {
 
 const max_given_ports = machine.max_given_ports;
 
-/// Validates the port list in bounded slices and then performs the spawn that
-/// moves them, so an oversized list cannot occupy a scheduler step.
+/// The driver for `@give`. It validates the port list in bounded slices and
+/// then performs the spawn that moves the ports, so a long list cannot fill
+/// one scheduler step.
 const GiveDriver = struct {
     pub const address_stable_driver = {};
     pub const ownership: heap.DriverOwnership = .self_owned;
@@ -286,8 +294,9 @@ const GiveDriver = struct {
     }
 };
 
-/// Takes the body only once the driver owns it; on failure its owner here
-/// still releases it.
+/// Implements `@give`. The driver takes the body only after the driver
+/// exists. If creating the driver fails, the local owner in this function
+/// still releases the body.
 fn give(fiber: *Fiber) MachineError!void {
     try refuseDuringConstruction(fiber, "@give");
     try fiber.require(2);
@@ -301,8 +310,9 @@ fn give(fiber: *Fiber) MachineError!void {
         return fiber.fail(.domain, "@give accepts at most 16 ports at once");
 
     const driver = try fiber.allocator.create(GiveDriver);
-    // Bind the list before building the driver: reading `driver.moved` from
-    // inside the literal that initializes it would depend on field order.
+    // Take the list before building the driver, because reading
+    // `driver.moved` inside the literal that initializes it would depend on
+    // field order.
     const moved_list = moved.take();
     driver.* = .{
         .moved = moved_list,
@@ -347,8 +357,9 @@ fn selfAddress(fiber: *Fiber) MachineError!void {
     try fiber.pushOwned(try own.createAddress(fiber.allocator));
 }
 
-/// The executing task's mailbox. The root has none: it owns tasks but is
-/// not one, so nothing could ever address it.
+/// Returns the executing task's mailbox, or fails with a domain error. A root
+/// unit has no mailbox, because it owns tasks but is not one, so nothing could
+/// ever send to it.
 fn ownMailbox(fiber: *Fiber, comptime word: []const u8) MachineError!*mailbox.Mailbox {
     return fiber.scheduling().scheduler.currentMailbox(fiber.scheduling().scope) orelse
         fiber.fail(.domain, word ++ " is legal only inside a task");
@@ -369,9 +380,10 @@ fn send(fiber: *Fiber) MachineError!void {
     });
 }
 
-/// Checks the payload for handles under the work budget, then queues it,
-/// parking for space while the target is full. The address value keeps the
-/// mailbox alive across the park.
+/// The driver for sending. It first checks the payload for task handles,
+/// within the work budget, and then queues it. While the target mailbox is
+/// full, the driver parks until there is space. The address value keeps the
+/// mailbox alive while the driver is parked.
 const SendDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     payload: heap.Owned(Value),
@@ -425,9 +437,10 @@ fn receiveFor(fiber: *Fiber) MachineError!void {
     try fiber.startDriver(ReceiveDriver{ .deadline = deadline });
 }
 
-/// Polls the executing task's own mailbox and parks until a message or the
-/// deadline wakes it; the deadline is checked against the scheduler clock
-/// after every wake, so a late message still wins over a timeout.
+/// The driver for receiving. It polls the executing task's own mailbox, and
+/// parks until a message or the deadline wakes it. After every wake, it polls
+/// the mailbox before it compares the deadline with the scheduler clock, so a
+/// message that arrives late is still received instead of a timeout.
 const ReceiveDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     deadline: ?scheduler_api.Deadline,

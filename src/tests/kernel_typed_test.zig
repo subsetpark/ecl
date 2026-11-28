@@ -1,16 +1,13 @@
-//! Proof surface for the monomorphic flat-leaf kernel migration (Step 14).
-//!
-//! Every test here is stubbed by the migration's first patch and implemented by
-//! exactly one later patch, cited in its `// PENDING: Patch N` comment. A stub
-//! that outlives its cited patch leaves the migration unfinished even when the
-//! suite passes.
+//! Proofs for the monomorphic kernels over flat typed leaves.
 //!
 //! These cases follow the `kernel_test_support.zig` conventions: whole-session
 //! behavioral cases on the traceless `test_heap.SessionHeap`, source strings
-//! only, no representation accessors and no inspection of implementation
-//! source. Typed-versus-generic parity reaches the generic reference through
-//! `list.fromValuesGeneric`, which builds a real generic-representation input
-//! and so exercises production semantics rather than a second kernel.
+//! only, no representation accessors, and no inspection of implementation
+//! source. Parity cases compare the typed route against the generic
+//! reference. They reach the generic reference through
+//! `list.fromValuesGeneric`, which builds a real input in the generic
+//! representation. Therefore the reference runs the production code rather
+//! than a second kernel.
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
 const test_heap = @import("test_heap.zig");
@@ -48,9 +45,9 @@ test "typed kernels: transitioning reduction seeds use bounded typed passes" {
             try std.testing.expectEqual(@as(usize, 1), items.len);
             try std.testing.expect(items[0] == .float);
             try std.testing.expectEqual(@as(f64, @floatFromInt(length)), items[0].float);
-            // Observe before cleanup starts another Fiber. The lower bound
-            // protects polling; the upper bound catches generic per-element
-            // dispatch even though it computes the same answer.
+            // Read the poll count before cleanup starts another fiber. The
+            // lower bound checks that the loop polls. The upper bound detects
+            // generic per-element dispatch, which computes the same result.
             const polls = runtime.lastPolls();
             try std.testing.expect(polls >= length / quantum);
             try std.testing.expect(polls <= length / quantum + 16);
@@ -87,11 +84,11 @@ test "typed kernels: block-checked float reductions report the scalar route's fa
     };
 }
 
-/// Renders one case's whole observable outcome: the stack as printed, or the
-/// error dict as printed. Comparing these strings compares values,
-/// representations, brackets, string forms, float bits, error kinds, messages,
-/// and failing indexes in one shot — which is exactly the parity clause 7 asks
-/// for, without any accessor into the representation itself.
+/// Renders everything that a program can see of one case's outcome: the stack
+/// as printed, or the error dict as printed. Comparing these strings compares
+/// values, representations, brackets, string forms, float bits, error kinds,
+/// messages, and failing indexes at once. This is exactly the parity that the
+/// typed kernels must keep, and it needs no accessor into the representation.
 fn outcome(runtime: *session.Session, inputs: []const value.Value, source: []const u8) ![]u8 {
     for (inputs) |item| try runtime.pushOwned(item);
     const rendered = switch (try runtime.runUnit("<typed-kernel-test>", source)) {
@@ -111,8 +108,8 @@ fn outcome(runtime: *session.Session, inputs: []const value.Value, source: []con
     return rendered;
 }
 
-/// A failing unit rolls its stack back to entry state, which still holds the
-/// pushed inputs, so every case ends by draining whatever is left.
+/// A failing unit restores the stack it started with, which still holds the
+/// pushed inputs. Therefore every case ends by popping whatever is left.
 fn clearStack(runtime: *session.Session) !void {
     while (runtime.stackItems().len != 0) {
         switch (try runtime.runUnit("<typed-kernel-cleanup>", "pop")) {
@@ -147,14 +144,15 @@ fn expectFaultRetainsInput(runtime: *session.Session, input: value.Value, source
     try clearStack(runtime);
 }
 
-/// The same values reached two ways: as the specialized leaf a typed loop
-/// dispatches on, and as a generic spine, which is the production generic route
-/// clause 8 requires the reference to come from.
+/// The same values in two representations: as the specialized leaf that a
+/// typed loop dispatches on, and as a generic spine. The generic spine takes
+/// the production generic route, which is where the reference result must
+/// come from.
 const Representation = enum { specialized, generic };
 
-/// Values handed to a session must come from that session's allocator: its
-/// release domain frees them. Every case therefore builds its inputs with the
-/// same allocator the session was created on.
+/// Values given to a session must come from that session's allocator, because
+/// its release domain frees them. Therefore every case builds its inputs with
+/// the same allocator that the session was created with.
 fn buildIntsOn(
     session_allocator: std.mem.Allocator,
     representation: Representation,
@@ -279,12 +277,12 @@ const Inputs = union(enum) {
 };
 
 /// An empty result keeps its operand's representation, and printing shows that
-/// choice as brackets: an empty typed leaf renders `[]`, an empty spine `()`.
-/// The two operands of a parity case are the same values in different
-/// representations, so an empty result legitimately renders differently for a
-/// reason that has nothing to do with which route ran. This collapses exactly
-/// that one case — a whole rendered outcome that is nothing but an empty list —
-/// and leaves every other difference failing.
+/// representation as brackets: an empty typed leaf renders as `[]`, and an
+/// empty spine as `()`. The two operands of a parity case are the same values
+/// in different representations, so an empty result legitimately renders
+/// differently for a reason that has nothing to do with which route ran. This
+/// function treats exactly that one case as equal (a whole rendered outcome
+/// that is nothing but an empty list), and every other difference still fails.
 fn normalizeEmpty(text: []const u8) []const u8 {
     if (std.mem.eql(u8, text, "[]") or std.mem.eql(u8, text, "()")) return "<empty list>";
     return text;
@@ -311,16 +309,17 @@ fn expectParity(runtime: *session.Session, inputs: Inputs, source: []const u8) !
 
 // Values, representations, exact error dicts with their failing index, and float
 // bits, over every installed numeric, comparison, logical, and bitwise
-// operation. The whole operation set runs at the small sizes; the sizes around
-// the kernel quantum run on representative operations, because the generic
-// reference route boxes every element and a full cross product at 65k elements
-// would trade minutes of suite time for no additional distinct path.
+// operation. The whole operation set runs at the small sizes. The sizes around
+// the kernel quantum run on representative operations only, because the
+// generic reference route boxes every element, and a full cross product at 65k
+// elements would cost minutes of suite time without reaching any new path.
 test "typed differential: numeric logical and bitwise pervasion parity across sizes scalars mixed leaves and fault blocks" {
-    // One session for the whole matrix, on `std.testing.allocator`: these cases
-    // hand the session host-built values, so the session and the values must
-    // share one allocator or the release domain frees across heaps. That is the
-    // policy in `test_heap.zig`, and the reason this file does not use the
-    // traceless session heap the source-only kernel suites use.
+    // One session for the whole matrix, on `std.testing.allocator`. These cases
+    // give the session host-built values, so the session and the values must
+    // use one allocator. Otherwise the release domain would free values with
+    // the wrong allocator. That is the policy in `test_heap.zig`, and it is the
+    // reason this file does not use the traceless session heap that the
+    // source-only kernel suites use.
     var runtime_inputs = try runtime_fixture.Fixture.init();
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
@@ -333,8 +332,8 @@ test "typed differential: numeric logical and bitwise pervasion parity across si
     const right_ints = [_]i64{ 2, 3, -1, 4, 2 };
     const right_reals = [_]f64{ 2.0, 0.5, -1.25, 4.0, 2.5 };
 
-    // Every binary word the numeric family installs or lends to the prelude,
-    // spelled as it appears in source.
+    // Every binary word that the numeric family installs or provides to the
+    // prelude, spelled as it appears in source.
     const binary_words = [_][]const u8{
         "+",   "-",   "*",    "/",    "div",  "mod", "pow", "atan2",
         "min", "max", "=",    "not=", "<",    ">",   "<=",  ">=",
@@ -456,22 +455,23 @@ test "typed differential: numeric logical and bitwise pervasion parity across si
     }
 }
 
-// The same parity discipline over the sequence operations that cross the typed
-// seam: exact-size copies, the cyclic copy, the reversed copy, concatenation,
-// the typed gather, and the index vector `where` builds. Operations whose
-// registry row still reads generic are covered too — parity has to hold for the
-// boxed route as well, and these cases are what will catch a later migration
-// that changes an answer.
+// The same parity checks over the sequence operations that have typed
+// implementations: exact-size copies, the cyclic copy, the reversed copy,
+// concatenation, the typed gather, and the index vector that `where` builds.
+// Operations whose registry row is generic are covered too, because parity
+// must hold for the boxed route as well, and these cases detect a later
+// change to a typed route that changes a result.
 test "typed differential: sequence order text and random operation parity across sizes and representations" {
     var runtime_inputs = try runtime_fixture.Fixture.init();
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
 
-    // Length zero is covered separately below: an empty leaf and an empty spine
+    // Length zero is covered separately below. An empty leaf and an empty spine
     // are the same value with different printed brackets, and every operation
-    // here preserves its operand's representation when the result is empty, so
-    // the two inputs render differently for reasons that predate the migration.
+    // here keeps its operand's representation when the result is empty.
+    // Therefore the two inputs render differently for reasons that have
+    // nothing to do with the typed route.
     const sizes = [_]usize{ 1, 2, 3, flat.block_size - 1, flat.block_size, flat.block_size + 1 };
     const sources = [_][]const u8{
         // Exact-size and range copies.
@@ -499,8 +499,9 @@ test "typed differential: sequence order text and random operation parity across
         "[3 5] reshape flip",
         "2 over len pair reshape flip",
         "dup len 1 pair reshape flip",
-        // Pieces of a leaf. Starts that leave no piece empty: an empty piece keeps
-        // its operand's representation, which prints differently (see above).
+        // Pieces of a leaf, with starts that leave no piece empty, because an
+        // empty piece keeps its operand's representation, which prints
+        // differently (as explained above).
         "0 wrap cut",
         "dup len 1 - wrap cut",
         "3 chunk",
@@ -513,10 +514,11 @@ test "typed differential: sequence order text and random operation parity across
         "dup 1.0 * match?",
         "dup 1 + match?",
         "2 windows (dup first 2 take match?) each",
-        // Same-kind list put. `dup` forces the allocating copy path and keeps
-        // the original live so copy-on-write is observable.
+        // Same-kind list put. `dup` forces the allocating copy path, and it
+        // keeps the original alive so that the test can check copy-on-write.
         "dup 0 9 put swap pop",
-        // Still-generic neighbours, pinned so a later migration cannot drift.
+        // Neighboring operations that are still generic, checked so that a
+        // later typed implementation cannot change their results.
         "dup in?",
         "distinct",
         "grade",
@@ -624,9 +626,9 @@ test "typed differential: sequence order text and random operation parity across
         try expectParity(&runtime, .{ .ints = numbers }, "distinct");
     }
 
-    // Random draws are a known-width producer: seeded output must be identical
-    // to the sequence this word has always produced, including the zero-length
-    // case whose empty representation the value layer chose long ago.
+    // Random draws produce values of a known width. Seeded output must be
+    // identical to the word's established sequence, including the zero-length
+    // case, whose empty representation the value layer defines.
     const draws = [_][]const u8{
         "[3 1] 5 6 rand.ints",
         "[3 1] 0 6 rand.ints",
@@ -992,8 +994,8 @@ test "typed kernels: split finds leftmost separators across budget boundaries" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // Expected outputs are the per-codepoint scan's, recorded before the
-    // search changed; split has no boxed route to compare against.
+    // The expected outputs were recorded from a per-codepoint scan before the
+    // search changed, because split has no boxed route to compare against.
     for ([_]struct { source: []const u8, expected: []const u8 }{
         .{ .source = "\"x\" 70000 str.repeat \",\" cat \"y\" 70000 str.repeat cat \",\" str.split (len) each", .expected = "[70000 70000]" },
         .{ .source = "\"ab\" 40000 str.repeat \"abx\" cat dup cat \"abx\" str.split (len) each", .expected = "[80000 80000 0]" },
@@ -1517,11 +1519,11 @@ test "typed kernels: adopted outputs report the first fault after storing earlie
 }
 
 test "typed kernels: temporary bytes are bounded by output plus one kernel chunk under a DebugAllocator limit" {
-    // The session enforces the bound directly under a
-    // `DebugAllocator` whose live-byte limit is the output buffer plus one
-    // kernel chunk plus slack. An intermediate proportional to the input — the
-    // sixteen bytes per boxed cell the old route staged, or a second profiling
-    // pass over them — exceeds that limit and turns into a failed allocation.
+    // The session enforces the bound directly, under a `DebugAllocator` whose
+    // live-byte limit is the output buffer plus one kernel chunk plus some
+    // slack. An intermediate buffer proportional to the input, such as sixteen
+    // bytes per boxed element, or a second profiling pass over boxed elements,
+    // exceeds that limit and turns into a failed allocation.
     const Limited = std.heap.DebugAllocator(.{ .enable_memory_limit = true, .stack_trace_frames = test_heap.stack_trace_frames });
     var limited: Limited = .init;
     defer if (limited.deinit() == .leak) std.debug.panic("memory-bound case leaked", .{});
@@ -1536,9 +1538,9 @@ test "typed kernels: temporary bytes are bounded by output plus one kernel chunk
     const element_bytes = @sizeOf(i64);
     const output_bytes = length * element_bytes;
     const chunk_bytes = kernels.support.poll_quantum * element_bytes;
-    // Header objects, the parsed source, and the session's own bookkeeping ride
-    // along, so the slack keeps the bound about the algorithm rather than about
-    // allocator rounding.
+    // Header objects, the parsed source, and the session's own bookkeeping also
+    // use memory. The slack covers them, so that the bound measures the
+    // algorithm rather than allocator rounding.
     const slack: usize = 256 * 1024;
 
     const numbers = try limited_allocator.alloc(i64, length);
@@ -1570,8 +1572,8 @@ test "typed kernels: temporary bytes are bounded by output plus one kernel chunk
     // The bound is tight rather than generous: half the output buffer is not
     // enough for a path that must materialize its result. A refused allocation
     // reaches the caller either as an ecl error dict or as the host allocation
-    // error, depending on how far the machine got before the refusal; both
-    // outcomes prove the limit bites, and neither is a success.
+    // error, depending on how far the machine got before the refusal. Both
+    // outcomes prove that the limit takes effect, and neither is a success.
     const input = try buildIntsOn(limited_allocator, .specialized, numbers);
     limited.requested_memory_limit = limited.total_requested_bytes + output_bytes / 2;
     const starved = outcome(&runtime, &.{input}, "dup 1 + swap pop");

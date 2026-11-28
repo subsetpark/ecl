@@ -1,4 +1,6 @@
-//! Host-owned, resumable structured message construction for native controllers.
+//! A builder that native controllers use to construct structured messages.
+//! The host owns the builder's storage, and construction can be resumed
+//! across bounded steps.
 const std = @import("std");
 const heap = @import("heap.zig");
 const values = @import("value.zig");
@@ -96,8 +98,9 @@ const State = struct {
         }
         self.phase = .failed;
     }
-    /// One construction step, bounded by this port's work quantum: every
-    /// phase of the step draws on the one allowance the step owns.
+    /// Performs one construction step, bounded by this port's work quantum.
+    /// The step creates one work budget, and every phase within the step
+    /// charges that same budget.
     fn advance(self: *State) Error!poll.Progress(void) {
         var budget = poll.WorkBudget.init(self.limits.work_quantum.count());
         switch (self.phase) {
@@ -199,8 +202,9 @@ const State = struct {
     }
 };
 
-/// One controller owns the builder until return. No ECL allocator, mutable
-/// value storage, or independently publishable value handle crosses the ABI.
+/// A builder that one controller owns until the controller returns. The
+/// builder never passes an ECL allocator, mutable value storage, or a value
+/// that could be published on its own across the native ABI.
 pub const Builder = opaque {
     fn state(self: *Builder) *State {
         return @ptrCast(@alignCast(self));
@@ -227,14 +231,17 @@ pub const Builder = opaque {
         owned.stack.deinit();
         owned.host.allocator().destroy(owned);
     }
-    /// These scalar constructors retain no caller storage.
+    /// Pushes an integer. This function and the other scalar constructors keep
+    /// no pointer to caller storage.
     pub fn int(self: *Builder, item: i64) Error!void {
         try self.state().requireIdle();
         try self.state().requireSlot();
         try self.state().charge(.{ .nodes = 1, .bytes = 8 });
         self.state().pushOwned(.{ .int = item });
     }
-    /// ECL has no NaN value, so a NaN is invalid like a non-scalar codepoint.
+    /// Pushes a float. ECL has no NaN value, so a NaN is rejected as invalid, in
+    /// the same way that `char` rejects a codepoint that is not a Unicode
+    /// scalar value.
     pub fn float(self: *Builder, item: f64) Error!void {
         if (std.math.isNan(item)) return error.InvalidValue;
         try self.state().requireIdle();
@@ -249,7 +256,8 @@ pub const Builder = opaque {
         try self.state().charge(.{ .nodes = 1, .bytes = std.unicode.utf8CodepointSequenceLength(codepoint) catch return error.InvalidValue });
         self.state().pushOwned(.{ .char = codepoint });
     }
-    /// Borrows text only for this call; construction finishes before returning.
+    /// Pushes a symbol. The function uses `bytes` only during this call,
+    /// because construction finishes before it returns.
     pub fn symbol(self: *Builder, bytes: []const u8) Error!void {
         try self.beginSymbol(bytes);
         try self.drive();
@@ -260,8 +268,9 @@ pub const Builder = opaque {
         try self.state().charge(.{ .nodes = 1, .bytes = bytes.len });
         self.state().phase = .{ .symbol = .{ .bytes = bytes } };
     }
-    /// Copies at most one bounded byte chunk before returning; materialization
-    /// owns that copy until completion or joined retirement.
+    /// Pushes a byte list. Before it returns, the function copies `source`,
+    /// which must be at most `max_byte_chunk` bytes. The materializer owns the
+    /// copy until it completes or the builder is retired.
     pub fn byteList(self: *Builder, source: []const u8) Error!void {
         try self.beginBytes(source);
         try self.drive();
@@ -275,8 +284,11 @@ pub const Builder = opaque {
         const copied = try owned.host.allocator().dupe(u8, source);
         owned.phase = .{ .byte_list = .{ .bytes = copied, .materializer = .init(owned.host.allocator(), copied) } };
     }
-    /// Reserve one symbol without borrowing native storage across callbacks.
-    /// Only bounded chunks, completion, or clear are admitted until it settles.
+    /// Starts a symbol of `byte_count` bytes that the caller supplies in
+    /// chunks, so the builder never holds a pointer to native storage across
+    /// callbacks. Until the symbol is finished, the builder accepts only
+    /// `symbolChunk` (with at most `max_symbol_chunk` bytes), `endSymbol`, or
+    /// `clear`.
     pub fn beginSymbolChunks(self: *Builder, byte_count: usize) Error!void {
         const owned = self.state();
         try owned.requireIdle();
@@ -306,7 +318,9 @@ pub const Builder = opaque {
         if (staging.filled != staging.bytes.len) return error.InvalidValue;
         owned.phase = .{ .symbol = .{ .bytes = staging.bytes, .owned = true } };
     }
-    /// Borrows input on either outcome. Success retains its validated value.
+    /// Validates `input` and pushes it. The function does not take ownership of
+    /// `input` on success or on failure. On success, the builder holds its own
+    /// reference to the validated value.
     pub fn copy(self: *Builder, input: Value) Error!void {
         try self.beginCopy(input);
         try self.drive();
@@ -318,7 +332,8 @@ pub const Builder = opaque {
         const validating = try message.Message.create(owned.host.allocator(), input, owned.limits.message);
         owned.phase = .{ .validating = .{ .message = validating, .purpose = .append } };
     }
-    /// Replace the last count completed values with one list, preserving order.
+    /// Replaces the last `count` completed values with one list that holds
+    /// them in the same order.
     pub fn list(self: *Builder, count: usize) Error!void {
         try self.beginList(count);
         try self.drive();
@@ -332,8 +347,9 @@ pub const Builder = opaque {
         const start = owned.depth - count;
         owned.phase = .{ .list = .{ .start = start, .materializer = .init(owned.host.allocator(), owned.stack.values()[start..owned.depth]) } };
     }
-    /// Replace the last count key/value pairs with a dictionary. Duplicate keys
-    /// are rejected before returning; neither partial aggregates nor words escape.
+    /// Replaces the last `count` key and value pairs with a dictionary. A
+    /// duplicate key is rejected before the function returns. Neither a
+    /// partially built aggregate nor a word ever leaves the builder.
     pub fn dictionary(self: *Builder, count: usize) Error!void {
         try self.beginDictionary(count);
         try self.drive();
@@ -364,8 +380,9 @@ pub const Builder = opaque {
         const validating = try message.Message.create(owned.host.allocator(), owned.stack.values()[0], owned.limits.message);
         owned.phase = .{ .validating = .{ .message = validating, .purpose = .finish } };
     }
-    /// Seal only the top value as a child configuration. Earlier completed
-    /// values stay owned by the builder, allowing atomic multi-child results.
+    /// Validates only the top value as the configuration of a child resource.
+    /// The builder keeps ownership of the values below it, so that a result
+    /// with several children can be published in one atomic step.
     pub fn prepareChild(self: *Builder) Error!void {
         try self.beginPrepareChild();
         try self.drive();
@@ -381,9 +398,10 @@ pub const Builder = opaque {
         const owned = self.state();
         return if (owned.phase == .child_configuration) owned.phase.child_configuration.validated() else null;
     }
-    /// Success replaces the configuration with a retained child. Failure
-    /// leaves both arguments owned by their callers; no allocation follows
-    /// the consuming transition.
+    /// Replaces the child configuration with `child`, a resource port. On
+    /// success, the builder holds a new reference to `child`. On failure, the
+    /// callers still own both the configuration and `child`. Nothing allocates
+    /// after the builder takes ownership.
     pub fn replaceChild(self: *Builder, child: Value) Error!void {
         const owned = self.state();
         if (owned.phase != .child_configuration) return error.InvalidState;
@@ -408,8 +426,9 @@ pub const Builder = opaque {
             return err;
         };
     }
-    /// Construction is internally resumable, but only a live controller can
-    /// own this facade and drive it to completion.
+    /// Runs construction steps until the current operation completes. The
+    /// construction state can be resumed, but this blocking interface may be
+    /// used only by a running controller.
     fn drive(self: *Builder) Error!void {
         while (true) {
             if (self.state().cancelled()) return error.Cancelled;
@@ -419,8 +438,9 @@ pub const Builder = opaque {
     pub fn validated(self: *Builder) ?*const message.Validated {
         return if (self.state().phase == .ready) self.state().phase.ready.validated() else null;
     }
-    /// Consumes the finished message after the caller retained its published
-    /// root. Transport rejection must not invoke this transition.
+    /// Releases the finished message and resets the builder. The caller must
+    /// first take its own reference to the published root value. The caller
+    /// must not call this function when the transport rejected the message.
     pub fn consume(self: *Builder) Error!void {
         const owned = self.state();
         if (owned.phase != .ready) return error.InvalidState;
@@ -449,9 +469,9 @@ fn capability(state_value: *State) *Builder {
     return @ptrCast(state_value);
 }
 
-/// A persistent construction owner with no synchronous drive operation. Each
-/// aggregate method begins work; advance performs one bounded materialization
-/// step. Its cancellation borrow belongs to the operation that owns this builder.
+/// A builder that has no blocking interface. Each aggregate method only starts
+/// the work, and `advance` performs one bounded step of it. The cancellation
+/// flag is borrowed from the operation that owns this builder.
 pub const ResumableBuilder = opaque {
     fn capability(owned: *Builder) *ResumableBuilder {
         return @ptrCast(owned);
@@ -477,7 +497,9 @@ pub const ResumableBuilder = opaque {
     pub fn char(self: *ResumableBuilder, item: u64) Error!void {
         return self.builder().char(item);
     }
-    /// Borrows bytes through completion of advance or retirement.
+    /// Starts a symbol. The builder uses `bytes` without copying them, so they
+    /// must stay valid until `advance` completes the symbol or the builder is
+    /// retired.
     pub fn symbol(self: *ResumableBuilder, bytes: []const u8) Error!void {
         return self.builder().beginSymbol(bytes);
     }

@@ -1,15 +1,18 @@
-//! The standard streams as port endpoints. A Session owns one input device
-//! and two output devices for the whole of its life; `stream.in`, `stream.out`, and
-//! `stream.err` publish the same three endpoint values every time, so the console
-//! is one device kind with every other byte stream and `stream.read` and
-//! `stream.write` need to know nothing about it.
+//! The standard streams, presented as port endpoints. A Session owns one input
+//! device and two output devices for its whole life. `stream.in`,
+//! `stream.out`, and `stream.err` return the same three endpoint values every
+//! time. As a result, the console is a byte stream like any other, and
+//! `stream.read` and `stream.write` do not need to know anything about it.
 //!
 //! The devices are not resources: no task scope owns them, nothing closes
-//! them, and `@give` never moves them. What they share with a resource's
-//! endpoints is the contract: a read is one host read returning what is
-//! available, an exhausted stream reads as `[]` forever, one reader may be
-//! pending at a time, and writers take FIFO turns so each call's bytes stay
-//! contiguous however the scheduler interleaves their chunks.
+//! them, and `@give` never moves them. However, they follow the same contract
+//! as a resource's endpoints:
+//!
+//! - A read is one host read, and it returns what is available.
+//! - After a stream reaches its end, every read returns `[]`.
+//! - Only one reader may be pending at a time.
+//! - Writers are served in FIFO order of their tickets, so each call's bytes
+//!   stay contiguous however the scheduler interleaves the writers' chunks.
 const std = @import("std");
 const heap = @import("heap.zig");
 const external = @import("external.zig");
@@ -22,9 +25,9 @@ pub const Availability = enum { data, program_source };
 
 pub const Device = enum { input, output, diagnostics };
 
-/// The three devices and their published endpoint values. Values are made on
-/// first use under the mutex and released once, by the Session, after every
-/// fiber has stopped.
+/// The three devices and their endpoint values. Each value is created on
+/// first use, under the mutex. The Session releases the values once, after
+/// every fiber has stopped.
 pub const Devices = struct {
     allocator: std.mem.Allocator,
     mutex: std.Io.Mutex = .init,
@@ -47,9 +50,9 @@ pub const Devices = struct {
         };
     }
 
-    /// Release the published values. Every endpoint borrowed from them must
-    /// already be unreachable: the Session calls this after its scheduler has
-    /// stopped and its stack is released.
+    /// Releases the endpoint values. No borrowed use of them may still be
+    /// reachable. This holds because the Session calls this function after its
+    /// scheduler has stopped and its operand stack has been released.
     pub fn deinit(self: *Devices, releases: *heap.ReleaseDomain) void {
         for (&self.values) |*slot| if (slot.*) |item| {
             releases.releaseValue(item);
@@ -59,7 +62,8 @@ pub const Devices = struct {
 
     pub const ValueError = error{ OutOfMemory, ProgramSource };
 
-    /// The endpoint value of one device, the same value on every call.
+    /// Returns the endpoint value of `device`, without a new reference. Every
+    /// call returns the same value.
     pub fn value(self: *Devices, device: Device) ValueError!Value {
         if (device == .input and self.input.availability == .program_source) return error.ProgramSource;
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
@@ -74,9 +78,9 @@ pub const Devices = struct {
     }
 };
 
-/// Standard input. Reads are host reads on the calling worker: the stream is
-/// a pipe or a file, never a socket, so a reader parks on nothing and the
-/// readiness source below is never registered.
+/// Standard input. A read is a host read on the calling worker thread. The
+/// stream is a pipe or a file, never a socket, so a reader never parks, and
+/// the readiness source below is never registered.
 pub const Input = struct {
     memory: std.mem.Allocator,
     host_io: std.Io,
@@ -122,9 +126,10 @@ pub const Input = struct {
     }
 };
 
-/// Standard output or diagnostics. A permit is one write turn; turns are
-/// served in the order they were taken, and a permit that is not at the head
-/// reports `pending` and is woken when it becomes the head.
+/// Standard output or standard error. Each permit holds one ticket, and
+/// tickets are served in the order they were issued. A write through a permit
+/// whose ticket is not at the head returns `pending`, and the permit's waiter
+/// is woken when its ticket reaches the head.
 pub const Output = struct {
     memory: std.mem.Allocator,
     console: *console_api.Console,
@@ -134,7 +139,8 @@ pub const Output = struct {
     head: u64 = 0,
     finished: bool = false,
     waiting: ?*Permit = null,
-    /// Turns retired before reaching the head, kept until the head passes them.
+    /// The permits that were retired before their tickets reached the head.
+    /// The device keeps them until the head passes their tickets.
     retired: ?*Permit = null,
 
     pub fn allocator(self: *Output) std.mem.Allocator {
@@ -152,8 +158,8 @@ pub const Output = struct {
         return permit;
     }
 
-    /// Finishing refuses new turns; admitted turns still complete, as a
-    /// resource's output does.
+    /// Stops issuing new permits. Permits that were already issued can still
+    /// complete, as they can for a resource's output.
     pub fn finish(self: *Output) void {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
@@ -174,11 +180,16 @@ pub const Output = struct {
         return .{ .written = source.len };
     }
 
-    /// Advance past a retired head turn, then past every later turn that
-    /// retired before it reached the head, and wake the turn that follows.
-    /// A turn retired ahead of the head is adopted by the device, which
-    /// drops the driver's reference once the head passes it; the result says
-    /// whether that happened.
+    /// Retires `permit`, and returns whether the device took over the
+    /// driver's reference to it.
+    ///
+    /// 1. If the permit's ticket is not at the head, the device adds the
+    ///    permit to `retired` and returns true. The device releases the
+    ///    reference later, when the head passes the ticket.
+    /// 2. Otherwise, the head advances past the permit's ticket, and then past
+    ///    every later ticket whose permit was already retired.
+    /// 3. Finally, the function wakes the waiter whose ticket is the new head,
+    ///    releases the skipped permits, and returns false.
     fn retire(self: *Output, permit: *Permit) bool {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         if (permit.ticket != self.head) {
@@ -230,8 +241,9 @@ pub const Output = struct {
     pub const Permit = struct {
         device: *Output,
         ticket: u64,
-        /// One reference for the write driver, one per outstanding readiness
-        /// source. The storage goes when the last is dropped.
+        /// The reference count: one reference for the write driver and one for
+        /// each outstanding readiness source. The permit is freed when the last
+        /// reference is released.
         references: u32 = 1,
         target: ?external.WakeTarget = null,
         next: ?*Permit = null,
@@ -276,8 +288,11 @@ pub const Output = struct {
                 device.memory.destroy(self);
             }
         }
-        /// Ready at once when this turn is the head; otherwise retained until
-        /// the head retires into it or the registration is cancelled.
+        /// Registers `target` to be woken when this permit's ticket reaches the
+        /// head. The function reports ready at once when the ticket is already
+        /// at the head or the permit is retired. Otherwise, the permit holds a
+        /// reference to `target` until the head reaches its ticket or the
+        /// registration is cancelled.
         pub fn registerReadiness(self: *Permit, _: u64, target: external.WakeTarget) external.RegisterError!external.RegisterResult {
             const device = self.device;
             std.Io.Threaded.mutexLockUncancelable(&device.mutex);

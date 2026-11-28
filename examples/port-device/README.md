@@ -1,10 +1,11 @@
 # Opaque native buffers and deferred work
 
-This deterministic ABI v5 fixture creates an opaque eight-byte buffer dependent
-on a device. A native worker computes its checksum only after a separate
-controller lane permits completion. Positioned updates are registered operations.
-Cancellation interrupts the worker, joins it, and acknowledges that the compute
-lane can be reused. Device cleanup joins every dependent buffer's backend work.
+This deterministic ABI v5 fixture creates an opaque eight-byte buffer that
+depends on a device. A native worker computes the buffer's checksum only after
+a separate controller lane permits completion. Positioned updates are
+registered operations. Cancellation interrupts the worker, joins it, and
+acknowledges that the compute lane can be reused. Device cleanup joins the
+backend work of every dependent buffer.
 
 From the repository root:
 
@@ -24,9 +25,11 @@ Expected output:
 [1 0 1]
 ```
 
-Device status reports live buffers, outstanding native workers, and completed
-computations. Completion observation is repeatable, while the result has one
-claimant. Transferring a buffer to another task preserves its device dependency.
-Native workers borrow backend state without receiving ECL values or interpreter
-access. The [SDK fixture](../../test/native/ports.zig) uses an ordinary native
-thread; it does not require accelerator hardware or expose mapped buffer memory.
+Device status reports the number of live buffers, outstanding native
+workers, and completed computations. A program can wait for completion more
+than once, but only one claim of the result succeeds. Transferring a buffer to
+another task keeps its dependency on the device. Native workers hold borrowed
+references to backend state, and they receive no ECL values and no access to
+the interpreter. The [SDK fixture](../../test/native/ports.zig) uses an
+ordinary native thread, so it does not require accelerator hardware, and it
+does not expose mapped buffer memory.

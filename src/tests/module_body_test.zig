@@ -1,7 +1,7 @@
 //! Public behavior of module construction bodies.
 //!
-//! `@defm` relinks every word of the body it is handed to its module,
-//! however the body was built, through every nested list and dict.
+//! `@defm` relinks every word of the body it receives to its module, however
+//! the body was built, through every nested list and dict.
 //!
 //! Every test here goes through the ordinary `Session` interface. Nothing
 //! inspects interpreter representation.
@@ -24,8 +24,9 @@ fn expectOk(runtime: *session.Session, source: []const u8) !void {
     }
 }
 
-/// Run one source, assert the values it left, then drain them: the session
-/// stack persists across submissions, so every case starts and ends empty.
+/// Runs one source, checks the values it left, and then pops them. The session
+/// stack persists across submissions, so every case must start and end with an
+/// empty stack.
 fn expectStack(runtime: *session.Session, source: []const u8, expected: []const u8) !void {
     try expectOk(runtime, source);
     {
@@ -74,11 +75,11 @@ test "module bodies: a construction body refers to its module" {
         "((99) `k defp [(k)] `l setp ( -- n ) (l first apply) `go def) `listed @defm listed.go",
         "99",
     );
-    // A stored reader body and a literal reader body stamp identically.
+    // A stored reader body and a literal reader body are relinked identically.
     try expectOk(&runtime, "((2 *) `double def ( -- n ) (4 double) `go def) `raw-body set");
     try expectStack(&runtime, "raw-body `from-raw @defm from-raw.go", "8");
     try expectStack(&runtime, "raw-body `from-second @defm from-second.go", "8");
-    // And the original stays reusable after both.
+    // The original body can still be used after both registrations.
     try expectStack(&runtime, "raw-body `again @defm again.go", "8");
 }
 
@@ -88,8 +89,9 @@ test "module bodies: a runtime-built body is module text too" {
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs7.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
 
-    // cat and raze both produce runtime-built values, and every word in the
-    // body they build refers to the module: a caller's `k` is not reached.
+    // `cat` and `raze` both build values at run time, and every word in the
+    // body that they build refers to the module. Therefore the body does not
+    // reach the caller's `k`.
     try expectErrorContains(&runtime, "7 `k set ((k) `geta) (def) cat `catted @defm catted.geta", &.{ "undefined-word", "scope module" });
     try expectErrorContains(&runtime, "7 `k set [((k) `getc) (def)] raze `razed @defm razed.getc", &.{ "undefined-word", "scope module" });
     // A module whose runtime-built body defines what it uses works as a
@@ -97,9 +99,10 @@ test "module bodies: a runtime-built body is module text too" {
     try expectStack(&runtime, "((7) `k def) (( -- n ) (k) `geta def) cat `built @defm built.geta", "7");
     try expectStack(&runtime, "[(k *)] (`scale def (5) `k def ( -- n ) (4 scale) `go def) cat `flat @defm flat.go", "20");
 
-    // Define, execute, and replace runtime-built bodies in one Fiber so the
-    // measurement excludes per-source archive retention. A replaced image
-    // is reclaimed, so memory must not grow with the registrations made.
+    // Define, execute, and replace bodies built at run time in one fiber, so
+    // that the measurement excludes the archive entry that each source keeps. A
+    // replaced image is reclaimed, so memory must not grow with the number of
+    // registrations.
     var counting: std.heap.DebugAllocator(.{ .enable_memory_limit = true, .stack_trace_frames = test_heap.stack_trace_frames }) = .init;
     {
         var runtime_inputs8 = try runtime_fixture.Fixture.init();
@@ -152,19 +155,20 @@ test "module bodies: a nested construction inside a relinked body still refers t
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
 
-    // The inner `@defm` is handed the outer module's copy of its body. A
+    // The inner `@defm` receives the outer module's copy of its body. A
     // relinked copy of reader text is still reader text, so the inner
     // construction relinks it to the inner module rather than leaving it
-    // pointing at the enclosing one.
+    // linked to the enclosing one.
     try expectStack(
         &runtime,
         "((1) `x defp ( -- n ) (((2) `x defp ( -- n ) (x) `get def) `nest-inner @defm `nest-inner.get execute) " ++
             "`outer def) `nest @defm nest.outer",
         "2",
     );
-    // A body with many occurrences is copied whole, every one of them referring to
-    // the module. (That the copy is *sliced* is a cursor-level property, proved
-    // in `spans.zig` by advancing one element at a time.)
+    // A body with many word occurrences is copied whole, and every occurrence
+    // refers to the module. The copy is also made in bounded slices, but that
+    // is a property of the cursor, which `spans.zig` proves by advancing one
+    // element at a time.
     try expectStack(
         &runtime,
         "((1) `x defp ( -- n ) (x x x x x x x x x x x x x x x x x x x x pop pop pop pop " ++

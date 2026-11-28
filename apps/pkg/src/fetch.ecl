@@ -35,7 +35,8 @@
   reader 65536 stream.read) `chunk defp
 
  ### defp collect
- (reader -- bytes : "Drain a native byte endpoint before requesting its structured result.")
+ (reader -- bytes :
+  "Read a native byte endpoint to its end before requesting its structured result.")
  (|reader| reader [] 0 reader 65536 stream.read
   (dup empty? not) (chunk) while pop pop swap pop raze) `collect defp
 

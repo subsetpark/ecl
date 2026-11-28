@@ -80,7 +80,7 @@ group indices, recovers the keys. Two intermediate designs were measured on the
 way. One ran a quotation once per group on a sub-table and took 388 ms for one
 reducer and 848 ms for three at 200,000 groups: interpreted dispatch, a dict,
 and a record per group, which idiom recognition cannot reach because it fuses
-one offered application. The other ran one quotation over the grouped columns
+only one application of a combinator to a user quotation. The other ran one quotation over the grouped columns
 and matched the composed form.
 
 Zig 0.17.1 ReleaseSafe, Apple M4 Max, macOS. Each figure is the hyperfine mean
@@ -156,8 +156,8 @@ seven-character string costs about 700 instructions.
 Since `d588f1e5` a numeric word meeting a list scanned the words after it on
 every dispatch, to run a chain of them as one scalar program. The scan resolved
 each following word and compared spellings, and it ran whether or not a chain
-followed. Removing it leaves offered quotations (`(2 * 1 +) each`) as the only
-compiled arithmetic. Idiom recognition also compares interned names now, not
+followed. Removing it leaves user quotations passed to a combinator
+(`(2 * 1 +) each`) as the only compiled arithmetic. Idiom recognition also compares interned names now, not
 spellings.
 
 Zig 0.17.1, macOS arm64 (M4 Max), unstripped. "With" is the tree before the
@@ -253,7 +253,7 @@ columns of 100,000 goes from 290 ms to 85.
 ## Byte masks through chains and scans, and typed copies — 2026-11-09
 
 Baseline is `a69cb130`; updated keeps a mask's byte class through a fused
-chain, stores a 0/1 scan as a mask, offers every binary word's reduction to
+chain, stores a 0/1 scan as a mask, passes every binary word's reduction to
 the typed loop, and moves typed list copies with `memmove`. Both are Zig
 0.17.1 ReleaseSafe on macOS arm64 with `ECL_WORKERS=1`, measured in one
 session. The input is a 23.9 MB ASCII text of 200,000 comma-separated
@@ -825,7 +825,7 @@ timing repetition where the caller's qualified site and callee's local site
 continually evicted each other. Two ways removed that collision without raising
 the entry bound.
 
-A local hit requires one nominal context carrying the exact non-recycled scope
+A local hit requires one nominal context that holds the exact non-recycled scope
 id and current activation home. The factory produces it only when the word's
 stamp equals the running resolution scope and that scope is a module root. The
 activation is therefore the image-liveness proof; child scopes and escaped
@@ -865,8 +865,8 @@ schema `ecl.workdrivers.*.v6`.
 
 ## Call-site caches through unbound child scopes — 2026-09-28
 
-A combinator body runs each element in an isolated child scope that mints no
-scope cell, while its words carry the stamp of the scope that read them. The
+A combinator body runs each element in an isolated child scope that creates no
+scope cell, while its words hold the stamp of the scope that read them. The
 plain and module-local fast paths compared those two ids for equality, so every
 word in a generic `each`, `fold`, or `scan` body missed both caches without
 consulting them and took a full `DispatchDriver` resume and resolution walk.
@@ -874,12 +874,13 @@ consulting them and took a full `DispatchDriver` resume and resolution walk.
 `executeWord` now resolves the stamp through the running chain: the stamped
 scope is accepted when the running scope is it, or reaches it only through
 scopes that have no environment. Such a scope contributes no lookup, so
-resolving from the child is resolving in the stamped ancestor, and the guard a
-cache entry carries already records each empty position and revalidates it on
+resolving from the child is resolving in the stamped ancestor, and the guard
+that a cache entry holds already records each empty position and revalidates it on
 every hit. The walk runs on every dispatch, because `set` in a body
 materializes the child between one word and the next; from that word on the
 element takes the general path exactly as before. Foreign stamps, materialized
-children, and chains deeper than the guard's eight positions never borrow.
+children, and chains deeper than the guard's eight positions never use the
+cache.
 
 Counters over 10,000 float elements, one worker, instrumented ReleaseSafe:
 
@@ -894,7 +895,7 @@ Counters over 10,000 float elements, one worker, instrumented ReleaseSafe:
 
 Allocations, transitions, application resumes, and handoffs are unchanged.
 At this measurement stage, the locals body kept four resumes per element for
-its unscoped `_ll`-style words, which carry no stamp and never enter a cache;
+its unscoped `_ll`-style words, which have no stamp and never enter a cache;
 the later locals backend change below removes those resumes. The binding body
 keeps its cost by design: `set` materializes the child, and every later word in
 that element resolves generally.
@@ -921,7 +922,7 @@ is `1 _ll 0 _gl 0 _gl * 1 _dl`: four resolutions per element.
 
 Because only core may publish those names, in every scope they can mean only
 their core primitives. `dispatch` now compares the word's interned name with
-the three ids the environment minted at construction and calls the primitive
+the three ids the environment created at construction and calls the primitive
 directly, under the same trace word and failure translation a resolved core
 builtin gets. Reflection, direct calls such as `0 _gl`, the reservation on
 `def`/`set`/`unset`, and every blamed word are unchanged.
@@ -1063,7 +1064,7 @@ The rest of the suite in one interleaved round: fannkuch-vector +4%
 (byte masks summed into int rows and the fused `where at` replacing a typed
 gather), mandelbrot +1%, fft +1%, the others unchanged.
 
-## Offered phrases match from the call-site cache — 2026-10-18
+## Quotations passed to combinators match from the call-site cache — 2026-10-18
 
 Each application of a combinator to a user quotation, such as `(+) fold1` once
 per matrix row, checked the quotation against the idiom registry from scratch:
@@ -1075,10 +1076,10 @@ per matrix row, checked the quotation against the idiom registry from scratch:
   chain. It now goes through the plain call-site cache `executeWord` uses,
   keyed by the quotation and the word's position.
 - **Prelude words never cached.** A word written in core was never
-  plain-cached, so `cons` cost one full resolution per row. Core is frozen
+  plain-cached, so `cons` cost one full resolution per row. Core is sealed
   before any fiber runs, so a core-stamped word now caches as well, from no
   starting scope.
-- **A 728-byte driver.** It carried a resolution cursor inline and was zeroed
+- **A 728-byte driver.** It held a resolution cursor inline and was zeroed
   and copied on every application. Matching is bounded by the registry's
   shape, so it now runs where the combinator applies; a driver starts only
   when a pattern word misses the cache.
@@ -1119,20 +1120,20 @@ medians, pinned to one P-core, nine interleaved runs, at N=2,000:
 | 20 × row dots, net of setup, ms | 224 | 198 |
 | Classic `2000 spectralnorm`, whole process, ms | 466 | 440 |
 
-## Trusted idioms are recognized at the freeze edge — 2026-10-18
+## Trusted idioms are recognized when core or a module is sealed — 2026-10-18
 
 A prelude or standard-library definition that matched an idiom used to be
 matched again on every application: each pattern word was resolved through
 the running scope chain to confirm it still resolved to the trusted binding. The
 words inside a trusted body are stamped with their defining scope and resolve
 there regardless of later user definitions, and that scope is immutable once
-it freezes. Recognition is now decided once, when core finishes or a module
+it is sealed. Recognition is now decided once, when core finishes or a module
 image seals, by looking up only the registry's pattern names; the binding
-records the result, and dispatch reads it. Offered quotations, such as
-`(+) fold1` written in user code, are still checked per application. `distinct`
+records the result, and dispatch reads it. User quotations passed to a
+combinator, such as `(+) fold1` written in user code, are still checked per application. `distinct`
 became a builtin over the kernel its idiom already called, because its
 prelude body reached through the replaceable `dict` registration and so could
-not be decided at the edge.
+not be decided when core was sealed.
 
 Callgrind, `a u (* (+) fold1) cons each` row dots over a 250 × 250 float
 matrix, net of setup, Zig 0.16.0 ReleaseFast `-Dcpu=native`, x86_64 Linux
@@ -1398,7 +1399,7 @@ Four costs sat around the arithmetic of a checked vector operation:
   lets LLVM keep one and unroll by four.
 
 Separately, `PervadeCursor.Frame` was 816 bytes because its dictionary variant
-carries a match cursor and a materializer inline; the list, binary and typed
+holds a match cursor and a materializer inline; the list, binary and typed
 variants a row actually moves are 64–224 bytes. Every pop and push copied the
 full union. Dictionary frames now live behind a pointer.
 

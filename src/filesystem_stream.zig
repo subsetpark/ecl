@@ -1,6 +1,8 @@
-//! Private streaming storage uses the same confined publication primitives as
-//! whole-file writes. Its resource owns the root lease until join; it holds no
-//! live-operation slot, so an open writer never blocks another operation.
+//! Private storage for a file that is written as a stream. A stream publishes
+//! its file with the same confined primitives that a whole-file write uses.
+//! The stream's resource owns the root selection until the resource is joined.
+//! The stream does not hold a live-operation slot, so an open writer never
+//! prevents another operation from being admitted.
 const std = @import("std");
 const fs = @import("filesystem_port.zig");
 const heap = @import("heap.zig");
@@ -28,8 +30,10 @@ pub const Stream = opaque {
     fn state(self: *Stream) *State {
         return @ptrCast(@alignCast(self));
     }
-    /// Consumes the root, target, and staging on success and failure. The caller has
-    /// already validated an absent destination and created private storage.
+    /// Creates a stream. This function takes ownership of `root`, `target`, and
+    /// `staged` on success and on failure. Before calling it, the caller must
+    /// have checked that the destination does not exist and must have created
+    /// the private staged file.
     pub fn create(access: *external.FilesystemAccess, root: fs.RootSelection, target: fs.Resolved, staged: fs.StagedFile) error{OutOfMemory}!*Stream {
         const issuer = fs.resourceIssuer(access);
         const owned = issuer.allocator().create(State) catch |err| {
@@ -57,7 +61,9 @@ pub const Stream = opaque {
     pub fn fail(self: *Stream, reason: fs.Reason) void {
         if (self.state().phase == .open) self.state().phase = .{ .failed = reason };
     }
-    /// Called under the resource lock before borrowing the active writer's file.
+    /// Checks that an append of `length` bytes is allowed, and returns the
+    /// failure reason if it is not. The caller must hold the resource lock, and
+    /// must call this function before it uses the active writer's file.
     pub fn prepareAppend(self: *Stream, length: usize) ?fs.Reason {
         if (self.failure()) |reason| return reason;
         if (length > fs.transfer_quantum or length > self.remaining()) {
@@ -66,15 +72,19 @@ pub const Stream = opaque {
         }
         return null;
     }
-    /// The active FIFO claim pins storage across this unlocked host call.
-    /// Queued writers cannot change the offset; closure waits for the claim.
+    /// Writes `bytes` at the current offset without holding the resource lock.
+    /// This is safe because the caller holds the active claim in the writers'
+    /// FIFO queue: queued writers cannot change the offset, and closing the
+    /// resource waits until the claim is released, so the storage stays alive.
     pub fn write(self: *Stream, bytes: []const u8) ?fs.Reason {
         const owned = self.state();
         owned.staged.file.?.writePositionalAll(fs.hostIo(owned.access), bytes, owned.written) catch |err|
             return fs.reasonForError(err);
         return null;
     }
-    /// Publishes progress under the resource lock after the host call returns.
+    /// Records the result of a write: it advances the offset by `length`, or
+    /// stores the failure. The caller must hold the resource lock, and must call
+    /// this function after `write` returns.
     pub fn finishAppend(self: *Stream, length: usize, failure_reason: ?fs.Reason) ?fs.Reason {
         if (failure_reason) |reason| self.fail(reason);
         if (self.failure()) |reason| return reason;

@@ -1,5 +1,7 @@
-//! Whole-message transport. Queue occupancy is charged before publication;
-//! dequeue publication is a separate, allocation-free consuming transition.
+//! A transport that moves whole messages. A message is charged against the
+//! queue's capacity before it is published to the queue. Removing a message
+//! and publishing it to the receiver is a separate step, which does not
+//! allocate and which takes ownership of the message.
 const std = @import("std");
 const scheduler = @import("scheduler.zig");
 const heap = @import("heap.zig");
@@ -30,14 +32,18 @@ const EnvelopeState = struct {
     }
 };
 
-/// Unique delivery ownership of an immutable, already-validated message.
-/// Observation uses a distinct View. A delivery keeps its budget reservation
-/// while a controller forwards it, preventing input from starving output.
+/// The sole owner of one immutable, validated message while it is delivered.
+/// Code that only reads the message uses a separate `View`. A delivery keeps
+/// its reservation in the shared byte budget while a controller forwards it,
+/// so that incoming messages cannot use up the capacity that outgoing
+/// messages need.
 pub const Envelope = opaque {
     fn state(self: *Envelope) *EnvelopeState {
         return @ptrCast(@alignCast(self));
     }
-    /// Borrows input on both outcomes; success owns an independent reference.
+    /// Creates an envelope for `input`. The function does not take ownership of
+    /// `input` on success or on failure. On success, the envelope holds its own
+    /// reference to the value.
     pub fn create(host: *const heap.HostCleanup, input: *const message.Validated) error{OutOfMemory}!*Envelope {
         const owned = try host.allocator().create(EnvelopeState);
         owned.* = .{ .host = host, .value = input.value(), .footprint = input.footprint() };
@@ -63,8 +69,9 @@ pub const Envelope = opaque {
         self.releaseQueueCapacity();
         self.state().releaseView();
     }
-    /// Moving a delivery to a terminal result ends its queue reservation.
-    /// The caller still uniquely owns the envelope and all of its values.
+    /// Returns the envelope's reserved bytes to the shared budget. A delivery
+    /// calls this when it becomes a final result. Afterward, the caller is
+    /// still the sole owner of the envelope and all of its values.
     pub fn releaseQueueCapacity(self: *Envelope) void {
         const owned = self.state();
         if (owned.reservation) |budget| {
@@ -75,7 +82,8 @@ pub const Envelope = opaque {
     }
 };
 
-/// A retained observation cannot be enqueued or used as delivery ownership.
+/// A reference that lets its holder read a message. A view cannot be queued,
+/// and it cannot be used as the owner of a delivery.
 pub const View = opaque {
     fn state(self: *View) *EnvelopeState {
         return @ptrCast(@alignCast(self));
@@ -129,8 +137,9 @@ const BudgetState = struct {
     }
 };
 
-/// Shared by all message directions of a resource. Its own readiness source
-/// avoids acquiring another queue's mutex when returning shared capacity.
+/// The byte budget that every message queue of a resource shares, in both
+/// directions. The budget has its own readiness source, so returning capacity
+/// to it never has to lock another queue's mutex.
 pub const Budget = opaque {
     fn state(self: *Budget) *BudgetState {
         return @ptrCast(@alignCast(self));
@@ -251,7 +260,8 @@ pub const Queue = opaque {
     pub fn envelope(self: *Queue, input: *const message.Validated) error{OutOfMemory}!*Envelope {
         return Envelope.create(self.state().budget.state().host, input);
     }
-    /// Consumes the message only on accepted; all other outcomes retain it.
+    /// Queues `item`. The queue takes ownership of the message only when it
+    /// returns `accepted`. For every other result, the caller still owns it.
     pub fn send(self: *Queue, item: *Envelope) Send {
         const owned = self.state();
         std.Io.Threaded.mutexLockUncancelable(&owned.mutex);
@@ -277,8 +287,9 @@ pub const Queue = opaque {
         owned.reader = false;
         std.Io.Threaded.mutexUnlock(&owned.mutex);
     }
-    /// Returns an independent reference while retaining queue ownership.
-    /// Preparing the event may fail without consuming the queued message.
+    /// Returns a new view of the message at the head of the queue, and leaves
+    /// the message in the queue. As a result, preparing the event for the
+    /// program may fail without losing the queued message.
     pub fn peek(self: *Queue) Receive {
         const owned = self.state();
         std.Io.Threaded.mutexLockUncancelable(&owned.mutex);
@@ -290,9 +301,12 @@ pub const Queue = opaque {
             .failed => |failure| .{ .failed = failure },
         };
     }
-    /// Owns observation, output preparation and publication as one delivery.
-    /// Preparation failure preserves the envelope. Rejection consumes it and
-    /// retires its graph outside locks; callers see only ordinary transport facts.
+    /// Delivers the message at the head of the queue to `scope`. The function
+    /// reads the message, prepares the output with `context`, and publishes the
+    /// message's ports, as one delivery. If preparation fails, the message
+    /// stays in the queue. If publication is rejected, the function removes
+    /// the message and releases its value graph outside the locks. In every
+    /// case, the caller receives only an ordinary transport result.
     pub fn receive(self: *Queue, scope: *scheduler.TaskScope, context: anytype) (@TypeOf(context.*).Error || error{ OutOfMemory, ScopeClosing, Overflow })!Delivery {
         const view = switch (self.peek()) {
             .message => |view| view,
@@ -374,8 +388,10 @@ pub const Queue = opaque {
         std.Io.Threaded.mutexUnlock(&owned.mutex);
         owned.budget.returnBytes(0);
     }
-    /// Detach under the queue lock, then retire references outside it. Scope
-    /// cleanup must break cycles formed by messages containing their exchange.
+    /// Discards every queued message and fails the queue. The messages are
+    /// removed under the queue lock, and their references are released after
+    /// the lock is dropped. Task scope cleanup calls this function to break the
+    /// reference cycle that forms when a message contains its own exchange.
     pub fn abort(self: *Queue) void {
         const owned = self.state();
         std.Io.Threaded.mutexLockUncancelable(&owned.mutex);
@@ -392,15 +408,18 @@ pub const Queue = opaque {
 
 pub const Pair = struct { queue: *Queue, controller: *Controller };
 
-/// Host-only blocking transport authority, borrowed for the owning queue's
-/// lifetime. Scheduler endpoints receive only Queue capabilities.
+/// The blocking interface to a message queue, which only the host's controller
+/// thread uses. The controller holds it without a reference, for as long as
+/// the queue lives. Endpoints that fibers use receive only `Queue`.
 pub const Controller = opaque {
     fn state(self: *Controller) *QueueState {
         return @ptrCast(@alignCast(self));
     }
     pub const Received = union(enum) { message: *Envelope, eof, cancelled, failed: Failure };
-    /// A message transfers ownership to the controller, including its queue
-    /// reservation. Buffered messages precede terminal failure.
+    /// Removes the next message, and blocks until one is available or the
+    /// queue ends. A returned message is owned by the controller, together
+    /// with its budget reservation. Queued messages are returned before a
+    /// failure is reported.
     pub fn receiveMessage(self: *Controller, cancelled: *const std.atomic.Value(bool)) Received {
         const owned = self.state();
         std.Io.Threaded.mutexLockUncancelable(&owned.mutex);
@@ -419,7 +438,8 @@ pub const Controller = opaque {
         owned.notifyLocked();
         return .{ .message = item };
     }
-    /// Consumes only on true. False retains caller ownership.
+    /// Queues `item`, and blocks while the queue is full. When it returns true,
+    /// the queue owns `item`. When it returns false, the caller still owns it.
     pub fn send(self: *Controller, item: *Envelope, cancelled: *const std.atomic.Value(bool)) bool {
         const owned = self.state();
         while (true) {
@@ -483,7 +503,7 @@ test "native: abandoned message publication preserves queue ownership and capaci
     }
     try pair.queue.beginRead();
     defer pair.queue.endRead();
-    // Event materialization can abandon its observation without claiming it.
+    // Preparing an event can release its view without claiming the message.
     const first = pair.queue.peek().message;
     try std.testing.expectEqual(@as(i64, 42), first.value().int);
     first.release();

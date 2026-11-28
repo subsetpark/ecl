@@ -1,4 +1,5 @@
-//! Bounded validation and runtime-owned materialization of native descriptors.
+//! Validates the descriptor that a native module exports, in bounded steps, and
+//! copies its text and effects into values that the runtime owns.
 
 const std = @import("std");
 const abi = @import("native-abi");
@@ -186,8 +187,9 @@ const DescriptorState = struct {
     }
 };
 
-/// Opaque validated metadata. Construction is possible only through
-/// `ValidateCursor`, and destruction stays bound to the issuing host root.
+/// A native module's descriptor after validation. Only `ValidateCursor` can
+/// construct one, and `deinit` releases its contents through the
+/// `HostCleanup` that it was created with.
 pub const ValidatedDescriptor = opaque {
     fn state(self: *const ValidatedDescriptor) *const DescriptorState {
         return @ptrCast(@alignCast(self));
@@ -281,7 +283,8 @@ const DocumentBuild = struct {
         self.* = undefined;
     }
 
-    /// Null means the caller's allowance was spent first.
+    /// Performs bounded work, and returns the documentation when it is
+    /// complete, or null when the work budget runs out first.
     fn advance(self: *DocumentBuild, work: *poll.WorkBudget) ValidateError!?*env.DocumentationString {
         while (true) switch (self.state) {
             .materialize => |*materializer| switch (try materializer.advance(work)) {
@@ -379,9 +382,11 @@ const EffectBuild = struct {
         self.* = undefined;
     }
 
-    /// Null means the caller's allowance was spent first.
+    /// Performs bounded work, and returns the effect when it is complete, or
+    /// null when the work budget runs out first.
     fn advance(self: *EffectBuild, work: *poll.WorkBudget) ValidateError!?env.ValidatedEffect {
-        // Materialization is charged by the materializer, not ahead of it.
+        // The materializer charges the work budget for its own steps, so this
+        // loop does not charge it again for them.
         while (self.state == .materialize or work.spend()) switch (self.state) {
             .inputs => |*slots| {
                 if (try self.advanceSlot(slots, true)) self.state = .separator;
@@ -403,8 +408,9 @@ const EffectBuild = struct {
                 },
             },
             .materialized => |item| {
-                // A native call takes exactly its declared inputs and completes
-                // with exactly its declared outputs, so no row is admitted.
+                // A native call takes exactly its declared inputs and returns
+                // exactly its declared outputs, so an effect that contains a
+                // row (`...`) is rejected.
                 const parsed = env.ValidatedEffect.parse(item.list) orelse null;
                 if (parsed == null or parsed.?.result_depth != .exact) {
                     heap.hostDomain(self.host).releaseValue(item);
@@ -546,7 +552,8 @@ pub const ValidateCursor = struct {
 
     pub fn advance(self: *ValidateCursor, work: *poll.WorkBudget) ValidateError!Progress {
         std.debug.assert(self.state != .complete and self.state != .failed);
-        // Documentation and effect builders are charged by their own work.
+        // The documentation and effect builders charge the work budget for
+        // their own steps, so this loop does not charge it for those states.
         while (switch (self.state) {
             .module_doc, .definition_doc, .definition_effect => true,
             else => work.spend(),
@@ -1044,8 +1051,11 @@ fn validateRecordSize(size: u32, expected: u32) ValidateError!void {
     if (size != expected) return error.RecordSizeMismatch;
 }
 
-/// The single module-to-host text ingress. Callers choose only their semantic
-/// length ceiling; pointer/null, representability, and UTF-8 policy live here.
+/// Returns text that a native module passed to the host, after checking it.
+/// Every piece of module text enters the host through this function. The caller
+/// chooses only the maximum length. This function checks the pointer for null,
+/// checks that the length fits in `usize`, and checks that the bytes are valid
+/// UTF-8.
 pub fn guestUtf8(
     pointer: ?[*]const u8,
     length: u64,

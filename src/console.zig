@@ -1,11 +1,14 @@
-//! The terminal boundary: geometry, row planning, escaping, and serialized
-//! whole writes. Everything an interpreter must know about a terminal to put
-//! text on one lives here, and nothing above this file may write to one.
+//! The interface between the interpreter and the terminal. It measures the
+//! terminal's width, plans which part of a row to draw, escapes bytes that a
+//! terminal would act on, and serializes each complete write. Everything that
+//! the interpreter must know about a terminal in order to write text to it is
+//! in this file, and no code above this file may write to a terminal.
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Prompts are interpreter-authored, so they are enumerated rather than passed as
-/// runtime bytes a caller could fill with anything.
+/// The prompts that the interpreter writes. The interpreter defines every
+/// prompt, so prompts are an enumeration instead of runtime bytes that a caller
+/// could fill with anything.
 pub const Prompt = enum {
     primary,
     continuation,
@@ -18,8 +21,9 @@ pub const Prompt = enum {
     }
 };
 
-/// Terminal effects the editor may request, enumerated rather than spelled as
-/// control bytes, so no caller can compose a sequence of its own.
+/// The terminal effects that the line editor may request. They are an
+/// enumeration instead of control bytes, so no caller can compose a control
+/// sequence of its own.
 pub const TerminalAction = enum {
     bell,
     newline,
@@ -34,13 +38,15 @@ pub const TerminalAction = enum {
     }
 };
 
-/// A measured row width. Minted only by `geometry`, so a caller cannot invent
-/// one, and single-row drawing is reachable only from a value of this type.
+/// A measured row width. Only `geometry` creates values of this type, so a
+/// caller cannot invent a width. Drawing a single row requires a value of this
+/// type.
 pub const Columns = enum(u16) {
     _,
 
-    /// Cells usable for buffer text after the prompt, keeping one spare column
-    /// so a full row cannot itself trigger a wrap.
+    /// Returns the number of cells available for buffer text after the
+    /// prompt, or null when there are none. One column is kept spare, so that
+    /// a full row cannot itself cause the terminal to wrap.
     fn available(self: Columns, prompt: Prompt) ?usize {
         const columns = @backingInt(self);
         const reserved = prompt.text().len + 1;
@@ -48,19 +54,21 @@ pub const Columns = enum(u16) {
     }
 };
 
-/// A row that could not be measured has its own nonnumeric state. There
-/// is no fallback width: guessing eighty columns on a narrower terminal wraps
-/// the row and moves the cursor the redraw places by rewriting its prefix, so
-/// an unmeasurable terminal selects the canonical line reader instead.
+/// The terminal's row width, or `unavailable` when it could not be measured.
+/// There is no fallback width. For example, if the editor assumed eighty
+/// columns on a narrower terminal, the row would wrap, and the cursor that
+/// `redraw` places by rewriting the row's prefix would be on the wrong line.
+/// Therefore a terminal whose width cannot be measured uses the canonical line
+/// reader instead of the line editor.
 pub const Geometry = union(enum) {
     known: Columns,
     unavailable,
 };
 
-/// Text either side of the cursor. Splitting at the cursor is what makes the
-/// pair a single fact: every value of this type describes a cursor that lies
-/// between two byte runs, so no offset travels beside the bytes it indexes and
-/// none can fail to correspond to them.
+/// The text on each side of the cursor. Because the text is split at the
+/// cursor, every value of this type describes a cursor that lies between two
+/// byte runs. As a result, no separate offset is stored beside the bytes, and
+/// no offset can fail to match them.
 pub const DisplayView = struct {
     before: []const u8,
     after: []const u8,
@@ -68,8 +76,8 @@ pub const DisplayView = struct {
 
 pub fn geometry() Geometry {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return .unavailable;
-    // SAFETY: ioctl initializes the complete winsize before the success branch
-    // reads it, and `ioctl` is declared variadically as libc declares it.
+    // SAFETY: ioctl writes the complete winsize before the success branch
+    // reads it, and `ioctl` is declared as variadic, as libc declares it.
     var size: std.posix.winsize = undefined;
     const handle = std.Io.File.stdout().handle;
     if (builtin.os.tag == .linux) {
@@ -79,11 +87,12 @@ pub fn geometry() Geometry {
     return if (size.col == 0) .unavailable else .{ .known = @fromBackingInt(@intCast(size.col)) };
 }
 
-/// Narrow a view to what fits one row, trimming each side away from the
-/// cursor. Sizing uses `boundedCells` and no unit is ever forced in when it
-/// does not fit, so a drawn row cannot wrap; that matters because the redraw
-/// places the cursor by rewriting the text before it, and a wrapped row would
-/// put that text on a different line.
+/// Returns the part of `view` that fits in one row. The function trims each
+/// side, starting from the end farthest from the cursor. It sizes the text with
+/// `boundedCells`, and it never includes a unit that does not fit, so a drawn
+/// row cannot wrap. This matters because `redraw` places the cursor by
+/// rewriting the text before it, and a wrapped row would put that text on a
+/// different line.
 pub fn planWindow(columns: Columns, prompt: Prompt, view: DisplayView) DisplayView {
     const available = columns.available(prompt) orelse
         return .{ .before = "", .after = "" };
@@ -109,9 +118,10 @@ pub fn planWindow(columns: Columns, prompt: Prompt, view: DisplayView) DisplayVi
     return .{ .before = view.before[start..], .after = view.after[0..end] };
 }
 
-/// An upper bound on the cells `bytes` occupy, used wherever being wrong would
-/// break the drawing. Escapes are exact, printable ASCII is exact, and every
-/// other scalar is charged two cells because no terminal renders one wider.
+/// Returns an upper bound on the number of cells that `bytes` occupy. Callers
+/// use it wherever a wrong width would break the drawing. The width of escapes
+/// and of printable ASCII is exact. Every other scalar counts as two cells,
+/// because no terminal renders a scalar wider than that.
 pub fn boundedCells(bytes: []const u8) usize {
     var index: usize = 0;
     var total: usize = 0;
@@ -122,27 +132,30 @@ pub fn boundedCells(bytes: []const u8) usize {
         else if (bytes[index] < 0x7f)
             1
         else
-            // Every remaining scalar is charged the widest a terminal renders
-            // one. Over-charging shows less text; under-charging wraps the row
-            // and moves the cursor, so the bound only errs in the safe
-            // direction. This is why there is no width table to be wrong.
+            // Every remaining scalar counts as the widest width that a
+            // terminal renders. Counting too much shows less text, while
+            // counting too little wraps the row and moves the cursor.
+            // Therefore the bound errs only in the safe direction, and the
+            // function needs no width table that could be wrong.
             2;
         index += unit.len;
     }
     return total;
 }
 
-/// Byte length of the scalar starting at `index`, or one for a byte that
-/// begins no scalar. Editing and display share this partition deliberately:
-/// if they disagreed, a cursor could land inside a drawn unit.
+/// Returns the byte length of the scalar that starts at `index`, or one for a
+/// byte that does not start a scalar. Editing and display use this same
+/// division into units, because if they disagreed, a cursor could land inside a
+/// drawn unit.
 pub fn scalarLenAt(bytes: []const u8, index: usize) usize {
     if (index == bytes.len) return 0;
     return unitAt(bytes, index).len;
 }
 
-/// Byte length of the scalar ending at `index`. A multi-byte length is
-/// accepted only when the forward partition at its start yields exactly that
-/// unit, so both directions agree on every boundary they share.
+/// Returns the byte length of the scalar that ends at `index`. A multi-byte
+/// length is accepted only when `unitAt`, applied at the scalar's start, returns
+/// a unit of exactly that length. As a result, the forward and backward
+/// divisions agree on every boundary that they share.
 pub fn scalarLenBefore(bytes: []const u8, index: usize) usize {
     var length = @min(@as(usize, 4), index);
     while (length != 0) : (length -= 1) {
@@ -154,11 +167,12 @@ pub fn scalarLenBefore(bytes: []const u8, index: usize) usize {
 
 const escape_cells: usize = "\\xff".len;
 
-/// One unit of terminal output: a scalar the terminal can render as a glyph,
-/// or bytes shown as `\xNN` because emitting them would hand the terminal a
-/// command. Malformed, truncated, C0, DEL, and C1 sequences all escape. C1 is
-/// the reason decodability cannot be the test: U+0080-U+009F is well-formed
-/// two-byte UTF-8 that a terminal in UTF-8 mode may still act on.
+/// One unit of terminal output: either a scalar that the terminal can render
+/// as a glyph, or bytes that are shown as `\xNN` because writing them would
+/// send the terminal a command. Malformed sequences, truncated sequences, C0
+/// controls, DEL, and C1 controls are all escaped. Because of C1, validity as
+/// UTF-8 cannot be the test: U+0080-U+009F is well-formed two-byte UTF-8, and a
+/// terminal in UTF-8 mode may still act on it.
 const Fiber = struct { len: usize, decoded: bool, escape: bool };
 const escaped_byte: Fiber = .{ .len = 1, .decoded = false, .escape = true };
 
@@ -181,8 +195,9 @@ pub const Console = struct {
         return .{ .output = output, .diagnostics = diagnostics };
     }
 
-    /// The mutex guarding the diagnostics writer. Aliased writers share one
-    /// mutex, so a write to either stream cannot overlap a write to the other.
+    /// Returns the mutex that guards the diagnostics writer. When the output
+    /// and diagnostics writers are the same writer, both use one mutex, so a
+    /// write to one stream cannot overlap a write to the other.
     fn diagnosticsMutex(self: *Console) *std.Io.Mutex {
         return if (self.output == self.diagnostics) &self.output_mutex else &self.diagnostics_mutex;
     }
@@ -205,13 +220,14 @@ pub const Console = struct {
         writer.flush() catch return error.WriteFailed;
     }
 
-    /// One piece of a diagnostic line: fixed text, or text from a program
-    /// that is escaped like every other displayed byte.
+    /// One piece of a diagnostic line: either fixed text, or text from a
+    /// program, which is escaped like every other displayed byte.
     pub const Piece = union(enum) { literal: []const u8, untrusted: []const u8 };
 
-    /// Writes `pieces` as one diagnostic line, so a concurrent writer cannot
-    /// interleave with it, escaping each untrusted piece so a name chosen
-    /// by a program cannot hand the terminal a control sequence.
+    /// Writes `pieces` as one diagnostic line while holding the diagnostics
+    /// mutex, so a concurrent writer cannot interleave with it. Each untrusted
+    /// piece is escaped, so a name that a program chose cannot send the
+    /// terminal a control sequence.
     pub fn writeDiagnosticPieces(self: *Console, pieces: []const Piece) error{WriteFailed}!void {
         const writer = self.diagnostics;
         std.Io.Threaded.mutexLockUncancelable(self.diagnosticsMutex());
@@ -224,8 +240,8 @@ pub const Console = struct {
         writer.flush() catch return error.WriteFailed;
     }
 
-    /// A named terminal effect. There is no operation that takes control
-    /// bytes, so no caller can compose a sequence of its own.
+    /// Writes a terminal effect. No operation takes control bytes, so no
+    /// caller can compose a control sequence of its own.
     pub fn signal(self: *Console, action: TerminalAction) error{WriteFailed}!void {
         return self.writeOutput(action.text(), false);
     }
@@ -234,14 +250,20 @@ pub const Console = struct {
         return self.writeOutput(prompt.text(), false);
     }
 
-    /// Redraw one prompt row from raw buffer bytes. This picks the window,
-    /// escapes it, and places the cursor; callers supply text and a cursor
-    /// offset and learn nothing about terminals.
+    /// Redraws one prompt row from raw buffer bytes. This function chooses
+    /// the visible window, escapes it, and places the cursor. Callers supply
+    /// the text on each side of the cursor and need no knowledge of terminals.
     ///
-    /// The row is written in full, erased to its end, and then its prefix is
-    /// written again, so the terminal computes the cursor column itself. That
-    /// is only sound while the row cannot wrap, which `planWindow` guarantees
-    /// by sizing with an upper bound on every unit's width.
+    /// The function draws the row in three steps:
+    ///
+    /// 1. It writes the prompt and the whole window.
+    /// 2. It erases the rest of the row.
+    /// 3. It returns to the start of the row and writes the prompt and the text
+    ///    before the cursor again.
+    ///
+    /// As a result, the terminal computes the cursor's column itself. This is
+    /// correct only while the row cannot wrap. `planWindow` guarantees that,
+    /// because it sizes the window with an upper bound on every unit's width.
     pub fn redraw(
         self: *Console,
         columns: Columns,
@@ -279,8 +301,9 @@ pub const Console = struct {
     }
 };
 
-/// The longest prefix of `bytes` that does not end inside a scalar, so a
-/// bounded buffer cut by overflow never exposes half of a multibyte character.
+/// Returns the length of the longest prefix of `bytes` that does not end
+/// inside a scalar. As a result, a bounded buffer that was cut off by overflow
+/// never shows half of a multibyte character.
 pub fn completeUtf8Len(bytes: []const u8) usize {
     var start = bytes.len;
     var back: usize = 0;
@@ -290,7 +313,8 @@ pub fn completeUtf8Len(bytes: []const u8) usize {
     return if (bytes.len - (start - 1) < length) start - 1 else bytes.len;
 }
 
-/// Write `bytes` with every byte a terminal would act on shown as `\xNN`.
+/// Writes `bytes`, and shows every byte that a terminal would act on as
+/// `\xNN`.
 pub fn writeDisplay(writer: *std.Io.Writer, bytes: []const u8) error{WriteFailed}!void {
     var index: usize = 0;
     while (index != bytes.len) {
@@ -331,8 +355,8 @@ test "console escapes every byte a terminal would act on" {
     var writer = std.Io.Writer.fixed(&bytes);
     var diagnostics = std.Io.Writer.Discarding.init(&.{});
     var console = Console.init(&writer, &diagnostics.writer);
-    // C0 before the cursor, a malformed byte after it, and C1 inside a
-    // candidate name all reach the same escaping policy.
+    // A C0 control before the cursor, a malformed byte after it, and a C1
+    // control inside a candidate name are all escaped by the same rule.
     try console.redraw(@fromBackingInt(@intCast(40)), .continuation, .{ .before = "\x1b[2J", .after = "\xff" });
     try console.writeCandidates(&.{ "\u{9b}2J", "plain" });
     try std.testing.expectEqualStrings(

@@ -1,5 +1,5 @@
 // zlint-disable homeless-try -- zlint 0.9.1 does not resolve the SDK's aliased error unions; Zig validates every callback signature.
-//! Bundled TCP service implemented entirely through the public native SDK.
+//! The bundled TCP port. It uses only the public native SDK.
 const std = @import("std");
 const builtin = @import("builtin");
 const ecl = @import("ecl-native");
@@ -145,8 +145,8 @@ const Listener = ecl.Port(.{ .controller = struct {
         accept_cancelled: std.atomic.Value(bool) = .init(false),
     };
     pub const operations = .{
-        .accept = .{ .doc = "Accept an independently owned connection; request [].", .handler = accept, .lane = .accept, .endpoints = .{} },
-        .local_address = .{ .visibility = .private, .doc = "Read the listener endpoint; request [].", .handler = localAddress, .lane = .control, .endpoints = .{} },
+        .accept = .{ .doc = "Accept one connection, which is owned independently of the listener. The request must be `[]`.", .handler = accept, .lane = .accept, .endpoints = .{} },
+        .local_address = .{ .visibility = .private, .doc = "Return the listener's local address. The request must be `[]`.", .handler = localAddress, .lane = .control, .endpoints = .{} },
     };
     pub fn init() State {
         return .{};
@@ -279,8 +279,8 @@ const Connection = ecl.Port(.{
             .writer = .{ .handler = write, .endpoints = .{.output} },
         };
         pub const operations = .{
-            .local_address = .{ .visibility = .private, .doc = "Read the connection local endpoint; request [].", .handler = localAddress, .lane = .control, .endpoints = .{} },
-            .peer_address = .{ .name = "peer-address", .doc = "Read the connection peer endpoint; request [].", .handler = peerAddress, .lane = .control, .endpoints = .{} },
+            .local_address = .{ .visibility = .private, .doc = "Return the connection's local address. The request must be `[]`.", .handler = localAddress, .lane = .control, .endpoints = .{} },
+            .peer_address = .{ .name = "peer-address", .doc = "Return the connection's peer address. The request must be `[]`.", .handler = peerAddress, .lane = .control, .endpoints = .{} },
         };
         pub fn init() State {
             return .{};

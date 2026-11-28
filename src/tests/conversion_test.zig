@@ -75,10 +75,12 @@ test "conversion: chars yields text content for every documented source kind" {
     try expectStack(&runtime, "(dup) first chars", "\"dup\"");
     try expectStack(&runtime, "\\λ chars", "\"λ\"");
     try expectStack(&runtime, "[104 195 169] chars", "\"hé\"");
-    // Idempotent on its own output, and the inverse of `bytes`.
+    // `chars` is the inverse of `bytes`, and applying it to its own output
+    // returns the same string.
     try expectStack(&runtime, "\"aλ\" bytes chars", "\"aλ\"");
     try expectStack(&runtime, "`sym chars chars", "\"sym\"");
-    // `str` is representation; `chars` is content.
+    // `str` returns a value's printed representation, and `chars` returns its
+    // text content.
     try expectStack(&runtime, "`foo str `foo chars", "\"foo\" \"foo\"");
 }
 
@@ -129,10 +131,11 @@ test "conversion: symbol is lookup-only and intern is the one word that creates"
     defer runtime.deinit();
     try expectStack(&runtime, "`x symbol", "x");
     try expectStack(&runtime, "(dup) first symbol", "dup");
-    // Reading this very source interned `already-here`, so lookup succeeds.
+    // Reading this source interned `already-here`, so the lookup succeeds.
     try expectStack(&runtime, "`already-here pop \"already-here\" symbol", "already-here");
     try expectStack(&runtime, "\"dup\" symbol `dup match?", "1");
-    // A spelling no source has read is absent until `intern` creates it.
+    // `symbol` fails for a spelling that no source has read, until `intern`
+    // creates the symbol.
     try expectError(&runtime, "\"conversion-test-fresh-4d1e\" symbol", &.{ "kind domain", "not interned" });
     try expectStack(&runtime, "\"conversion-test-fresh-4d1e\" intern type", "symbol");
     try expectStack(&runtime, "\"conversion-test-fresh-4d1e\" symbol chars", "\"conversion-test-fresh-4d1e\"");
@@ -154,9 +157,10 @@ test "conversion: data-facing words never intern their input" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // `symbol` is the oracle: a spelling is interned exactly when lookup
-    // succeeds. Feeding a spelling through JSON, CSV, and string words must
-    // leave it absent; only `intern` and reading source may add it.
+    // `symbol` is the oracle, because its lookup succeeds exactly when a
+    // spelling is interned. Passing a spelling through the JSON, CSV, and
+    // string words must leave it uninterned. Only `intern` and reading source
+    // may intern a spelling.
     try expectError(&runtime, "\"conv-json-key-91\" symbol", &.{"kind domain"});
     try expectStack(&runtime, "\"{\\\"conv-json-key-91\\\": 1}\" json.parse dict.keys first", "\"conv-json-key-91\"");
     try expectError(&runtime, "\"conv-json-key-91\" symbol", &.{"kind domain"});
@@ -271,11 +275,11 @@ test "conversion: a symbol built from a string links to the root that built it" 
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // `q` is ``(`dup execute)`` assembled at the session: the symbol enters
-    // the quotation as data and `execute` runs it by its own link, so `dup`
-    // is the session's wherever the quotation is later called: at the
-    // session directly, and inside a module whose own chain never reaches
-    // the session.
+    // `q` is ``(`dup execute)``, built by session code. The symbol enters the
+    // quotation as data, and `execute` runs it through its own link. Therefore
+    // `dup` refers to the session's definition wherever the quotation is later
+    // called: directly in the session, and inside a module whose words never
+    // resolve in the session.
     try expectStack(
         &runtime,
         "(pop 99) `dup def ((apply) `invoke def) `conv-link @defm " ++
@@ -289,8 +293,9 @@ test "conversion: a symbol the implementation builds means core's binding" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // The failing word in an error dict is a symbol no program wrote, so
-    // executing it reaches core's `at` even though the session shadows `at`.
+    // The failing word in an error dict is a symbol that no program wrote, so
+    // its link is zero, which resolves in core. Executing it reaches core's
+    // `at`, even though the session shadows `at`.
     try expectStack(
         &runtime,
         "(pop pop 55) `at def ([] 5 core.at) @attempt `err 0 dict.get `word 0 dict.get (execute) cons `q set " ++

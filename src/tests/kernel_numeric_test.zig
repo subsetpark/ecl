@@ -330,8 +330,8 @@ test "numeric: result materialization remains cancellable" {
     defer runtime.deinit();
     try runtime.pushBorrowed(input);
     try std.testing.expect((try runtime.runUnit("<test>", "1 + pop")) == .ok);
-    // The typed kernel writes its result directly, so the one traversal of
-    // more than a kernel quantum is what polls.
+    // The typed kernel writes its result directly. Therefore the poll comes
+    // from the single traversal, which is longer than one kernel quantum.
     try std.testing.expect(runtime.lastPolls() >= 1);
 }
 

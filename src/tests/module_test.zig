@@ -1,15 +1,19 @@
-//! Module tests whose allocator is load-bearing.
+//! Module tests whose correctness depends on the allocator they use.
 //!
-//! Everything here either builds a value on the host and publishes it into a
-//! session — where the value and the session must agree on their allocator, or
-//! teardown aborts in `heap.destroyObject` far from the line at fault — or owns a
-//! counting allocator to state a memory bound. Both needs pin the file to
-//! `std.testing.allocator` and to `DebugAllocator{ .enable_memory_limit }`.
+//! Each test here does one of two things:
 //!
-//! Module behavior that only runs source through a session lives in
+//! - It builds a value on the host and publishes it into a session. The value
+//!   and the session must use the same allocator. Otherwise teardown aborts in
+//!   `heap.destroyObject`, far from the line at fault.
+//! - It owns a counting allocator in order to state a memory bound.
+//!
+//! Both needs require this file to use `std.testing.allocator` and
+//! `DebugAllocator{ .enable_memory_limit }`.
+//!
+//! Module behavior that only runs source through a session is tested in
 //! `module_source_test.zig`, on the traceless session heap. Keeping the two
-//! apart is what stops a tracing allocator from being charged to assertions
-//! that never read a stack trace.
+//! files apart means that the cost of a tracing allocator is paid only by
+//! assertions that may need a stack trace.
 const runtime_fixture = @import("runtime_fixture.zig");
 const test_heap = @import("test_heap.zig");
 const std = @import("std");
@@ -85,10 +89,11 @@ test "session: transferred quotation provenance is absent from another archive" 
 }
 
 /// Host-level publication helpers. The tests below measure generation
-/// bumping, snapshot reclamation, and name enumeration, where a binding's
-/// payload is incidental — one constant body and one effect serve every
-/// publication. The caller owns what it builds and releases it once the
-/// publication, which retains whatever it stores, has been made.
+/// increments, snapshot reclamation, and name enumeration, where a
+/// definition's body does not matter. Therefore one constant body and one
+/// effect serve every publication. The caller owns what it builds, and it
+/// releases what it built after the publication has been made, because the
+/// publication holds its own reference to whatever it stores.
 const TestBinding = struct {
     body: value.Value,
 
@@ -112,9 +117,9 @@ const TestBinding = struct {
 };
 
 test "module names: branded factories enforce the reader symbol grammar" {
-    // A binding name is any symbol spelling: a segment free of `'` and
-    // control characters. A module name is also a path and registry
-    // component, so it keeps the bare-segment grammar.
+    // A definition name may be any symbol spelling: a segment that contains no
+    // `'` and no control characters. A module name is also a path component
+    // and a registry component, so it must follow the bare-segment grammar.
     const spelling_only = [_][]const u8{
         "bad name",
         "bad,name",
@@ -171,7 +176,7 @@ test "module names: a long qualified spelling is decided in bounded steps as it 
         .pending => pending += 1,
         .complete => |id| break id,
     };
-    // Every pass over the spelling is taken in steps: finding it, storing
+    // Every pass over the spelling runs in bounded steps: finding it, storing
     // it, and deciding its module part.
     try std.testing.expect(pending > 3 * 256);
     const parts = intern.spelling(qualified).qualified;
@@ -193,7 +198,8 @@ test "module names: a spelling is one kind of word, and so is each of its parts"
     const outer = intern.spelling(intern.moduleId(nested.module)).qualified;
     try std.testing.expectEqualStrings("spelled.a", intern.get(intern.moduleId(outer.module)));
     try std.testing.expectEqualStrings("b", intern.get(intern.bindingId(outer.binding)));
-    // `core` qualifies one segment; a longer name under it is a module's.
+    // `core` qualifies one segment. A longer name under `core` belongs to a
+    // module.
     const under_core = intern.spelling(try intern.intern("core.spelled.word")).qualified;
     try std.testing.expectEqualStrings("core.spelled", intern.get(intern.moduleId(under_core.module)));
     for ([_][]const u8{ ".spelled", "spelled.", "spelled..word", "spelled.:.word", "spelled.--" }) |bytes|
@@ -281,8 +287,9 @@ test "reflection failures are total" {
     try expectErrorContains(&runtime, "`missing see", &.{"kind undefined-word"});
 }
 
-/// Redefines one top-level name once per count, from a word that recurses
-/// through an inline `if` so each definition lands at root level.
+/// Redefines one top-level name once per count. The definitions come from a
+/// word that recurses through an inline `if`, so that each definition is made
+/// at the session's top level.
 const redefinition_churn = "(dup 0 = (pop) ((1) `churned def 1 - churn) if) `churn def";
 
 /// Every fiber retains a fixed amount of source provenance, so the batches are
@@ -326,8 +333,9 @@ test "session: public definition mutation settles retirement every turn" {
         defer runtime_inputs.deinit();
         var runtime = try session.Session.init(allocator, &.{}, runtime_inputs.inputs(.{}), .cooperative, .evaluate);
         defer runtime.deinit();
-        // A replaced top-level definition nothing still holds is reclaimed,
-        // so redefining one name settles to bounded live memory.
+        // A replaced top-level definition that nothing still holds is
+        // reclaimed, so repeatedly redefining one name reaches a bounded
+        // amount of live memory.
         try expectChurnBounded(&runtime, &counting, 1024, null);
     }
     try std.testing.expectEqual(.ok, counting.deinit());
@@ -381,12 +389,17 @@ test "session: mutation settlement is independent of a busy sole worker" {
         var runtime = try session.Session.init(allocator, &.{}, runtime_inputs.inputs(.{}), .{ .worker_pool = 1 }, .evaluate);
         defer runtime.deinit();
         try expectOk(&runtime, "((1) () while) @spawn");
-        // The spinner never stops. Its running turn is a reader, so what a
-        // churn supersedes during that turn waits for the turn to end. Each
-        // measurement therefore follows a unit that awaits two tasks: the
-        // sole worker reaches them only by ending the spinner's turn, and
-        // pays the retirement that turn's end released on its way. The unit
-        // publishes nothing.
+        // The spinner never stops. Its running turn holds a turn lease, so
+        // whatever the redefinitions supersede during that turn stays alive
+        // until the turn ends. Therefore each measurement follows a unit that
+        // awaits two tasks:
+        //
+        // 1. The only worker can reach the two tasks only by ending the
+        //    spinner's turn.
+        // 2. Ending the turn releases what the turn kept alive, and the worker
+        //    carries out that retirement on its way to the tasks.
+        //
+        // The unit publishes nothing.
         const worker_turns = "(1) @spawn task.await pop (1) @spawn task.await pop";
         try expectChurnBounded(&runtime, &counting, 4096, worker_turns);
         try expectOk(&runtime, "dup task.cancel task.await pop");
@@ -402,7 +415,7 @@ const RegistryThreadContext = struct {
     environment: *env.Env,
     failed: *std.atomic.Value(bool),
     shared: intern.ModuleName,
-    /// One fresh module name per commit, so a lost update loses a name.
+    /// One new module name per commit, so that a lost update loses a name.
     distinct: *const [registry_workers][registry_commits_per_worker]intern.ModuleName,
 };
 
@@ -434,8 +447,8 @@ test "registry: concurrent commits are linearized without lost names" {
     defer host.cleanup().drain();
     var environment = try env.Env.init(&host);
     defer {
-        // Images retire as deferred work, which must drain before the Env
-        // frees the scopes they refer to.
+        // Images are retired as deferred work. That work must be drained
+        // before the Env frees the root records that the images refer to.
         host.cleanup().drain();
         environment.deinit();
     }
@@ -462,8 +475,9 @@ test "registry: concurrent commits are linearized without lost names" {
     }
     for (threads) |thread| thread.join();
     try std.testing.expect(!failed.load(.acquire));
-    // Every commit published from a snapshot no other commit had replaced,
-    // so every name any worker registered is still in the directory.
+    // Every commit was published from a snapshot that no other commit had
+    // replaced, so every name that any worker registered is still in the
+    // directory.
     for (distinct) |names| for (names) |name| {
         if (!modules.testing.registered(&registry, name)) return error.LostRegistration;
     };
@@ -483,11 +497,12 @@ test "loader: failures and cycles are total" {
         .ecl_path = "test/acceptance/modules",
     }), .default, .evaluate);
     defer runtime.deinit();
-    // An import loads nothing; each failure belongs to the imported word.
+    // An import loads nothing, so each failure is reported by the imported
+    // word.
     try expectErrorContains(&runtime, "`missing-module (x) import x", &.{ "kind undefined-word", "word x" });
     try expectErrorContains(&runtime, "`cycle (x) import x", &.{ "kind domain", "never reach a definition" });
-    // A file whose first form calls into the module it is loading asks for
-    // that load again before it has registered anything.
+    // A file whose first form calls into the module that it is loading
+    // requests that load again before it has registered anything.
     try expectErrorContains(&runtime, "selfload.x", &.{ "kind domain", "recursive auto-load of `", "test/acceptance/modules/selfload.ecl`" });
     try expectErrorContains(&runtime, "`orphan (x) import x", &.{ "kind undefined-word", "word x" });
     try expectErrorContains(&runtime, "\"test/acceptance/load-parse-error.ecl\" @load", &.{ "kind parse", "source \"test/acceptance/load-parse-error.ecl\"" });
@@ -512,8 +527,8 @@ fn registryAllocationProbe(allocator: std.mem.Allocator) !void {
     defer host.cleanup().drain();
     var environment = try env.Env.init(&host);
     defer {
-        // Images retire as deferred work, which must drain before the Env
-        // frees the scopes they refer to.
+        // Images are retired as deferred work. That work must be drained
+        // before the Env frees the root records that the images refer to.
         host.cleanup().drain();
         environment.deinit();
     }
@@ -571,7 +586,7 @@ test "registry APIs propagate every allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, registryAllocationProbe, .{});
 }
 
-// ── Milestone 10 (one-definition-merge) ──────────────────────────────────────
+// ── Reserved standard-library module names ──────────────────────────────────
 
 test "stdlib: embedded module names are reserved whether or not they have loaded" {
     var backing: test_heap.SessionHeap = .init;
@@ -582,13 +597,14 @@ test "stdlib: embedded module names are reserved whether or not they have loaded
     defer runtime.deinit();
 
     const reserved = "module name `dict` is reserved for the standard library";
-    // `dict` has not loaded yet: the refusal cannot depend on that.
+    // `dict` has not loaded yet, so the refusal cannot depend on its being
+    // loaded.
     try expectErrorContains(&runtime, "((a b -- c) (pop pop 0) `has? def) `dict @defm", &.{reserved});
     try expectOk(&runtime, "{a 1} [a] dict.has? [1] match? {kind user msg \"dict did not load\"} assert");
-    // Loaded, it is refused the same way.
+    // After `dict` loads, the registration is refused in the same way.
     try expectErrorContains(&runtime, "() `dict @defm", &.{reserved});
     try expectErrorContains(&runtime, "((a -- b) (pop \"bogus\") `new def) `error @defm", &.{"module name `error` is reserved"});
-    // So the prelude and the other embedded modules keep their meaning.
+    // Therefore the prelude and the other embedded modules keep their meaning.
     try expectOk(&runtime, "{a 1} `a 7 dict.get 1 = {kind user msg \"dict.get lost dict\"} assert");
     try expectOk(&runtime, "(\"abc\" -1 str.repeat) @attempt `err at `kind at `domain match? " ++
         "{kind user msg \"str lost error\"} assert");
@@ -605,8 +621,9 @@ test "stdlib: a quotation a stdlib word applies does not inherit its reservation
     defer runtime.deinit();
 
     const reserved = "module name `dict` is reserved for the standard library";
-    // `map` applies the caller's quotation under `@attempt`, `either`
-    // inline; neither runs it as standard-library code.
+    // `map` applies the caller's quotation under `@attempt`, and `either`
+    // applies it inline. Neither word runs the quotation as standard-library
+    // code.
     try expectOk(&runtime, "[] result.ok (() `dict @defm []) result.map `err at `kind at `domain match? " ++
         "{kind user msg \"registration escaped\"} assert");
     try expectErrorContains(&runtime, "[] result.ok (() `dict @defm) () result.either", &.{reserved});

@@ -1,4 +1,5 @@
-//! Author-facing values for the closed native capability set.
+//! The types that an extension author uses for each capability in the fixed
+//! set of native capabilities.
 
 const std = @import("std");
 const abi = @import("ecl-native-abi");
@@ -12,8 +13,9 @@ pub const Outcome = enum(u32) {
 pub const Kind = abi.ValueKindWire;
 pub const ErrorKind = abi.ErrorKindWire;
 
-/// Bound valid UTF-8 without splitting its last code point. Both callback
-/// surfaces use this prefix before handing the host a borrowed message.
+/// Returns the longest prefix of `message` that fits the host's error message
+/// limit and does not split a UTF-8 code point. Both callback interfaces use
+/// this prefix before they pass the host a borrowed message.
 pub fn boundedErrorMessage(message: []const u8) []const u8 {
     var end = @min(message.len, abi.max_error_message_bytes);
     if (end < message.len) {
@@ -79,9 +81,10 @@ pub const ListCursorState = struct {
     item_state: ViewState,
 };
 
-/// Opaque, turn-local, budget-charging access to one declared list input. It
-/// owns no ECL storage and exposes no backing slice. Reopen it from a scalar
-/// continuation position after yielding.
+/// Access to one declared list input, valid only for the current turn. Each
+/// access charges the work budget. The cursor owns no ECL storage and exposes
+/// no backing slice. After a yield, the extension must open it again from a
+/// position that it stored as a scalar in its continuation state.
 pub const ListCursor = opaque {
     fn state(self: *ListCursor) *ListCursorState {
         return @ptrCast(@alignCast(self));
@@ -139,8 +142,9 @@ pub const DictCursorState = struct {
     value_state: ViewState,
 };
 
-/// Opaque, turn-local dictionary input access. Each successful step observes
-/// one key/value pair and charges one scheduler budget unit.
+/// Access to one declared dictionary input, valid only for the current turn.
+/// Each successful step reads one key and value pair and charges one unit of
+/// the work budget.
 pub const DictCursor = opaque {
     fn state(self: *DictCursor) *DictCursorState {
         return @ptrCast(@alignCast(self));
@@ -236,18 +240,19 @@ pub const ValueView = opaque {
     }
 };
 
-/// One nested input read. `invalid` covers both a malformed path and a path
-/// that leaves the aggregate, so an author never has to guess which of its
-/// own index computations the host rejected.
+/// The result of one nested input read. `invalid` covers both a malformed path
+/// and a path that leads outside the aggregate, so the author never has to
+/// work out which of its own index computations the host rejected.
 pub const NestedStep = union(enum) {
     item: *const ValueView,
     yield_required,
     invalid,
 };
 
-/// One step of a path into a declared aggregate input. A list level is indexed
-/// directly; a dict level addresses an entry's key or value. Building steps
-/// through these constructors keeps the wire encoding out of author code.
+/// Constructors for the steps of a path into a declared aggregate input. A
+/// step into a list is the element's index, and a step into a dict addresses
+/// an entry's key or value. An author builds steps with these constructors,
+/// so author code never depends on the wire encoding.
 pub const Path = struct {
     pub const max_depth: usize = abi.max_read_path_depth;
 
@@ -309,15 +314,17 @@ pub const BuildValues = opaque {
         return self.bulk(slot, .append, kind, count, reverse, @constCast(words), &unused);
     }
 
-    /// Consumes the candidate's builder on success only, like appendList.
+    /// Appends a candidate value to a bulk builder. As with `appendList`, the
+    /// candidate's builder is consumed only on success.
     pub fn appendBulkValue(self: *BuildValues, slot: u32, count: u64, reverse: bool, item: Candidate) error{OutOfMemory}!BuildAppendResult {
         var wire = @backingInt(item);
         return self.bulk(slot, .append_candidate, .values, count, reverse, &.{}, &wire);
     }
 
-    /// Append a contiguous text or UTF-8 span to a forward generic column.
-    /// Length and character-width hints are validated by the host. Retry the
-    /// identical request after yield; no value is appended until decoding ends.
+    /// Appends a contiguous text or UTF-8 span from an input to a generic list
+    /// builder that is filled forward. The host checks the length and
+    /// character-width hints. After a yield, the extension must repeat the
+    /// identical request. No value is appended until decoding has finished.
     pub fn appendTextSpan(self: *BuildValues, slot: u32, count: u64, input_index: u32, start: u64, length: u64, decoded_length: u64, width: abi.BulkKind) error{OutOfMemory}!BuildAppendResult {
         var unused: abi.Candidate = 0;
         var request = [_]u64{ input_index, start, length, decoded_length, @backingInt(width) };
@@ -338,10 +345,10 @@ pub const BuildValues = opaque {
         return buildAppendResult((self.invocation().host.bulk_build orelse unreachable)(self.invocation().context, slot, action, kind, count, @intFromBool(reverse), words.ptr, @intCast(words.len), output));
     }
 
-    /// Append one value to a host-owned, exact-size list builder. `slot` is a
-    /// logical identifier stored safely in continuation state; it is not a
-    /// pointer or host handle. Repeating the same slot and count resumes the
-    /// same builder on a later turn.
+    /// Appends one value to a list builder that the host owns and that has an
+    /// exact size. `slot` is a logical identifier that is safe to store in
+    /// continuation state; it is not a pointer or a host handle. A call on a
+    /// later turn with the same `slot` and count resumes the same builder.
     pub fn appendList(
         self: *BuildValues,
         slot: u32,
@@ -427,12 +434,13 @@ fn buildResult(status: abi.HostStatus, output: abi.Candidate) error{OutOfMemory}
     };
 }
 
-/// Typed cooperative continuation. State is host-owned, contains no pointers
-/// or ephemeral capabilities, and survives only while the native call's real
-/// scheduler WorkDriver is alive. The API exposes budget charging and yield,
-/// never an allocator, scheduler, Fiber, or raw ECL storage.
 var empty_scratch: [0]u8 align(64) = .{};
 
+/// Returns the typed interface for a cooperative continuation. The host owns
+/// the continuation state, which contains no pointers or short-lived
+/// capabilities and survives only while the native call's work driver is
+/// alive. The interface lets the extension charge the work budget and yield,
+/// and never exposes an allocator, the scheduler, a fiber, or raw ECL storage.
 pub fn Reschedule(comptime Spec: type) type {
     comptime validateContinuationSpec(Spec);
     return opaque {
@@ -493,17 +501,19 @@ pub fn Reschedule(comptime Spec: type) type {
             }
         }
 
-        /// The call's scratch bytes: host-owned storage that survives yields
-        /// and is released when the call ends, however it ends. The slice is
-        /// valid until the next resize or the end of this turn, so State
-        /// records offsets into it, never addresses.
+        /// Returns the call's scratch bytes. The host owns this storage. It
+        /// survives yields, and it is released when the call ends, however
+        /// the call ends. The slice is valid only until the next resize or the
+        /// end of this turn, so `State` must record offsets into it, never
+        /// addresses.
         pub fn scratch(self: *Self) []align(64) u8 {
             return self.scratchRequest(.observe, 0) orelse unreachable;
         }
 
-        /// Resizes the scratch bytes, keeping their common prefix. Growth draws
-        /// on the module instance's native-memory limit; a refused resize
-        /// returns null and leaves the bytes unchanged.
+        /// Resizes the scratch bytes, and keeps the bytes that the old and new
+        /// lengths have in common. Growth is charged to the module instance's
+        /// native memory limit. When the resize is refused, the function
+        /// returns null and the bytes are unchanged.
         pub fn resizeScratch(self: *Self, length: usize) ?[]align(64) u8 {
             return self.scratchRequest(.resize, length);
         }

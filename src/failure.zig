@@ -1,6 +1,7 @@
-//! Turning a pending failure into its language value: the activation trace,
-//! its spellings and source location, the error value, and the `'err` outcome
-//! a catching boundary receives. The machine does the unwinding itself.
+//! The work driver that converts a pending failure into its language value.
+//! The driver builds the activation trace, the trace's spellings and source
+//! locations, the error value, and the `'err` outcome that a catching boundary
+//! receives. The machine performs the unwinding itself.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -18,12 +19,14 @@ const ErrorValueCursor = error_values.ErrorValueCursor;
 const SitesCursor = error_values.SitesCursor;
 const TraceEntry = machine.TraceEntry;
 
-/// Starts the failure driver over the fiber's pending failure. The failure
-/// stays pending when this fails.
+/// Starts the failure driver for the fiber's pending failure. When this
+/// function fails, the failure stays pending.
 pub fn start(via: *Unwinding) error{OutOfMemory}!void {
     const fiber = via.fiber();
-    // The running evaluation may be traced under each word inlined around
-    // the failing form; a frame that is makes room as it is reached.
+    // The running evaluation may be traced under each word that a flattened
+    // list inlined around the failing form, so its frame needs room for
+    // `running_words` entries. Any other frame that needs more than one entry
+    // makes room when the trace reaches it.
     const capacity = std.math.add(usize, fiber.frames.items.len, 3 + running_words) catch
         return error.OutOfMemory;
     const trace = try fiber.allocator.alloc(TraceEntry, capacity);
@@ -45,8 +48,9 @@ pub fn start(via: *Unwinding) error{OutOfMemory}!void {
     via.adoptDriver(driver);
 }
 
-/// The most words one evaluation is traced under: its own, and each a
-/// flattened list can have inlined around one form.
+/// The largest number of words that one evaluation is traced under: its own
+/// word, and each word that a flattened list can have inlined around one
+/// form.
 const running_words = 17;
 
 const FailureDriver = struct {
@@ -61,8 +65,8 @@ const FailureDriver = struct {
         sites: SitesCursor,
         locate: spans.SpanArchive.LocateCursor,
         value: ErrorValueCursor,
-        /// The machine unwinds to the boundary that catches the value, or to
-        /// the fiber's entry.
+        /// The machine is unwinding to the boundary that catches the value, or
+        /// to the fiber's entry.
         unwinding: struct { error_value: Value, cursor: machine.Unwind },
         outcome_name: struct { error_value: Value, cursor: intern.InternInsertionCursor },
         outcome_prepare: Value,
@@ -93,21 +97,26 @@ const FailureDriver = struct {
 
     allocator: std.mem.Allocator,
     failure: EclErr,
-    /// The activation chain, innermost first. Entries carry trace words
-    /// rather than atoms because a module-local word's spelling depends on
-    /// the registration it ran under; `resolved` holds the interned
-    /// spellings. Each entry's call site borrows code the fiber's frames keep
-    /// alive until the unwind, which starts only once the value is built.
+    /// The activation chain, innermost first. Entries hold trace words rather
+    /// than interned names, because a module-local word's spelling depends on
+    /// the registration that it ran under. `resolved` holds the interned
+    /// spellings. Each entry's call site is borrowed from code that the
+    /// fiber's frames keep alive until the unwind. The unwind starts only
+    /// after the error value is built, so each call site stays valid while
+    /// the driver reads it.
     trace: []TraceEntry,
     resolved: []u32,
-    /// Each entry's call site in source, where the archive knows it.
+    /// Each entry's call site in source, or null when the archive does not
+    /// record it.
     located: []?spans.LocatedSpan,
     trace_count: usize = 0,
-    /// The trace entry whose call site the failure is reported at, or null for
-    /// the failing token itself; built by `attribute` while sites are located.
+    /// The trace entry whose call site the failure is reported at, or null
+    /// when the failure is reported at the failing token itself. `attribute`
+    /// sets this field while the call sites are being located.
     attributed: ?usize = null,
     attribution_closed: bool = false,
-    /// The `sites` list, owned until the error value has been built.
+    /// The `sites` list. The driver owns it until the error value has been
+    /// built.
     sites: ?Value = null,
     outcome_pair: [1]dict.Pair = .{dict.Pair{ .{ .int = 0 }, .{ .int = 0 } }},
     state: State,
@@ -116,8 +125,8 @@ const FailureDriver = struct {
         // The failing word was called at the failing token.
         if (self.failure.word) |word| self.appendTrace(.{
             .word = word,
-            // A word reported at its caller has no known call site here, and
-            // the failing token is inside its body.
+            // A word reported at its caller has no known call site here, because
+            // the failing token is inside the word's body.
             .site = if (self.failure.word_attribution == .caller) null else if (self.failure.site) |site| switch (site) {
                 .token => |token| token,
                 .contract_quotation, .explicit_location => null,
@@ -132,10 +141,10 @@ const FailureDriver = struct {
         var nth: usize = 0;
         while (via.currentTrace(nth)) |entry| : (nth += 1) self.appendTrace(entry);
     }
-    /// Makes room for one more frame's words. A frame of a flattened list
-    /// can be traced under more words than one, so the trace can outgrow the
-    /// room one entry per frame gave it; doubling keeps the copying in
-    /// proportion to the entries added.
+    /// Makes room for one more frame's words. A frame of a flattened list can
+    /// be traced under more than one word, so the trace can outgrow the
+    /// initial capacity of one entry per frame. The capacity doubles, which
+    /// keeps the copying in proportion to the number of entries added.
     fn reserveFrame(self: *FailureDriver) error{OutOfMemory}!void {
         if (self.trace.len - self.trace_count >= running_words) return;
         const capacity = self.trace.len * 2 + running_words;
@@ -158,14 +167,17 @@ const FailureDriver = struct {
         self.trace[self.trace_count] = entry;
         self.trace_count += 1;
     }
-    /// Extends the attribution walk over entry `index`, called once per entry
-    /// in trace order as its call site is located, so the walk is charged with
-    /// the locating. A failure inside a helper word is the failure of the code
-    /// that called it, so the report moves out through each enclosing helper to
-    /// the first activation that is not one. The failing word's own entry is
-    /// the failing token, unless that word is itself a helper reported at its
-    /// caller. An unknown call site ends the walk but keeps the attribution:
-    /// the report omits a position rather than citing the helper body.
+    /// Extends the attribution walk over entry `index`. The driver calls this
+    /// function once per entry, in trace order, after it locates the entry's
+    /// call site, so the walk is charged as part of the locating.
+    ///
+    /// A failure inside a helper word is reported as a failure of the code
+    /// that called the helper. The report therefore moves outward through each
+    /// enclosing helper to the first activation that is not a helper. The
+    /// failing word's own entry is located at the failing token, unless that
+    /// word is itself a helper reported at its caller. An unknown call site
+    /// ends the walk but keeps the attribution, so the report omits a position
+    /// rather than citing the helper's body.
     fn attribute(self: *FailureDriver, index: usize) void {
         if (self.attribution_closed) return;
         const first = @intFromBool(self.failure.word != null and self.failure.word_attribution != .caller);
@@ -212,12 +224,14 @@ const FailureDriver = struct {
             ),
         };
     }
-    /// An unwind in progress must not start another failure.
+    /// The driver handles cancellation itself, because an unwind in progress
+    /// must not start another failure.
     pub const cancellation: machine.DriverCancellation = .own;
 
-    /// Draws on the fiber's budget, but yields rather than stepping when it is
-    /// spent: a stepped driver's charge can observe cancellation, and an
-    /// unwind already in progress must not start another failure.
+    /// Advances the driver, charging the fiber's work budget. When the budget
+    /// is spent, the driver yields rather than reporting a step, because a
+    /// stepped driver's charge can check for cancellation, and an unwind that
+    /// is already in progress must not start another failure.
     pub fn advance(via: *Unwinding, self: *FailureDriver) MachineError!WorkProgress {
         const fiber = via.fiber();
         const work = fiber.workBudget();
@@ -236,7 +250,7 @@ const FailureDriver = struct {
                 while (via.frameTrace(frame_index.*, nth)) |entry| : (nth += 1) self.appendTrace(entry);
             },
             // Qualifying a module-local word interns its spelling. Failures
-            // are rare, so this is the one place that cost is paid.
+            // are rare, so this is the only place that pays that cost.
             .spell => |resolve_index| {
                 if (resolve_index == self.trace_count) {
                     self.state = .{ .locate_sites = 0 };

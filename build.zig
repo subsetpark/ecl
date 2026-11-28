@@ -1,19 +1,22 @@
 const std = @import("std");
 const native_build = @import("src/native/build_helper.zig");
 
-/// Every non-fuzz test artifact runs under test/test_runner.zig, which keeps
-/// Zig's checked testing allocator but records only the allocation traces
-/// `-Dalloc-trace-frames` asks for.
-/// Every options step needs a distinct name. Zig 0.17.1 deduplicates build
-/// configuration entries by their serialized shape, and an options step's
-/// values are not part of that shape: two unnamed steps collapse into one, and
-/// every module importing either reads whichever generated file survives.
+/// Creates an options step with a distinct name. Every options step needs a
+/// distinct name, because Zig 0.17.1 deduplicates build configuration entries
+/// by their serialized shape, and an options step's values are not part of
+/// that shape. As a result, two unnamed steps would collapse into one, and
+/// every module that imports either of them would read whichever generated
+/// file remained.
 fn namedOptions(b: *std.Build, name: []const u8) *std.Build.Step.Options {
     const options = b.addOptions();
     options.step.name = name;
     return options;
 }
 
+/// Adds a test artifact that runs under test/test_runner.zig. Every test
+/// artifact except the fuzz tests uses this runner. The runner keeps Zig's
+/// checked testing allocator, but records only as many allocation trace frames
+/// as `-Dalloc-trace-frames` requests.
 fn addEclTest(b: *std.Build, options: std.Build.TestOptions) *std.Build.Step.Compile {
     var with_runner = options;
     with_runner.test_runner = .{ .path = b.path("test/test_runner.zig"), .mode = .simple };
@@ -23,18 +26,22 @@ fn addEclTest(b: *std.Build, options: std.Build.TestOptions) *std.Build.Step.Com
 
 /// When a captured check executes.
 const Rerun = enum {
-    /// On every request: the command reads inputs the build graph cannot hash.
+    /// The check runs on every request, because the command reads inputs that
+    /// the build graph cannot hash.
     always,
-    /// Only when an argument or declared file input changes.
+    /// The check runs only when an argument or a declared file input
+    /// changes.
     on_input_change,
 };
 
-/// A Run step that inherits stdio (the default for one with no captured or
-/// output argument) holds the build runner's global stderr lock for its whole
-/// run, so a step that depends on several of them executes them one at a time.
-/// A check captures both streams instead and runs beside its siblings. The
-/// build runner replays captured stderr only when the command fails, so a
-/// passing check is silent. Standard input is empty rather than inherited.
+/// Configures `run` as a captured check. A Run step that inherits stdio, which
+/// is the default for a step with no captured or output argument, holds the
+/// build runner's global stderr lock for its whole run. Therefore a step that
+/// depends on several such steps runs them one at a time. A captured check
+/// captures both streams instead, so it runs in parallel with its siblings.
+/// The build runner prints captured stderr only when the command fails, so a
+/// passing check prints nothing. Standard input is empty instead of
+/// inherited.
 fn captureCheck(run: *std.Build.Step.Run, rerun: Rerun) void {
     run.has_side_effects = rerun == .always;
     run.setStdIn(.{ .bytes = "" });
@@ -42,9 +49,10 @@ fn captureCheck(run: *std.Build.Step.Run, rerun: Rerun) void {
     _ = run.captureStdErr(.{});
 }
 
-/// A captured check whose command reports failures on stdout (`ecl test`,
-/// `pant`). The shell folds stdout into stderr, the stream the build runner
-/// reports on failure. Append the command with `addArgs`/`addArtifactArg`.
+/// Adds a captured check for a command that reports failures on stdout, such
+/// as `ecl test` or `pant`. The shell redirects stdout into stderr, which is the
+/// stream that the build runner prints on failure. The caller appends the
+/// command with `addArgs` or `addArtifactArg`.
 fn addCheckCommand(b: *std.Build, name: []const u8, rerun: Rerun) *std.Build.Step.Run {
     const run = b.addSystemCommand(&.{ "sh", "-c", "exec \"$@\" >&2", "sh" });
     run.setName(name);
@@ -52,9 +60,9 @@ fn addCheckCommand(b: *std.Build, name: []const u8, rerun: Rerun) *std.Build.Ste
     return run;
 }
 
-/// Runs one runner of the package application's acceptance as `ecl test` in
-/// a fresh build-owned directory, with the application's directory on
-/// ECL_PATH.
+/// Adds a step that runs one runner of the package application's acceptance
+/// tests as `ecl test`. The step runs in a fresh directory that the build
+/// owns, with the application's directory on ECL_PATH.
 fn addPkgAcceptance(b: *std.Build, exe: *std.Build.Step.Compile, name: []const u8, runner: []const u8) *std.Build.Step.Run {
     const run = b.addSystemCommand(&.{ "sh", "-c", "ECL_PATH=\"$(cd \"$1\" && pwd)\" exec \"$2\" test --runner \"$3\" >&2", "sh" });
     run.setName(name);
@@ -66,15 +74,17 @@ fn addPkgAcceptance(b: *std.Build, exe: *std.Build.Step.Compile, name: []const u
     return run;
 }
 
-/// Runs a test artifact as a captured check; the test runner reports on stderr.
+/// Adds a step that runs a test artifact as a captured check. The test runner
+/// reports failures on stderr.
 fn addTestRun(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.Run {
     const run = b.addRunArtifact(tests);
     captureCheck(run, .always);
     return run;
 }
 
-/// The one allocation-tracing control for the CLI and every test allocator.
-/// Set by `-Dalloc-trace-frames`; see agent-guides/testing.md.
+/// The module that holds the only allocation-tracing setting for the CLI and
+/// every test allocator. `-Dalloc-trace-frames` sets it, as
+/// agent-guides/testing.md describes.
 // SAFETY: `build` assigns this first, before any helper that reads it runs.
 var alloc_options: *std.Build.Module = undefined;
 
@@ -302,11 +312,11 @@ pub fn build(b: *std.Build) void {
         native_negative_step.dependOn(&negative.step);
     }
 
-    // Debug info costs about a quarter of a release compile, since LLVM carries
-    // it through every pass, and nothing at runtime. `-fstrip` also drops the
-    // symbol table, so a release binary meant for profiling, sanitizers, or
-    // Memcheck passes `-Dstrip=false`. Only the CLI strips; tests and tools keep
-    // their symbols.
+    // Debug info costs about a quarter of a release compile, because LLVM
+    // processes it in every pass, and it costs nothing at run time. `-fstrip`
+    // also removes the symbol table, so a release binary meant for profiling,
+    // sanitizers, or Memcheck must be built with `-Dstrip=false`. Only the CLI
+    // is stripped. Tests and tools keep their symbols.
     const strip = b.option(
         bool,
         "strip",
@@ -343,10 +353,11 @@ pub fn build(b: *std.Build) void {
         git_source.addIncludePath(libgit2.artifact("git2").getEmittedIncludeTree());
         git_source.addCSourceFile(.{ .file = b.path("extensions/git/snapshot.c"), .flags = &.{ "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra", "-Werror" } });
         const git_extension = if (git_tsan) instrumented: {
-            // Compile instrumentation into an object, then link the DSO without
-            // another TSan runtime. Zig otherwise bundles a second runtime whose
-            // static TLS cannot be acquired by dlopen. The executable exports the
-            // one runtime that owns all instrumented threads and loaded code.
+            // First compile the instrumented code into an object, and then
+            // link the shared library without another TSan runtime. Otherwise
+            // Zig bundles a second runtime whose static TLS dlopen cannot
+            // allocate. The executable exports the only runtime, which tracks
+            // all instrumented threads and loaded code.
             const object = b.addObject(.{ .name = "git-instrumented", .root_module = git_source });
             object.use_llvm = true;
             object.linkage = .dynamic;
@@ -412,10 +423,11 @@ pub fn build(b: *std.Build) void {
     }
     b.installFile("THIRD_PARTY_NOTICES.md", "share/doc/ecl/THIRD_PARTY_NOTICES.md");
     const native_runtime_options = namedOptions(b, "native runtime options");
-    // The installed path rather than the emitted binary: an emitted path makes
-    // every test compile that imports these options wait for the CLI to link.
-    // An untracked path adds no build dependency, so each run of such a test
-    // depends on `install_exe` instead.
+    // This option holds the installed path instead of the emitted binary,
+    // because an emitted path makes every test compile that imports these
+    // options wait for the CLI to link. An untracked path adds no build
+    // dependency, so each run of such a test depends on `install_exe`
+    // instead.
     native_runtime_options.addOptionPathUntracked("ecl_exe", .{ .relative = .{
         .base = .install_bin,
         .sub_path = exe.out_filename,
@@ -425,7 +437,8 @@ pub fn build(b: *std.Build) void {
         fixture_files.getDirectory(),
     );
 
-    // Loopback HTTP fixture for the http module's server-backed tests.
+    // A loopback HTTP fixture for the tests of the http module that need a
+    // server.
     const http_fixture_mod = b.createModule(.{
         .root_source_file = b.path("test/http_fixture_server.zig"),
         .target = target,
@@ -438,9 +451,9 @@ pub fn build(b: *std.Build) void {
     const http_fixture_options = namedOptions(b, "http fixture options");
     http_fixture_options.addOptionPath("server_exe", http_fixture.getEmittedBin());
 
-    // Hermetic child executable for process-port tests. Every caller receives
-    // the emitted absolute path through build options; no test searches PATH
-    // or invokes a shell.
+    // A self-contained child executable for the process-port tests. Every
+    // caller receives its emitted absolute path through build options, so no
+    // test searches PATH or invokes a shell.
     const process_fixture_mod = b.createModule(.{
         .root_source_file = b.path("test/process_fixture.zig"),
         .target = target,
@@ -453,9 +466,10 @@ pub fn build(b: *std.Build) void {
     const process_fixture_options = namedOptions(b, "process fixture options");
     process_fixture_options.addOptionPath("process_exe", process_fixture.getEmittedBin());
 
-    // Hermetic HTTPS/package fixture. The test process receives every path
-    // explicitly; it binds loopback only and generates its deterministic
-    // package graph after learning the OS-selected port.
+    // A self-contained HTTPS and package fixture. The test process receives
+    // every path explicitly. The fixture binds only to loopback, and it
+    // generates its deterministic package graph after it learns the port that
+    // the OS selected.
     const pkg_fixture_options = namedOptions(b, "pkg fixture options");
     pkg_fixture_options.addOptionPath("server_script", b.path("test/pkg_https_fixture.py"));
     pkg_fixture_options.addOptionPath("ca_file", b.path("test/fixtures/pkg/ca.pem"));
@@ -641,9 +655,10 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             // Zig 0.16.0's bundled fuzz runner passes builtin.StackTrace to
-            // std.debug.writeStackTrace when error-return tracing is enabled.
-            // Disable only that runner path until the upstream mismatch is fixed;
-            // panics and sanitizer crashes still retain their diagnostics.
+            // std.debug.writeStackTrace when error-return tracing is enabled,
+            // and the types do not match. This setting disables only that
+            // runner path until the upstream mismatch is fixed. Panics and
+            // sanitizer crashes still keep their diagnostics.
             .error_tracing = false,
         });
         configureRuntime(fuzz_mod, native_abi, native_sdk, runtime_options);
@@ -654,9 +669,9 @@ pub fn build(b: *std.Build) void {
         });
         fuzz_tests.linkage = runtime_linkage;
         // Zig 0.16's x86_64 self-hosted backend accepts -ffuzz but emits an
-        // empty sanitizer-coverage PC table. Select the backend that can
-        // actually provide the coverage contract instead of letting a
-        // campaign silently degrade to an uninstrumented executable.
+        // empty sanitizer-coverage PC table. Therefore the build selects the
+        // LLVM backend, which provides coverage, instead of letting a campaign
+        // silently run an uninstrumented executable.
         fuzz_tests.use_llvm = true;
         const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
         run_fuzz_tests.step.dependOn(&fixture_files.step);
@@ -676,9 +691,10 @@ pub fn build(b: *std.Build) void {
     addTestInputs(oom_mod, &.{.{ .name = "native-instance", .module = native_instance }}, &host_fixture_inputs);
     const oom_tests = addEclTest(b, .{
         .root_module = oom_mod,
-        // Compile one stable artifact for every OOM family. Runtime selection
-        // below keeps family and ordinal shards independent without changing
-        // the compiler command or its cache key.
+        // The build compiles one stable artifact for every OOM family. The
+        // selection at run time, below, keeps the family and ordinal shards
+        // independent without changing the compiler command or its cache
+        // key.
         .filters = &.{"oom:"},
     });
     oom_tests.linkage = runtime_linkage;
@@ -843,8 +859,8 @@ pub fn build(b: *std.Build) void {
     const run_e2e_tests = addTestRun(b, e2e_tests);
     run_e2e_tests.step.dependOn(&fixture_files.step);
     test_step.dependOn(&run_e2e_tests.step);
-    // The same CLI acceptance run as a named step, so it can be gated on its
-    // own without building the whole suite.
+    // The same CLI acceptance run, as a named step, so that it can be run as a
+    // gate on its own without building the whole suite.
     const e2e_step = b.step("test-e2e", "Run the CLI acceptance tests");
     e2e_step.dependOn(&run_e2e_tests.step);
 
@@ -863,10 +879,10 @@ pub fn build(b: *std.Build) void {
     );
     scheduler_shell_step.dependOn(&run_scheduler_shell_tests.step);
     test_step.dependOn(&run_scheduler_shell_tests.step);
-    // A filtered slice of the same suite, for iterating on one area without
-    // paying for the whole run. Name fragments select tests by their fully
-    // qualified name: `zig build test-kernels` covers the kernel, capability,
-    // idiom, and combinator surfaces.
+    // A filtered part of the same suite, for iterating on one area without
+    // running the whole suite. Name fragments select tests by their fully
+    // qualified names. For example, `zig build test-kernels` covers the
+    // kernel, capability, idiom, and combinator tests.
     const kernel_slice_tests = addEclTest(b, .{
         .root_module = test_mod,
         .filters = &.{
@@ -913,16 +929,17 @@ pub fn build(b: *std.Build) void {
         if (worker_count == 8) worker_eight_step.dependOn(&run_worker_tests.step);
     }
 
-    // Keep TSan focused on genuinely threaded behavior. The ordinary suite owns
-    // exhaustive property and allocator-failure coverage; instrumenting those
-    // single-threaded cases turns this race detector into a multi-minute stress
-    // test without increasing its race coverage.
+    // The TSan suite tests only behavior that is actually threaded. The
+    // ordinary suite already provides exhaustive property and allocator-failure
+    // coverage. Instrumenting those single-threaded cases would turn this race
+    // detector into a multi-minute stress test without adding race coverage.
     //
-    // Build it ReleaseSafe whatever `-Doptimize` says. Debug codegen copies a
-    // tagged union's whole payload to read its tag, so a tag check races with
-    // any thread writing the payload: TSan reports races that no optimized
-    // build contains. Safety checks stay on. The pin covers the whole import
-    // graph: the SDK runs on native port threads too.
+    // The TSan suite is built ReleaseSafe regardless of `-Doptimize`. Debug
+    // code generation copies a tagged union's whole payload in order to read
+    // its tag, so a tag check races with any thread that writes the payload.
+    // As a result, TSan would report races that no optimized build contains.
+    // Safety checks stay on. The fixed optimization mode applies to the whole
+    // import graph, because the SDK also runs on native port threads.
     const tsan_supported = target.result.os.tag == .linux or target.result.os.tag == .macos;
     const tsan_native = createNativeModules(b, target, .safe, .private);
     const tsan_mod = b.createModule(.{
@@ -994,8 +1011,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    // The differential asserts that recognition fired, which only the
-    // instrumented runtime counts.
+    // The differential test asserts that idiom recognition happened, and only
+    // the instrumented runtime counts recognitions.
     differential_mod.addImport("ecl-internal", instrumented_ecl);
     const differential_tests = addEclTest(b, .{ .root_module = differential_mod });
     const run_differential = addTestRun(b, differential_tests);
@@ -1029,11 +1046,12 @@ pub fn build(b: *std.Build) void {
         );
         acceptance_step.dependOn(&release_required.step);
     } else {
-        // GitHub Actions runs the workflow gates sequentially. The preceding named CI
-        // gates already own the full behavioral, PTY, native, worker-count,
-        // OOM, differential, TSan, and lint matrices; replaying them here
-        // would add no evidence. This target owns only the M13-specific
-        // release assertions and the architecture audit they rely on.
+        // GitHub Actions runs the workflow gates sequentially. The earlier
+        // named CI gates already run the full behavioral, PTY, native,
+        // worker-count, OOM, differential, TSan, and lint matrices, so running
+        // them again here would add no evidence. This target runs only the
+        // release acceptance assertions and the architecture audit that they
+        // rely on.
         const acceptance_unit_tests = addEclTest(b, .{
             .root_module = test_mod,
             .filters = &.{"acceptance:"},
@@ -1060,21 +1078,21 @@ pub fn build(b: *std.Build) void {
 
     // ── Tier 1: the local precommit gate ───────────────────────────────────
     //
-    // `zig build test` is a five-minute round trip after a one-line change,
-    // and a handful of volume-heavy tests own most of it: the concurrency
-    // fan-in, the typed differential, the dict-text update sweep, the
-    // cross-home effect/TCO walk, the maximum-nesting formatter case, and the
-    // twenty-thousand-deep recursion. None of those is the check that catches
-    // an ordinary edit. This tier is what a developer runs on every commit
-    // instead. Pull-request CI runs this tier in Debug and one complete
-    // ReleaseSafe suite. The broader per-build-type matrix runs after merge,
-    // and the release-candidate matrix owns the exhaustive initialized-Session
-    // OOM sweep plus the full ReleaseFast suite.
+    // `zig build test` takes about five minutes after a one-line change, and
+    // a few high-volume tests take most of that time: the concurrency fan-in,
+    // the typed differential, the dict-text update sweep, the cross-home
+    // effect/TCO walk, the maximum-nesting formatter case, and the
+    // twenty-thousand-deep recursion. None of those tests is the one that
+    // catches an ordinary edit. Therefore a developer runs this tier on every
+    // commit instead. Pull-request CI runs this tier in Debug and one complete
+    // ReleaseSafe suite. The broader matrix of build types runs after merge,
+    // and the release-candidate matrix runs the exhaustive OOM sweep over an
+    // initialized Session and the full ReleaseFast suite.
     //
-    // The tier deliberately separates *analysis* from *execution*. Every test
-    // root is semantically analyzed with codegen suppressed, so a stale API
-    // call anywhere — including in a test this tier does not run — is still a
-    // local failure rather than a CI surprise. Only the fast core is then
+    // The tier deliberately separates *analysis* from *execution*. First, every
+    // test root is semantically analyzed without code generation. As a result,
+    // a stale API call anywhere, including in a test that this tier does not
+    // run, fails locally instead of in CI. Then only the fast core is
     // executed.
     const analyzed_roots = [_]*std.Build.Module{
         test_mod,
@@ -1091,20 +1109,22 @@ pub fn build(b: *std.Build) void {
     );
     for (analyzed_roots) |analyzed| {
         const analysis = addEclTest(b, .{ .root_module = analyzed });
-        // Nothing asks for its binary, so this is analysis only: the expensive
-        // codegen and link stages never run. Do not impose runtime linkage:
-        // pure-Zig test roots have no shared library to satisfy -dynamic.
+        // No step requests this artifact's binary, so the build only analyzes
+        // it, and the expensive code generation and link stages never run.
+        // This code must not set the runtime linkage, because pure-Zig test
+        // roots have no shared library that could satisfy -dynamic.
         analysis_step.dependOn(&analysis.step);
     }
 
-    // Selection is by fully qualified test name, so a new test in an included
-    // source or family joins the tier automatically. Excluded by measured cost
-    // or by ambient resource: `concurrency:`, `typed differential:`,
+    // Tests are selected by fully qualified test name, so a new test in an
+    // included source or family joins the tier automatically. The following
+    // families are excluded, because of their measured cost or because they
+    // need an external resource: `concurrency:`, `typed differential:`,
     // `dict-text:`, `module:`, `native:`, `fuzz:`, `acceptance:`,
     // `line editor:` (PTY), `http:` (sockets), `process:` (child processes),
-    // and `pkg sync:` / `pkg store:` (a Python TLS process). Those cases still
-    // compile through the analyzed roots; process startup would exceed the
-    // measured fast budget.
+    // and `pkg sync:` / `pkg store:` (a Python TLS process). Those tests are
+    // still analyzed through the analyzed roots. Starting the processes that
+    // some of them need would exceed the measured time budget.
     const precommit_tests = addEclTest(b, .{
         .root_module = test_mod,
         .filters = &.{
@@ -1133,25 +1153,25 @@ pub fn build(b: *std.Build) void {
             "scheduler_core.test.",
             "tests.reader_test.",
             "tests.machine_test.",
-            // Select both module suites whole. Family selection is
-            // what left this file's unprefixed tests invisible until CI found
-            // one, and the registry and module-lifetime area is where a
-            // CI-only miss costs the most.
+            // Both module suites are selected whole. Selecting them by test
+            // family would skip this file's tests that have no family prefix,
+            // and a failure that only CI finds costs the most in the registry
+            // and module-lifetime area.
             "tests.module_test.",
             "tests.module_source_test.",
-            // This whole new source stays in the local gate. Its deliberately
-            // large catalog case pays for proving discovery cancellation
-            // across more than one kernel quantum rather than leaving the
-            // closed test substrate as a CI-only behavior surface.
+            // This whole source stays in the local gate. Its large catalog
+            // case is deliberate: it proves that discovery can be cancelled
+            // across more than one kernel quantum, so that the closed test
+            // substrate is not tested only in CI.
             "tests.test_language_test.",
-            // Allocation budgets cost this tier about twenty seconds, taking
-            // it from roughly eighty to roughly a hundred. That is the largest
-            // single entry here and it is deliberate: a fast path that stops
-            // firing still returns the right answer, so nothing else in the
-            // suite notices, and finding out from a benchmark weeks later is
-            // how the last two of these were found. The cost is already one
-            // session per case rather than one per measurement; shrinking it
-            // further means measuring fewer operations.
+            // The allocation budget tests add about twenty seconds to this
+            // tier, taking it from roughly eighty seconds to roughly a hundred.
+            // That is the largest single entry here, and it is deliberate. A
+            // fast path that stops being taken still returns the right answer,
+            // so no other test in the suite detects the regression, and a
+            // benchmark detects it only much later. The cost is already one
+            // session per case instead of one per measurement, so reducing it
+            // further would mean measuring fewer operations.
             "tests.allocation_budget_test.",
             "tests.kernel_numeric_test.",
             // Three reduction spellings around quantum boundaries: one
@@ -1179,22 +1199,24 @@ pub fn build(b: *std.Build) void {
             // under a manual clock the test advances, so nothing here waits
             // on host time.
             "tests.clock_test.",
-            // TCP listeners. Every case binds an ephemeral
-            // loopback port through the public Session and probes it from the
-            // test; no fixture process, no sleeps, well inside the fast budget.
+            // TCP listeners. Every case binds an ephemeral loopback port
+            // through the public Session and connects to it from the test.
+            // The tests use no fixture process and no sleeps, and they finish
+            // well inside the fast budget.
             "tests.net_test.",
             // The `http.@serve` server module. Every case serves loopback
-            // sockets through the public Session and reads the wire from a
-            // peer thread; one case waits out a 20 ms read deadline, none
-            // sleeps, and there is no fixture process.
+            // sockets through the public Session and reads the bytes sent
+            // from a peer thread. One case waits for a 20 ms read deadline to
+            // pass, no case sleeps, and there is no fixture process.
             "tests.http_server_test.",
             "byte_ring.test.",
-            // Filesystem owner, resolver, and admission queue units over a
-            // temporary directory; no Session, no sleeps.
+            // Unit tests of the filesystem owner, resolver, and admission
+            // queue over a temporary directory. They use no Session and no
+            // sleeps.
             "filesystem_port.test.",
             // Kind conversions and the reserved `core.` qualifier. Every case
-            // is a handful of scalar words through the public Session and the
-            // whole file costs well under a second.
+            // runs a few scalar words through the public Session, and the
+            // whole file takes well under a second.
             "tests.conversion_test.",
             // Word resolution through the public Session: where a word
             // resolves and when a definition change reaches running code.
@@ -1221,9 +1243,9 @@ pub fn build(b: *std.Build) void {
     );
     precommit_test_step.dependOn(&run_precommit_tests.step);
 
-    // Zig sources are canonically formatted; so is every checked-in ECL source,
-    // and every standard module still ends in `@defm`. All of it is cheap
-    // enough that there is no reason to discover it in CI instead.
+    // These checks verify that Zig sources and every checked-in ECL source are
+    // canonically formatted, and that every standard module ends in `@defm`.
+    // The checks are cheap, so there is no reason to leave them to CI.
     const check_zig_fmt = b.addFmt(.{
         .paths = b.pathList(&.{ "build.zig", "src", "test", "extensions" }),
         .check = true,
@@ -1256,9 +1278,10 @@ pub fn build(b: *std.Build) void {
         rendered.* = renderFormalModel(b, formal_models, model);
     }
 
-    // The assembler reads and writes through the `'cwd` filesystem root the
-    // command line supplies, so it receives the build root and relativizes the
-    // absolute paths the build graph hands it beneath that root.
+    // The assembler reads and writes through the `'cwd` filesystem root that
+    // the command line supplies. Therefore it receives the build root, and it
+    // converts the absolute paths from the build graph into paths relative to
+    // that root.
     const assemble_spec = b.addRunArtifact(exe);
     assemble_spec.addFileArg(b.path("design/spec/assemble.ecl"));
     assemble_spec.addDirectoryArg(b.path("."));
@@ -1324,13 +1347,14 @@ pub fn build(b: *std.Build) void {
         check_formal_step.dependOn(&run.step);
     }
 
-    // zlint is a downloaded binary rather than a Zig dependency, so it is
-    // optional here and blocking in CI. It is wired in when it is on PATH
-    // because a lint failure is otherwise only discoverable after a push, which
-    // is the same round trip this tier exists to remove. Untracked sources are
-    // included: a new file is exactly the one most likely to trip a rule.
-    // Whether zlint is present is decided when the step runs rather than
-    // while configuring, which would make every configuration depend on PATH.
+    // zlint is a downloaded binary and not a Zig dependency, so it is optional
+    // here and required in CI. This tier runs it when it is on PATH, because
+    // otherwise a lint failure would be found only after a push, which is the
+    // round trip that this tier exists to remove. Untracked sources are
+    // included, because a new file is the one most likely to break a rule. The
+    // step checks for zlint when it runs, not during configuration, because a
+    // check during configuration would make every configuration depend on
+    // PATH.
     const lint_sources = "{ git ls-files '*.zig'; git ls-files --others --exclude-standard '*.zig'; } | " ++
         "zlint -S --deny-warnings >&2";
     const lint_step = b.step("lint", "Run zlint over first-party Zig sources (needs zlint on PATH)");
@@ -1377,8 +1401,9 @@ pub fn build(b: *std.Build) void {
     precommit_step.dependOn(analysis_step);
     precommit_step.dependOn(native_negative_step);
     precommit_step.dependOn(&run_precommit_tests.step);
-    // A small isolated CLI fixture proves application, cwd, argument, and stream
-    // behavior without adding an external service or an ambient input stream.
+    // A small, isolated CLI fixture tests the behavior of applications, the
+    // working directory, arguments, and streams, without an external service
+    // or an inherited input stream.
     precommit_step.dependOn(&cli_acceptance.step);
     precommit_step.dependOn(&run_pkg_tests.step);
     precommit_step.dependOn(git_extension_step);
@@ -1390,9 +1415,10 @@ fn formalModelPath(b: *std.Build, model: []const u8) std.Build.LazyPath {
     return b.path(b.fmt(formal_dir ++ "/{s}.pant", .{model}));
 }
 
-/// Every Pantagruel model under `design/formal`, by file stem in name order.
-/// The directory is the list: adding or removing a `.pant` file reconfigures
-/// the build, and each model is rendered into SPEC.md and checked.
+/// Returns every Pantagruel model under `design/formal`, as file stems in name
+/// order. The directory's contents are the list, so adding or removing a
+/// `.pant` file reconfigures the build. Each model is rendered into SPEC.md
+/// and checked.
 fn discoverFormalModels(b: *std.Build) []const []const u8 {
     const io = b.graph.io;
     b.dependOnDirectoryContents(b.path(formal_dir));
@@ -1414,8 +1440,9 @@ fn discoverFormalModels(b: *std.Build) []const []const u8 {
     return models.items;
 }
 
-/// A model imports others through `--module-path`, which the build cannot
-/// hash, so each render and check declares every model as an input.
+/// Declares every model as an input of `run`. A model imports other models
+/// through `--module-path`, which the build cannot hash, so each render and
+/// each check must declare every model.
 fn addFormalInputs(b: *std.Build, run: *std.Build.Step.Run, models: []const []const u8) void {
     for (models) |model| run.addFileInput(formalModelPath(b, model));
 }
@@ -1450,9 +1477,10 @@ const NativeModules = struct {
     instance: *std.Build.Module,
 };
 
-/// The native ABI, the SDK over it, and the test extensions built on the SDK.
-/// `.public` registers the SDK and port declarations as this package's
-/// modules; a second graph at another optimization mode must stay private.
+/// Creates the native ABI module, the SDK built on the ABI, and the test
+/// extensions built on the SDK. `.public` registers the SDK and the port
+/// declarations as this package's modules. A second module graph at another
+/// optimization mode must be `.private`.
 fn createNativeModules(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -1501,7 +1529,8 @@ fn configureRuntime(
     sdk: *std.Build.Module,
     options: *std.Build.Step.Options,
 ) void {
-    // Every runtime root reaches the ports (libc) and first-party stdlib (SDK).
+    // Every runtime root uses the ports, which need libc, and the first-party
+    // standard library, which needs the SDK.
     module.link_libc = true;
     module.addImport("alloc_options", alloc_options);
     module.addImport("native-abi", abi);

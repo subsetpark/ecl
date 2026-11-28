@@ -1,4 +1,6 @@
-//! Transactional host implementation of the native call capability table.
+//! The host side of the table of functions that a native call may use. Each
+//! call runs as a transaction: its outputs are published only when the call
+//! completes.
 
 const std = @import("std");
 const abi = @import("native-abi");
@@ -70,8 +72,11 @@ const BulkList = struct {
     }
 };
 
-/// Partial decoding belongs to the output transaction, including on retry and
-/// cancellation. Input coordinates identify a borrow from its pinned operands.
+/// The state of a text span that a native call decodes into a builder across
+/// several host calls. The partially decoded text belongs to the call's output
+/// transaction, including when the call is retried or cancelled. `request`
+/// holds the coordinates of the span in an input, and they identify a borrowed
+/// slice of an operand that the call holds a reference to.
 const TextSpan = struct {
     request: [5]u64,
     builder: heap.AnyListBuilder,
@@ -401,8 +406,9 @@ const Transaction = struct {
     candidate_generation: u32 = 0,
     terminal: Terminal = .idle,
     continuation: ?[]align(64) u8 = null,
-    /// Variable-length companion to the continuation, drawn from the instance's
-    /// native memory and released before the instance pin.
+    /// Variable-length scratch bytes that accompany the continuation. They are
+    /// allocated from the instance's native memory, and they are released
+    /// before the call releases its reference to the instance.
     scratch: []align(64) u8 = &.{},
     yield_requested: bool = false,
 
@@ -695,8 +701,9 @@ fn writeView(call: *Transaction, item: Value, output: *abi.ValueView) abi.HostSt
     return .ok;
 }
 
-/// Extension work draws on the calling unit's budget. A request the budget
-/// cannot cover spends what remains and asks the extension to yield.
+/// Charges `units` of extension work to the calling fiber's work budget. When
+/// the budget cannot cover the request, this function spends what remains,
+/// records a yield request, and returns `yield_required`.
 fn charge(call: *Transaction, units: u32) abi.HostStatus {
     if (call.activeFiber().workBudget().take(units) == units) return .ok;
     call.yield_requested = true;
@@ -852,8 +859,9 @@ fn hostBulkBuild(context: *anyopaque, slot: u32, action: abi.BulkAction, kind: a
             if (!std.mem.eql(u64, &span.request, request)) return .invalid;
             const status = span.advance(call);
             if (status != .ok) return status;
-            // Decoding charged every unit before mutation; this final transfer
-            // is O(1) and cannot yield after consuming the completed string.
+            // Decoding charged every unit before it changed anything. This
+            // final transfer takes constant time, so it never needs to yield
+            // after it has taken the completed string.
             const text: Value = .{ .list = span.builder.finish() };
             builder.text_span = null;
             if (!builder.write(text)) unreachable;
@@ -862,7 +870,8 @@ fn hostBulkBuild(context: *anyopaque, slot: u32, action: abi.BulkAction, kind: a
         .append_candidate => {
             if (kind != .values) return .invalid;
             const item = call.candidate(output.*) orelse return .invalid;
-            // A builder cannot consume itself through a candidate alias.
+            // A builder must not append itself, which a candidate that refers
+            // to the builder would do.
             if (item.origin) |origin| if (origin.slot == slot) return .invalid;
             if (!builder.write(item.value)) return .invalid;
             call.consumeOrigin(item.origin);
@@ -907,10 +916,11 @@ fn hostListAt(
     return writeView(call, list.atUnchecked(source, @intCast(item_index)), output);
 }
 
-/// Walks a declared input down one bounded path. Charging one unit per step
-/// keeps the whole read constant-cost against the scheduler budget, and every
-/// rejection is a wire status rather than a host-side assumption about the
-/// author's arithmetic.
+/// Follows a bounded path into a declared input and writes a view of the value
+/// it reaches. The function charges one unit of work per step, so the cost of
+/// the whole read is bounded against the work budget. Every invalid path
+/// returns a status to the extension; the host does not assume that the
+/// extension computed its path correctly.
 fn hostReadPath(
     context: *anyopaque,
     input_index: u32,
@@ -1034,13 +1044,14 @@ fn hostScalar(
         _ => return .invalid,
     };
     if (units > abi.max_guest_scalar_bytes) return .invalid;
-    // A scalar is bounded work and has no resumable half, so it never yields:
-    // it spends what remains and the next metered step asks for the yield.
+    // A scalar is bounded work and cannot be resumed partway through, so this
+    // code never yields. It spends what remains of the budget, and the next
+    // charged step requests the yield.
     _ = call.activeFiber().workBudget().take(units);
     const item: Value = switch (scalar.kind) {
         .int => .{ .int = @bitCast(scalar.bits) },
-        // ECL has no NaN value, so a NaN bit pattern is an invalid scalar,
-        // exactly as a non-scalar codepoint is.
+        // ECL has no NaN value, so a NaN bit pattern is an invalid scalar, in
+        // the same way that a codepoint that is not a Unicode scalar value is.
         .float => if (std.math.isNan(@as(f64, @bitCast(scalar.bits))))
             return .invalid
         else
@@ -1252,8 +1263,9 @@ fn hostContinuationScratch(
                 } else {
                     call.scratch = call.instance.resizeNative(call.scratch, length) orelse return .out_of_memory;
                 }
-                // A moved prefix is work the call asked for; it spends budget so
-                // the next metered step yields, but never fails the resize.
+                // Copying the kept prefix is work that the call requested, so
+                // it is charged to the budget. The charge may cause the next
+                // charged step to yield, but it never fails the resize.
                 _ = call.activeFiber().workBudget().take(kept / abi.max_bulk_units + 1);
             }
         },

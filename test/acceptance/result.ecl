@@ -1,5 +1,5 @@
-# DoD-25a: the result module's whole contract, reached both through explicit
-# metadata-preserving imports and by bare qualified reference.
+# The result module's whole contract, reached both through explicit imports
+# that preserve metadata and through bare qualified references.
 `result
 (ok err ok? err? or-raise or-default map map-err recover
  recover-kinds either all)
@@ -40,8 +40,7 @@ import
 [7] ok (first) (pop 0) either io.pp
 {kind io} err (first) (`kind at) either io.pp
 
-# The envelope interpreters that moved out of the prelude: qualified and
-# explicitly imported.
+# The envelope interpreters, both qualified and explicitly imported.
 (2 3 +) @attempt or-raise io.pp
 (missing) @attempt 9 or-default io.pp
 (2 3 +) @attempt result.or-raise io.pp
@@ -55,7 +54,7 @@ import
 [] result.partition io.pp io.pp
 
 # Malformed results are rejected before any supplied quotation runs: each
-# probe below would fail loudly on its own if it were ever executed.
+# probe below would raise its own error if it were ever executed.
 (7 (missing) result.map) @attempt `err at `kind at io.pp
 ({nope [1]} (missing) result.map) @attempt `err at `kind at io.pp
 ({ok [1] err {kind io}} (missing) result.map) @attempt `err at `kind at io.pp

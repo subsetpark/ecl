@@ -1,4 +1,5 @@
-//! Stable grade/sort and structural-hash distinct/group kernels.
+//! Kernels for the stable `grade` and sort, and for `distinct` and `group`,
+//! which use structural hashing.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -15,7 +16,8 @@ const Value = value.Value;
 const Fiber = support.Fiber;
 const MachineError = support.MachineError;
 
-/// The operation family lives in `kernel_support`, beside the others.
+/// The operation family. Like the other families, it is declared in
+/// `kernel_support`.
 const Op = support.OrderOp;
 
 pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
@@ -56,13 +58,14 @@ fn cmpPrimitive(fiber: *Fiber) MachineError!void {
     defer left.deinit();
     const left_item = left.borrow();
     const right_item = right.borrow();
-    // Two typed number or char lists, strings among them, have no nesting to
-    // descend, so the flat kernel searches their shared prefix.
+    // Two typed lists of numbers or chars, which include strings, contain no
+    // nested lists, so the flat kernel searches their shared prefix.
     if (lexCompareCandidate(left_item, right_item))
         return startLexCompare(fiber, &left, &right);
-    // Only two lists have anything to walk. Every other pair is one call to
-    // `compareScalars` -- the cursor's own answer for them -- which a driver and
-    // a scheduler turn were being allocated to reach.
+    // Only a pair of two lists has anything to walk. Every other pair needs one
+    // call to `compareScalars`, which is also what the cursor would do for it.
+    // Calling it here avoids allocating a driver and spending a turn to reach
+    // that one call.
     if (left_item != .list or right_item != .list) {
         const ordering = equal.compareScalars(left_item, right_item) catch
             return fiber.typeError(incomparable_pair);
@@ -80,7 +83,8 @@ fn cmpPrimitive(fiber: *Fiber) MachineError!void {
 }
 
 const incomparable_pair = "two comparable numbers, chars, or lists";
-/// `grade` and `sort` share the walk, so the message reports whichever ran.
+/// Raises the type error for an incomparable pair at `index`. `grade` and
+/// `sort` share the walk, so the message reports whichever word ran.
 fn failIncomparable(fiber: *Fiber, index: usize) MachineError {
     var buffer: [128]u8 = undefined;
     const message = std.fmt.bufPrint(&buffer, "{s} expected mutually comparable numbers, chars, or lists", .{
@@ -89,8 +93,9 @@ fn failIncomparable(fiber: *Fiber, index: usize) MachineError {
     return fiber.failAtIndex(.type, message, index);
 }
 
-/// The kinds `cmp` orders within. Values of two classes never order, and a
-/// value with no class orders with nothing.
+/// The classes of values within which `cmp` orders. Values of two different
+/// classes are never ordered, and a value with no class is ordered with
+/// nothing.
 const OrderClass = enum { number, char, list };
 
 fn orderClass(item: Value) ?OrderClass {
@@ -111,7 +116,8 @@ const order_leaf_kinds = [_]value.HeapKind{
     .leaf_char4,
 };
 
-/// The classes `cmp` orders within: numbers with numbers, chars with chars.
+/// The classes within which `cmp` orders typed list elements: numbers with
+/// numbers, and chars with chars.
 const LexClass = enum { number, char };
 
 fn lexClass(comptime kind: value.HeapKind) ?LexClass {
@@ -124,10 +130,12 @@ fn lexClass(comptime kind: value.HeapKind) ?LexClass {
 
 const lex_leaf_kinds = [_]value.HeapKind{ .leaf_u8, .leaf_i64, .leaf_f64, .leaf_char1, .leaf_char2, .leaf_char4 };
 
-/// Lexicographic order of two typed lists under `cmp`: a search over their
-/// shared prefix that stops at the first difference, and otherwise orders by
-/// length. A pair `cmp` cannot order faults there, as `cmp` would: lists of
-/// two classes fault at their first pair.
+/// Returns the kernel that orders two typed lists lexicographically under
+/// `cmp`. The kernel searches their shared prefix and stops at the first
+/// difference. When the prefix holds no difference, the kernel orders the
+/// lists by length. A pair that `cmp` cannot order raises a fault at that
+/// pair, as `cmp` would. For example, lists of two different classes fault at
+/// their first pair.
 fn LexCompareKernel(comptime left_kind: value.HeapKind, comptime right_kind: value.HeapKind) type {
     const comparable = lexClass(left_kind).? == lexClass(right_kind).?;
     const floating = left_kind == .leaf_f64 or right_kind == .leaf_f64;
@@ -135,7 +143,8 @@ fn LexCompareKernel(comptime left_kind: value.HeapKind, comptime right_kind: val
         pub const arity = 2;
         pub const Params = void;
         pub const Output = struct {
-            /// The order of the lengths until a difference decides it.
+            /// The order of the lengths, which is the result unless an
+            /// element difference decides the order first.
             ordering: std.math.Order,
             decided: bool = false,
 
@@ -190,8 +199,9 @@ fn LexCompareKernel(comptime left_kind: value.HeapKind, comptime right_kind: val
     };
 }
 
-/// Whether `lexCompare` orders these two values without a comparator call:
-/// two lists whose shared prefix is empty, or two typed number or char lists.
+/// Whether `lexCompare` can order these two values without calling a
+/// comparator: either two lists of which at least one is empty, or two typed
+/// lists of numbers or chars.
 pub fn lexCompareCandidate(left: Value, right: Value) bool {
     if (left != .list or right != .list) return false;
     if (@min(left.list.length(), right.list.length()) == 0) return true;
@@ -202,8 +212,8 @@ fn lexKind(kind: value.HeapKind) bool {
     return std.mem.findScalar(value.HeapKind, &lex_leaf_kinds, kind) != null;
 }
 
-/// `( left right -- ordering )`: `cmp`, which is `(cmp) lex-cmp-with`, over
-/// two lists that `lexCompareCandidate` admits.
+/// Implements `( left right -- ordering )`: `cmp`, which is
+/// `(cmp) lex-cmp-with`, over two lists that `lexCompareCandidate` accepts.
 pub fn lexCompare(fiber: *Fiber) MachineError!void {
     var right = try fiber.popValue();
     defer right.deinit();
@@ -249,17 +259,19 @@ fn startGrade(fiber: *Fiber, sorted_values: bool) MachineError!void {
     });
 }
 
-/// A stable sort of (key, position) pairs. Keys are compared in place rather
-/// than through a position into the collection, and floats by an integer
-/// image; runs of `run_width` are insertion-sorted first and bottom-up merge
-/// passes follow. Each pass is a phase of one position per pair: keying, the
-/// runs, every merge pass, and the output. Leaf comparisons are a strict weak
-/// order (floats exclude NaN), so any stable sort yields the one permutation
-/// `grade` defines.
+/// Returns the kernel for a stable sort of (key, position) pairs. Keys are
+/// compared in place, rather than through a position into the collection, and
+/// floats are compared through an integer image. First, runs of `run_width`
+/// pairs are insertion-sorted. Then bottom-up merge passes follow. Each step
+/// is a phase with one position per pair: building the keys, sorting the runs,
+/// each merge pass, and writing the output. Comparisons of leaf elements form a
+/// strict weak order, because floats exclude NaN. As a result, any stable sort
+/// yields the one permutation that `grade` defines.
 fn GradeKernel(comptime kind: value.HeapKind) type {
     const Element = heap.LeafElement(kind);
-    // Floats sort by an order-preserving unsigned image, so the merge
-    // compares integers; both zeros map to one key and stay in input order.
+    // Floats sort by an unsigned image that preserves their order, so the
+    // merge compares integers. Both zeros map to one key, so they stay in
+    // input order.
     const Key = if (Element == f64) u64 else Element;
     const Pair = struct { key: Key, position: usize };
     const run_width = 16;
@@ -273,8 +285,10 @@ fn GradeKernel(comptime kind: value.HeapKind) type {
             pairs: []Pair,
             scratch: []Pair,
             phase: enum { initialize, runs, merge, output } = .initialize,
-            /// The width of the runs being merged, the buffer holding them, and
-            /// the progress through the pair of runs that begins at `start`.
+            /// `width` is the width of the runs being merged, and
+            /// `from_scratch` records which buffer holds them. `start`, `left`,
+            /// `right`, and `output` hold the progress through the pair of runs
+            /// that begins at `start`.
             width: usize = run_width,
             from_scratch: bool = false,
             start: usize = 0,
@@ -313,7 +327,8 @@ fn GradeKernel(comptime kind: value.HeapKind) type {
                 .initialize => for (output.pairs[range.start..range.end], range.start..) |*pair, position| {
                     pair.* = .{ .key = sortKey(keys[position]), .position = position };
                 },
-                // A range covers each run it starts, charged one unit per element.
+                // Each range sorts every run that starts inside it, and it is
+                // charged one unit per element of the range.
                 .runs => {
                     var position = std.mem.alignForward(usize, range.start, run_width);
                     while (position < range.end) : (position += run_width) {
@@ -377,8 +392,8 @@ fn GradeKernel(comptime kind: value.HeapKind) type {
             return if (bits >> 63 == 1) ~bits else bits | 1 << 63;
         }
 
-        /// Whether `right` must precede `left`: only when strictly less, so
-        /// equal keys keep their input order.
+        /// Whether `right` must precede `left`. This holds only when `right`
+        /// is strictly less, so that equal keys keep their input order.
         fn before(right: Key, left: Key) bool {
             return right < left;
         }
@@ -407,8 +422,9 @@ fn GradeKernel(comptime kind: value.HeapKind) type {
                 }
                 const source = self.sorted();
                 const destination = if (self.from_scratch) self.pairs else self.scratch;
-                // The cursors live in locals for the loop: through `self`
-                // each store would feed the next element's loads.
+                // The loop keeps the cursors in locals. If it stored them
+                // through `self`, each store would feed the loads for the next
+                // element.
                 const limit = self.output + @min(budget - produced, end - self.output);
                 var left = self.left;
                 var right = self.right;
@@ -448,26 +464,28 @@ fn startTypedGrade(fiber: *Fiber, collection: *heap.OwnedValue, sorted_values: b
     unreachable;
 }
 
-/// `list dup grade at` in one pass: the grade kernel writes the sorted
-/// values rather than the permutation `at` would gather through. Consumes
-/// the list on top of the stack.
+/// Implements `list dup grade at` in one pass. The grade kernel writes the
+/// sorted values instead of the permutation that `at` would gather through.
+/// The function consumes the list on top of the stack.
 pub fn sortValues(fiber: *Fiber) MachineError!void {
     return startGrade(fiber, true);
 }
 
 const CompareProgress = union(enum) { pending, complete: std.math.Order, not_comparable };
 
-/// `cmp`'s whole-value order: numbers with numbers, chars with chars, and two
-/// lists by their first unequal element pair, then by length. Nesting is
-/// walked through an explicit stack holding one frame per list pair entered,
-/// so depth costs heap frames rather than host stack, and each element pair
-/// draws one unit from the lent budget. A pair is compared only until the
-/// first difference decides it: elements after it are never visited, so they
-/// need not be comparable.
+/// A cursor that computes `cmp`'s order on whole values. Numbers order with
+/// numbers, chars with chars, and two lists by their first unequal element
+/// pair and then by length. The cursor walks nested lists through an explicit
+/// stack that holds one frame for each list pair entered, so nesting depth
+/// costs heap frames rather than host stack. Each element pair takes one unit
+/// from the caller's work budget. A pair of lists is compared only until the
+/// first difference decides the order. The elements after that difference are
+/// never visited, so they do not need to be comparable.
 pub const CompareCursor = struct {
     frames: poll.ChunkStack(Frame),
     depth: usize = 0,
-    /// The pair given at `init`, until the first `advance` classifies it.
+    /// The pair passed to `init`, held until the first `advance` classifies
+    /// it.
     root: ?Pair,
 
     const Pair = struct { left: Value, right: Value };
@@ -491,8 +509,8 @@ pub const CompareCursor = struct {
         descend: while (true) {
             const frame = self.frames.topPtr().?;
             const shared: usize = @intCast(@min(frame.left.list.length(), frame.right.list.length()));
-            // Typed number or char lists hold no lists, so their prefix is
-            // searched in one granted run.
+            // Typed lists of numbers or chars contain no lists, so their prefix
+            // is searched in one run, as far as the budget allows.
             if (lexCompareCandidate(frame.left, frame.right)) {
                 const end = frame.index + work.take(shared - frame.index);
                 while (frame.index != end) : (frame.index += 1) {
@@ -532,14 +550,16 @@ pub const CompareCursor = struct {
         self.depth += 1;
     }
 
-    /// A pair that is not two lists: one scalar comparison decides it.
+    /// Returns the order of a pair that is not two lists, which one scalar
+    /// comparison decides.
     fn complete(left: Value, right: Value) CompareProgress {
         return .{ .complete = equal.compareScalars(left, right) catch return .not_comparable };
     }
 };
 
-/// Orders two positions of the collection under `cmp`. A pair `cmp` cannot
-/// order ends the sort, reporting the later of the two positions.
+/// The comparator that orders two positions of the collection under `cmp`. A
+/// pair that `cmp` cannot order ends the sort, and the failure reports the
+/// later of the two positions.
 const GradeComparator = struct {
     pub const Context = struct { collection: Value, allocator: std.mem.Allocator };
     pub const Error = error{ OutOfMemory, NotComparable };
@@ -596,9 +616,10 @@ const GradeDriver = struct {
     indices: heap.Owned([]usize),
     state: heap.Owned(State),
 
-    /// `validate` checks every element against the first one's order class,
-    /// which settles every scalar pair; a pair of lists can still fail inside
-    /// the sort, where `cmp` reaches an incomparable element pair.
+    /// The phases of a generic grade. The `validate` phase checks every
+    /// element against the first element's order class, which settles every
+    /// scalar pair. A pair of lists can still fail inside the sort, when `cmp`
+    /// reaches an element pair that it cannot order.
     const State = union(enum) {
         validate: usize,
         initialize: usize,
@@ -770,10 +791,11 @@ fn distinctPrimitive(fiber: *Fiber) MachineError!void {
     });
 }
 
-/// One hashed pass in input order: an element is kept when no kept element
-/// equals it under the leaf's own `==`, so zeros of either sign meet (floats
-/// exclude NaN). Kept elements collect in a scratch buffer, and a second
-/// phase copies them into the exact-size result.
+/// Returns the kernel for `distinct` over a typed leaf. The kernel makes one
+/// hashed pass in input order, and it keeps an element when no kept element
+/// equals it under the leaf's own `==`. As a result, zeros of either sign are
+/// equal. Floats exclude NaN. Kept elements collect in a scratch buffer, and a
+/// second phase copies them into a result of exact size.
 fn DistinctKernel(comptime kind: value.HeapKind) type {
     const Element = heap.LeafElement(kind);
     return struct {
@@ -781,7 +803,8 @@ fn DistinctKernel(comptime kind: value.HeapKind) type {
         pub const Params = void;
         pub const Output = struct {
             allocator: std.mem.Allocator,
-            /// Open-addressed positions into `kept`, plus one; zero is empty.
+            /// An open-addressing table of positions into `kept`, each plus
+            /// one. Zero marks an empty slot.
             slots: []usize,
             kept: []Element,
             kept_count: usize = 0,
@@ -939,8 +962,9 @@ const GroupDriver = struct {
     cursors: ?heap.Owned([]usize) = null,
     indices: ?heap.Owned([]i64) = null,
     phase: enum { validate, allocate, initialize, hash, scan, key, typed_assign, offsets, cursors, scatter, groups, dictionary } = .validate,
-    /// A single typed leaf is grouped by its elements' match keys in one bulk
-    /// pass, with no boxed reads, hash cursors, or per-cell matching.
+    /// Whether the collection is one typed leaf. Such a leaf is grouped by its
+    /// elements' match keys in one bulk pass, with no boxed reads, no hash
+    /// cursors, and no per-element matching.
     typed: bool = false,
     item_index: usize = 0,
     key_count: usize = 0,
@@ -978,7 +1002,7 @@ const GroupDriver = struct {
         const source = self.collection.borrow();
         return list.atUnchecked(if (self.columns) list.atUnchecked(source, column) else source, row);
     }
-    /// One typed leaf element as the scalar value it stands for.
+    /// Returns the scalar value that one typed leaf element represents.
     fn leafValue(comptime kind: value.HeapKind, item: heap.LeafElement(kind)) Value {
         return switch (kind) {
             .leaf_u8, .leaf_i64 => .{ .int = item },
@@ -988,8 +1012,9 @@ const GroupDriver = struct {
         };
     }
 
-    /// Assigns `rows` of a typed leaf to groups. The open-addressed `slots`
-    /// hold group numbers plus one; a group's key is its first row's element.
+    /// Assigns `rows` of a typed leaf to groups. The open-addressing table
+    /// `slots` holds group numbers, each plus one. A group's key is the element
+    /// of its first row.
     fn assignTyped(self: *GroupDriver, comptime kind: value.HeapKind, rows: usize, releases: *heap.ReleaseDomain) void {
         var reader = heap.LeafReader(kind).acquire(self.collection.borrow().list);
         defer reader.release(releases);

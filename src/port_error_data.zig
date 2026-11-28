@@ -1,4 +1,5 @@
-//! Immutable diagnostics owned through final resource or exchange release.
+//! Immutable diagnostic data attached to a port failure. A resource or an
+//! exchange owns its diagnostics until its final reference is released.
 const heap = @import("heap.zig");
 const message = @import("port_message.zig");
 const messages = @import("port_messages.zig");
@@ -11,14 +12,18 @@ pub const Observation = struct {
     details: ?*const View = null,
 };
 
-/// A terminal observer borrows this view from its retained issuing resource or
-/// exchange. Closing that issuer does not retire diagnostics; final release does.
+/// A borrowed view of diagnostics. A reader of a failed operation's result
+/// uses this view while it holds a reference to the resource or exchange that
+/// issued it. Closing that resource or exchange does not retire the
+/// diagnostics; only the release of its final reference does.
 pub const View = opaque {
     fn envelope(self: *const View) *messages.Envelope {
         return @ptrCast(@constCast(self));
     }
-    /// Independently retain immutable diagnostics in their issuing domain.
-    /// Diagnostic envelopes never enter queues or carry mutable reservations.
+    /// Takes a new reference to the diagnostics and returns it as an owner that
+    /// does not depend on the issuing resource or exchange. The diagnostics are
+    /// still released in the issuing domain. A diagnostic envelope never enters
+    /// a queue and never holds a mutable reservation.
     pub fn retain(self: *const View) *Owned {
         _ = self.envelope().borrow();
         return @ptrCast(@constCast(self));
@@ -34,8 +39,10 @@ pub const View = opaque {
     }
 };
 
-/// Only validated, capability-free dictionaries with bounded symbol keys may
-/// become diagnostics. Creation retains the input on success and on failure.
+/// An owning reference to diagnostics. Diagnostics must be a validated
+/// dictionary that holds no ports, has at most `max_entries` entries, and
+/// has only symbol keys. `create` does not consume `input`: the caller keeps
+/// its reference to the input on success and on failure.
 pub const Owned = opaque {
     pub fn create(host: *const heap.HostCleanup, input: *const message.Validated) error{ OutOfMemory, InvalidValue }!*Owned {
         const value = input.value();

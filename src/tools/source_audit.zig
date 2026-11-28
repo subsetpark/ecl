@@ -1,4 +1,5 @@
-//! Build-time source architecture audit.
+//! The build-time audit of source architecture. It checks rules about source
+//! shape that the type system cannot express.
 const std = @import("std");
 const source_audit_options = @import("source_audit_options");
 const ValueTag = @import("../value.zig").Tag;
@@ -9,8 +10,10 @@ const SourceGroup = struct {
     sources: []const [:0]const u8,
 };
 
-// Derive each embedded source from its classified path. Parallel filename and
-// source arrays cannot silently apply an exception to another file's code.
+// Returns a group whose embedded sources are read from its classified paths.
+// Deriving each source from its path means that parallel arrays of file names
+// and sources cannot silently apply one file's exception to another file's
+// code.
 fn embeddedGroup(comptime production: bool, comptime files: []const []const u8) SourceGroup {
     const sources = comptime blk: {
         var result: [files.len][:0]const u8 = undefined;
@@ -21,56 +24,61 @@ fn embeddedGroup(comptime production: bool, comptime files: []const []const u8) 
 }
 
 const source_groups = [_]SourceGroup{
-    // Distribution extensions compile against only the public SDK and native
-    // dependencies; they remain production inputs to every applicable audit.
+    // Distribution extensions compile against only the public SDK and their
+    // native dependencies. They are still production inputs to every audit
+    // that applies to them.
     .{ .production = true, .files = &.{"../extensions/git/git.zig"}, .sources = &.{source_audit_options.git_extension_source} },
     .{ .production = true, .files = &.{"../extensions/net/net.zig"}, .sources = &.{source_audit_options.net_extension_source} },
     .{ .production = true, .files = &.{"../extensions/proc/proc.zig"}, .sources = &.{source_audit_options.proc_extension_source} },
-    // Exact, non-rehashing map construction and resumable interning keep
-    // user-sized storage work outside scheduler-native stacks.
+    // Exact-size map construction without rehashing, and resumable interning,
+    // keep storage work whose size the user controls off the native stacks of
+    // the scheduler.
     embeddedGroup(true, &.{
         "value.zig",       "heap.zig",                "intern.zig", "list.zig",
         "equal.zig",       "dict.zig",                "print.zig",  "poll.zig",
         "text_buffer.zig", "startup_environment.zig",
     }),
-    // Tokenization, parsing, locals lowering, exact materialization, and
-    // provenance publication all carry nominal resumable state. The larger
-    // boundary replaces native-stack control flow.
+    // Tokenization, parsing, locals lowering, exact-size materialization, and
+    // provenance recording all keep their state in named resumable types
+    // instead of in native-stack control flow.
     embeddedGroup(true, &.{
         "lexer.zig", "locals.zig", "reader_types.zig", "reader.zig", "reader_cursor.zig",
     }),
-    // Resumable primitive shells own inputs and exact-size partial outputs;
-    // their nominal driver states replace cancellation-only native stacks.
-    // Source/file continuations and the typed, resumable failure unwinder make
-    // ownership transfers explicit; this replaces hidden native traversal
-    // frames and the duplicate synchronous error-value implementation.
-    // The native-continuation union carries park, join, cleanup, and work
-    // combinations as exhaustive variants rather than five side-band fields.
+    // Resumable primitive wrappers own their inputs and their exact-size
+    // partial outputs, and they keep their state in named driver states
+    // instead of in native stacks that only cancellation could unwind.
+    // Source and file continuations, and the typed, resumable failure
+    // unwinder, make ownership transfers explicit, so no native traversal
+    // frames hide them and there is one error-value implementation. The
+    // native-continuation union holds the park, join, cleanup, and work
+    // combinations as exhaustive variants instead of as separate fields.
     embeddedGroup(true, &.{
         "machine.zig", "binder.zig", "spans.zig", "prims.zig", "test_prims.zig", "internal.zig",
     }),
-    // The machine's own subsystems. Each reaches the fiber through the
-    // public surface or a machine-minted view; none shares the machine's
-    // file-level exemptions.
+    // The machine's own subsystems. Each subsystem reaches the fiber through
+    // the public interface or through a view that the machine creates. None of
+    // them shares the machine's file-level exemptions.
     embeddedGroup(true, &.{
         "error_value.zig", "park.zig", "resolution_plan.zig", "module_lookup.zig", "load.zig", "failure.zig", "module_construction.zig", "floor.zig", "stack_summary.zig", "flatten.zig", "lower.zig",
     }),
-    // Snapshot-safe lookup, publication, and reflection now expose explicit
-    // cursor state so scheduler suspension is represented instead of hidden
-    // in cancellation-only loops.
-    // Completion adds Directory/Shape/generation-owning cursors plus an
-    // opaque rendered result rather than folding those lifetime boundaries
-    // into Session internals.
+    // Lookup, publication, and reflection, which must be safe across
+    // snapshots, expose explicit cursor state, so that a suspension by the
+    // scheduler is represented in that state instead of hidden in loops that
+    // only cancellation could stop. Name completion uses cursors that own a
+    // directory, a shape, or a generation, and returns an opaque rendered
+    // result, instead of placing those lifetimes inside Session internals.
     embeddedGroup(true, &.{
         "env.zig", "modules.zig", "snapshot.zig", "module_prims.zig", "reflection.zig", "session.zig", "module_search.zig",
     }),
-    // The embedded prelude loader and the embedded stdlib manifest are one
-    // bootstrap surface: both hand constant source to the ordinary reader.
+    // The embedded prelude loader and the embedded stdlib manifest form one
+    // bootstrap interface, because both pass constant source to the ordinary
+    // reader.
     embeddedGroup(true, &.{
         "prelude.zig", "stdlib.zig",
     }),
-    // Builtin-backed stdlib modules hold host authority the SDK withholds, so
-    // they are ordinary production sources under the bounded-traversal rules.
+    // Stdlib modules implemented by builtins hold host authority that the SDK
+    // does not grant. Therefore they are ordinary production sources, subject
+    // to the bounded-traversal rules.
     embeddedGroup(true, &.{
         "stdlib/dict.zig",  "stdlib/rand.zig",   "stdlib/json.zig", "stdlib/http.zig", "stdlib/tar.zig",   "stdlib/gzip.zig", "stdlib/hash.zig", "stdlib/fs.zig",
         "stdlib/clock.zig", "stdlib/source.zig", "stdlib/host.zig", "stdlib/str.zig",  "stdlib/error.zig",
@@ -81,13 +89,13 @@ const source_groups = [_]SourceGroup{
     embeddedGroup(true, &.{
         "definition_prims.zig", "doc.zig",
     }),
-    // The editor owns raw-terminal restoration, scalar-safe mutation, and
-    // atomic locked history as separate nominal states.
+    // The line editor keeps raw-terminal restoration, scalar-boundary edits,
+    // and atomic locked history in separate named states.
     embeddedGroup(true, &.{
         "main.zig", "formatter.zig", "line_editor.zig",
     }),
-    // Explicit continuation state is part of the kernel correctness boundary;
-    // native-stack traversals could not yield.
+    // Explicit continuation state is part of what makes the kernels correct,
+    // because a traversal on the native stack could not yield.
     embeddedGroup(true, &.{
         "kernel_support.zig",  "kernels.zig",       "kernel_storage.zig", "kernel_numeric.zig",
         "kernel_sequence.zig", "kernel_order.zig",  "kernel_dict.zig",    "kernel_text.zig",
@@ -98,10 +106,9 @@ const source_groups = [_]SourceGroup{
         "tools/bench_kernels.zig",    "tools/bench_workdrivers.zig",
         "tools/ecl_source_check.zig",
     }),
-    // Scheduler-owned external resources: process ports, filesystem roots,
-    // and network listeners share the nominal capability
-    // vocabulary in external.zig and are opened only by their Session-owned
-    // owner.
+    // External resources that the scheduler owns. Process ports, filesystem
+    // roots, and network listeners share the capability types in external.zig,
+    // and only their owner, which the Session owns, opens them.
     embeddedGroup(true, &.{
         "scheduler.zig",        "scheduler_core.zig",    "turn_core.zig",    "external.zig",        "console.zig",            "task_prims.zig",
         "standard_streams.zig", "mailbox.zig",           "byte_ring.zig",    "port_transfer.zig",   "port_controller.zig",    "port_message.zig",
@@ -110,8 +117,9 @@ const source_groups = [_]SourceGroup{
         "port_service.zig",     "port_factory.zig",      "http_service.zig", "filesystem_port.zig", "directory_resource.zig", "directory_stage.zig",
         "directory_order.zig",  "filesystem_stream.zig",
     }),
-    // The installed author SDK, its sized ABI records, validation, loader,
-    // and transactional-call boundary form one separately rooted component.
+    // The installed SDK for extension authors, its sized ABI records, its
+    // validation, its loader, and its transactional call interface form one
+    // component with its own root.
     embeddedGroup(true, &.{
         "native/ports.zig",        "native/abi.zig",        "native/capability.zig", "native/sdk.zig",
         "native/build_helper.zig", "native_descriptor.zig", "native_module.zig",     "native_port.zig",
@@ -354,8 +362,9 @@ fn auditSourceCoverage(init: std.process.Init) bool {
     return failed;
 }
 
-// Local implementation units remain inside the same isolated extension root,
-// and must themselves have an exhaustive production classification.
+// Whether `literal` imports a local implementation file of an extension. Such
+// a file must stay inside the same isolated extension root, and it must itself
+// have an exhaustive production classification.
 fn localExtensionImport(file: []const u8, literal: []const u8) bool {
     const allocator = std.heap.page_allocator;
     const name = std.zig.string_literal.parseAlloc(allocator, literal) catch return false;
@@ -471,8 +480,9 @@ fn sameSourcePath(actual: []const u8, expected: []const u8) bool {
     return true;
 }
 
-/// A definition block is its header, annotation, body quotation, an
-/// optional `helper` marking the body, the quoted name, and `def`.
+/// The stages of a prelude definition block, in order: the header, the
+/// annotation, the body quotation, an optional `helper` marker after the body,
+/// the quoted name, and `def`.
 const PreludeStage = enum { header, annotation, body, marker, name, def };
 
 fn auditPreludeLayout() bool {
@@ -482,8 +492,8 @@ fn auditPreludeLayout() bool {
     var definitions: usize = 0;
     var index: usize = 0;
     while (true) {
-        // Formatting belongs to check-ecl; this audit recognizes the ordered
-        // definition forms and their navigation metadata.
+        // check-ecl checks formatting. This audit recognizes only the ordered
+        // definition forms and their navigation headers.
         while (index < source.len and
             (std.ascii.isWhitespace(source[index]) or source[index] == ',')) : (index += 1)
         {}
@@ -694,10 +704,10 @@ fn auditSourceBodies() bool {
             failed = auditWorkDriverOutputs(file, source) or failed;
         }
     }
-    // A machine view is the authority to edit a fiber's continuation. The
-    // machine alone mints one, but nothing in the type system stops another
-    // file from mentioning a view and casting a fiber to it, so each view may be
-    // mentioned only by the subsystem it is minted for.
+    // A machine view grants the authority to edit a fiber's continuation. Only
+    // the machine creates a view, but nothing in the type system stops another
+    // file from referring to a view and casting a fiber to it. Therefore each
+    // view may be referred to only by the subsystem it is created for.
     const machine_views = [_]struct { view: []const u8, holder: []const u8 }{
         .{ .view = "Loading", .holder = "load.zig" },
         .{ .view = "Construction", .holder = "module_construction.zig" },
@@ -707,8 +717,9 @@ fn auditSourceBodies() bool {
         if (!component.production) continue;
         for (component.sources, component.files) |source, file| {
             inline for (machine_views) |entry| {
-                // Independent of the import alias (`const m = @import(..)`),
-                // and of reflective access through a string name.
+                // The check matches the view's name regardless of the import
+                // alias (`const m = @import(..)`), and it also matches access
+                // through a string name.
                 if (!std.mem.eql(u8, file, entry.holder)) {
                     failed = auditTokens(file, source, &.{
                         &.{ ".", entry.view },
@@ -718,12 +729,13 @@ fn auditSourceBodies() bool {
             }
         }
     }
-    // The typed loop boundary. A flat kernel loop reads unboxed slices through
-    // heap-issued capabilities and writes typed storage; the two names below are
-    // the boxed route — one cell at a time, then a profiling pass to recover a
-    // representation the dispatch already knew. A typed loop that could reach
-    // them would not be a typed loop, and the boundary is not something the
-    // compiler can state, so it is stated here.
+    // The boundary of the typed loops. A flat kernel loop reads unboxed slices
+    // through capabilities that the heap issues, and it writes typed storage.
+    // The names below belong to the boxed path, which handles one boxed value
+    // at a time and then runs a profiling pass to recover a representation
+    // that the dispatch already knew. A typed loop that could reach them would
+    // not be a typed loop. The compiler cannot express this boundary, so this
+    // audit enforces it.
     const boxed_flat_route = [_][]const []const u8{
         &.{ "list", ".", "atUnchecked" },
         &.{"OwnedValueBuffer"},
@@ -734,11 +746,11 @@ fn auditSourceBodies() bool {
         @embedFile("../kernel_flat.zig"),
         &boxed_flat_route,
     ) or failed;
-    // Migrated kernel files still contain deliberately generic spine/dict
-    // drivers, so a whole-file denylist would outlaw the second half of the
-    // design. The boundary is instead semantic at function granularity: a
-    // production function that acquires a typed leaf capability may not also
-    // rebox cells or invoke a profiling materializer.
+    // These kernel files also contain deliberately generic drivers for
+    // spines and dicts, so a ban on the names across the whole file would
+    // forbid that part of the design. Instead, the boundary applies to each
+    // function: a production function that acquires a typed leaf capability
+    // may not also box values again or call a profiling materializer.
     const migrated_kernel_files = [_]struct { name: []const u8, source: [:0]const u8 }{
         .{ .name = "kernel_numeric.zig", .source = @embedFile("../kernel_numeric.zig") },
         .{ .name = "kernel_sequence.zig", .source = @embedFile("../kernel_sequence.zig") },
@@ -761,20 +773,22 @@ fn auditSourceBodies() bool {
     return failed;
 }
 
-/// Caller-selected filesystem work must flow through a retained root or store
-/// handle, never through the process working directory. Types cannot state
-/// that: `std.Io.Dir.cwd()` is an ordinary function. Among the modules that implement
-/// evaluated filesystem words, none may refer to the working directory; the
-/// owners that open trusted host paths once at Session construction
-/// (filesystem_port.zig, directory_resource.zig) and the CLI, map
-/// discovery, and module-loading host boundaries do so by design.
+/// Checks that filesystem work selected by a caller goes through a retained
+/// filesystem root or store handle, and never through the process working
+/// directory. Types cannot express this rule, because `std.Io.Dir.cwd()` is an
+/// ordinary function. None of the modules that implement filesystem words may
+/// refer to the working directory. The owners that open trusted host paths once
+/// during Session construction (filesystem_port.zig and
+/// directory_resource.zig) refer to it by design, and so do the CLI, module
+/// search, and the host side of module loading.
 fn auditFilesystemAuthority() bool {
     var failed = false;
     const ambient_cwd = [_][]const []const u8{
         &.{ "Dir", ".", "cwd", "(", ")" },
     };
-    // Derive stdlib confinement from exhaustive production classification;
-    // adding another builtin cannot silently evade this boundary.
+    // The set of stdlib files comes from the exhaustive production
+    // classification, so a new builtin module cannot silently escape this
+    // check.
     const unbounded_sorting = [_][]const []const u8{
         &.{ "std", ".", "mem", ".", "sort" },
         &.{ "std", ".", "sort", "." },
@@ -796,8 +810,9 @@ fn auditFilesystemAuthority() bool {
     return failed;
 }
 
-/// Unsafe casts can bypass an opaque capability or callback adapter. Keep
-/// those casts confined to the factories that own the corresponding erasure.
+/// Checks that unsafe casts appear only in the factories that own the
+/// corresponding type erasure. An unsafe cast elsewhere could bypass an opaque
+/// capability or a callback adapter.
 fn auditUnsafeCasts() bool {
     var failed = false;
     for (source_groups) |component| {
@@ -839,18 +854,21 @@ fn auditUnsafeCasts() bool {
     return failed;
 }
 
-/// A work budget is an owner's allowance, so only an owner may create one:
-/// the machine for a fiber's turn, the scheduler and the port builder for their
-/// own steps, and `poll` itself. Everything else draws on a budget it was lent.
-/// A cursor cannot be handed a count, since every cursor takes `*WorkBudget`,
-/// but nothing in the type system stops a module from constructing a fresh
-/// budget and lending that instead; construction is the boundary this audit owns.
+/// The files that may create a work budget. A work budget is an owner's
+/// allowance, so only an owner may create one: the machine for a fiber's turn,
+/// the scheduler and the port builder for their own steps, and `poll` itself.
+/// All other code charges a budget that a caller passed to it. A caller cannot
+/// pass a plain count to a cursor, because every cursor takes `*WorkBudget`.
+/// However, nothing in the type system stops a module from creating a new
+/// budget and passing that instead, so this audit checks where budgets are
+/// created.
 const work_budget_issuers = [_][]const u8{ "poll.zig", "machine.zig", "scheduler.zig", "port_builder.zig" };
 
-/// `poll.unbounded()` is the allowance for work no fiber owns, and the audit
-/// cannot tell a caller-bounded input from a user-sized one. The files below
-/// hold the blocking constructors and setup paths that use it today, each
-/// reviewed for a bounded input; a new use elsewhere needs the same review.
+/// The files that may call `poll.unbounded()`. That budget is for work that no
+/// fiber owns, and the audit cannot tell an input that the caller bounds from
+/// one whose size the user controls. The files below contain the blocking
+/// constructors and setup paths that use it, and each use was reviewed for a
+/// bounded input. A new use in another file needs the same review.
 const unbounded_allowance_users = [_][]const u8{
     "dict.zig",          "doc.zig",           "formatter.zig",
     "kernel_random.zig", "list.zig",          "machine.zig",
@@ -859,27 +877,33 @@ const unbounded_allowance_users = [_][]const u8{
     "task_prims.zig",
 };
 
-/// The kernel quantum is the length of a fiber's turn. Code that meters its
-/// own loop with it is minting a private allowance under another name, so the
-/// constant may appear only where a turn or an owner's step is defined, where
-/// typed kernels plan a range against the fiber's remainder, and at the two
-/// sites that use it as a size rather than a budget.
+/// The files that may refer to the kernel quantum. The kernel quantum is the
+/// length of a fiber's turn. Code that limits its own loop with it creates a
+/// private budget under another name. Therefore the constant may appear only
+/// where a turn or an owner's step is defined, where typed kernels plan a range
+/// against the fiber's remaining budget, and at the two sites that use it as a
+/// size and not as a budget.
 const kernel_quantum_users = [_][]const u8{
     "machine.zig", "scheduler.zig", "kernel_support.zig", "prelude.zig", "native_call.zig",
 };
 
-/// Kernel files start drivers only through `support.Kernel`, which decides
-/// once whether a typed kernel runs inline or as a driver and owns the
-/// charging, operand holding, and fault cleanup around it. The functions
-/// below are the exceptions, each structural: it drives work the executor
-/// does not model, such as boxed spines, dicts, quotations, or a cursor over
-/// nested structure. A typed path in such a function still goes through the
-/// executor; only its structural path starts a driver itself. The rule holds
-/// both ways: a new driver start elsewhere fails, and so does an exception
-/// that no longer starts one.
-/// Kernel files are chosen from the production classification, so a newly
-/// classified kernel file is audited without a second list. `kernel_support.zig`
-/// is excluded because it owns `support.Kernel`, the one sanctioned start.
+/// Whether `file` is a kernel file whose driver starts the audit checks.
+///
+/// Kernel files start drivers only through `support.Kernel`. That type decides
+/// once whether a typed kernel runs inline or as a driver, and it handles the
+/// charging, the holding of operands, and the cleanup after a fault. The
+/// functions in `kernel_driver_exceptions` are the exceptions, and each of them
+/// is structural: it runs work that the executor does not model, such as boxed
+/// spines, dicts, quotations, or a cursor over nested structure. A typed path
+/// in such a function still goes through the executor, and only its
+/// structural path starts a driver itself. The rule applies in both
+/// directions: a new driver start elsewhere fails the audit, and so does a
+/// listed exception that no longer starts a driver.
+///
+/// Kernel files are selected from the production classification, so a newly
+/// classified kernel file is audited without a second list.
+/// `kernel_support.zig` is excluded, because it defines `support.Kernel`, the
+/// only permitted place to start a driver.
 fn isKernelDriverFile(file: []const u8) bool {
     if (std.mem.eql(u8, file, "kernel_support.zig")) return false;
     if (std.mem.eql(u8, file, "idioms.zig")) return true;
@@ -974,11 +998,13 @@ fn auditKernelDriverStarts() bool {
     return failed;
 }
 
-/// A result takes over an operand's buffer through one decision,
-/// `support.adopt`, which every producer that can write over its input asks
-/// (a `support.Kernel` declares its result shape and the executor asks for
-/// it). The capability that decision issues is the heap's; referring to it anywhere
-/// else is a producer claiming a buffer for itself.
+/// The files that may refer to the buffer adoption capability. A result takes
+/// over an operand's buffer only through one decision, `support.adopt`, which
+/// every producer that can write over its input calls. (A `support.Kernel`
+/// declares its result shape, and the executor calls `support.adopt` for it.)
+/// The heap defines the capability that this decision issues. A reference to
+/// the capability anywhere else would be a producer taking a buffer for
+/// itself.
 const result_adoption_owners = [_][]const u8{ "heap.zig", "kernel_support.zig" };
 
 fn auditResultAdoption() bool {
@@ -1050,7 +1076,8 @@ fn namedIn(names: []const []const u8, file: []const u8) bool {
     return false;
 }
 
-/// `auditTokens` over everything but `test` declarations.
+/// Runs `auditTokens` over everything in `source` except `test`
+/// declarations.
 fn auditProductionTokens(
     label: []const u8,
     source: [:0]const u8,
@@ -1150,9 +1177,10 @@ fn auditErasedCasts(
     return failed;
 }
 
-/// Work drivers may produce owned values, but only the machine loop may
-/// commit those values to the operand stack. Checking the declared return
-/// type makes this boundary cover new drivers without maintaining a name list.
+/// Checks that no work driver pushes values onto the operand stack. Work
+/// drivers may produce owned values, but only the machine loop may push those
+/// values onto the operand stack. The audit checks each driver's declared
+/// return type, so the rule covers new drivers without a list of names.
 fn auditWorkDriverOutputs(label: []const u8, source: [:0]const u8) bool {
     var tree = std.zig.Ast.parse(std.heap.page_allocator, source, .{}) catch return true;
     defer tree.deinit(std.heap.page_allocator);
@@ -1250,10 +1278,11 @@ fn hasForbiddenTokens(
     return failed;
 }
 
-/// Every byte the HTTP server writes has passed `render-response`: the module
-/// calls `net.write` from exactly one private word, `write-response`, whose
-/// body validates and encodes before writing. Nothing at runtime can hold a
-/// source module to one call site, so the audit does.
+/// Checks that every byte the HTTP server writes has passed through
+/// `render-response`. The module must call `net.write` from exactly one private
+/// word, `write-response`, whose body validates and encodes the response before
+/// it writes. No runtime check can restrict a source module to one call site,
+/// so this audit does.
 fn auditHttpServerWriteSink() bool {
     const source = @embedFile("../stdlib/http/server.ecl");
     var failed = false;
@@ -1261,13 +1290,13 @@ fn auditHttpServerWriteSink() bool {
     var scan: usize = 0;
     while (std.mem.indexOfPos(u8, source, scan, "net.write")) |found| {
         scan = found + "net.write".len;
-        // A comment line is prose, not a call site.
+        // A comment line is not a call site.
         const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..found], '\n')) |newline| newline + 1 else 0;
         const line_text = std.mem.trimStart(u8, source[line_start..found], " ");
         if (line_text.len > 0 and line_text[0] == '#') continue;
         count += 1;
-        // The immediately enclosing declaration is whichever exact-word
-        // navigation header is nearest above the occurrence.
+        // The enclosing declaration is the one whose navigation header is
+        // nearest above the occurrence.
         const header = lastDeclarationHeader(source[0..found]) orelse {
             std.log.err("http server write sink: `net.write` appears outside `write-response`", .{});
             failed = true;
@@ -1300,18 +1329,21 @@ fn lastDeclarationHeader(source: []const u8) ?DeclarationHeader {
     return latest;
 }
 
-/// Every container-level declaration must be reachable from code that runs: a
-/// test, an exported symbol, an entry point, or another reachable declaration.
-/// Zig analyzes only what something references, so an unreachable declaration
-/// compiles without ever being checked or exercised. Data or types that only
-/// `comptime` blocks reach fail too: a check whose subject nothing else uses
-/// proves only itself. Functions and types reached that way are the checks
-/// and their vocabulary, and pass.
+/// Checks that every container-level declaration is reachable from code that
+/// runs: a test, an exported symbol, an entry point, or another reachable
+/// declaration. Zig analyzes only declarations that something references, so
+/// an unreachable declaration compiles without ever being checked or run. Data
+/// that only `comptime` blocks reach also fails the audit, because a check
+/// whose subject nothing else uses proves only itself. Functions and types
+/// that only `comptime` blocks reach are the checks and their helpers, so they
+/// pass.
 ///
-/// References resolve by name, so a name shared with a reachable declaration
-/// counts as reachable: the rule can miss dead code but never invents it.
-/// Comments are not references; an identifier-shaped string literal is, for
-/// `@hasDecl` and `@field`, and is owned and reached like an identifier. Compile-failure fixtures are skipped.
+/// References are resolved by name, so a declaration that shares a name with a
+/// reachable declaration counts as reachable. As a result, the rule can miss
+/// dead code, but it never reports live code as dead. Comments are not
+/// references. A string literal shaped like an identifier is a reference,
+/// because of `@hasDecl` and `@field`, and it is treated like an identifier.
+/// Compile-failure fixtures are skipped.
 fn auditUnreferencedDeclarations(init: std.process.Init) bool {
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
@@ -1378,7 +1410,8 @@ const DeclarationScan = struct {
     const File = struct {
         path: []const u8,
         tree: std.zig.Ast,
-        /// For each token, the innermost declaration or block containing it.
+        /// For each token, the innermost declaration or block that contains
+        /// it.
         owners: []u32,
     };
     const top: u32 = std.math.maxInt(u32);
@@ -1392,8 +1425,9 @@ const DeclarationScan = struct {
         first: u32,
         last: u32,
         function: bool,
-        /// Declares a type, or may: a container, or an alias or computed type
-        /// whose initializer is not plainly a value.
+        /// Whether the declaration declares a type or may declare one: a
+        /// container, or an alias or computed type whose initializer is not
+        /// plainly a value.
         type_like: bool,
         root: bool,
         comptime_used: bool = false,
@@ -1411,8 +1445,9 @@ const DeclarationScan = struct {
         try self.collect(file, tree.rootDecls());
     }
 
-    /// Records a container's members in source order, outer before inner, so
-    /// each token's owner ends as the innermost one.
+    /// Records a container's members in source order, outer members before
+    /// inner ones, so that the last owner recorded for each token is the
+    /// innermost one.
     fn collect(self: *DeclarationScan, file: u32, members: []const std.zig.Ast.Node.Index) error{OutOfMemory}!void {
         const tree = &self.files.items[file].tree;
         const owners = self.files.items[file].owners;
@@ -1456,9 +1491,9 @@ const DeclarationScan = struct {
         }
     }
 
-    /// Initializers that can denote a type. Aliases, `@TypeOf`, and calls to
-    /// type-returning functions look alike to a syntax scan, so only plain
-    /// values are excluded.
+    /// Whether an initializer with this tag can denote a type. Aliases,
+    /// `@TypeOf`, and calls to functions that return types look alike to a
+    /// syntax scan, so only plain values are excluded.
     fn typeExpression(tag: std.zig.Ast.Node.Tag) bool {
         return switch (tag) {
             .identifier,
@@ -1490,9 +1525,11 @@ const DeclarationScan = struct {
         };
     }
 
-    /// A function's body can declare the container it returns, and its
-    /// members are declarations too. Takes the outermost containers inside
-    /// `first..last`; `collect` descends into the rest.
+    /// Records the containers declared inside a function's body. A function's
+    /// body can declare the container that the function returns, and that
+    /// container's members are declarations too. This function takes the
+    /// outermost containers inside `first..last`, and `collect` descends into
+    /// the containers nested in them.
     fn collectNested(self: *DeclarationScan, file: u32, first: u32, last: u32) error{OutOfMemory}!void {
         const tree = &self.files.items[file].tree;
         var found: std.ArrayList(std.zig.Ast.Node.Index) = .empty;
@@ -1564,7 +1601,8 @@ const DeclarationScan = struct {
                     .string_literal => {
                         const spelling = file.tree.tokenSlice(token);
                         const text = spelling[1 .. spelling.len - 1];
-                        // A name spelled as a string is used by reflection, from wherever it appears.
+                        // A name written as a string is used through
+                        // reflection, wherever the string appears.
                         if (!identifierShaped(text)) continue;
                         break :named text;
                     },
@@ -1584,7 +1622,8 @@ const DeclarationScan = struct {
                 }
             }
         }
-        // `users` was filled user-to-used; walk it forward from every root.
+        // Each `users` list goes from a user to the declarations it uses, so
+        // the walk follows it forward from every root.
         const live = try self.reach(struct {
             fn seed(declaration: Declaration) bool {
                 return declaration.root;
@@ -1611,8 +1650,9 @@ const DeclarationScan = struct {
         return failed;
     }
 
-    /// Every declaration reachable from those `seed` selects, not passing
-    /// through any already in `excluded`.
+    /// Returns, for each declaration, whether it is reachable from the
+    /// declarations that `seed` selects, without passing through any
+    /// declaration in `excluded`.
     fn reach(self: *DeclarationScan, seed: fn (Declaration) bool, excluded: ?[]const bool) ![]bool {
         const reached = try self.arena.alloc(bool, self.declarations.items.len);
         @memset(reached, false);

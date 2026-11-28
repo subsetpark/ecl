@@ -1,4 +1,5 @@
-//! Terminal exchange facts and one-time result publication for every adapter.
+//! The final result of an exchange, and the publication of that result to at
+//! most one claimant. Every adapter uses this code.
 const std = @import("std");
 const heap = @import("heap.zig");
 const scheduler = @import("scheduler.zig");
@@ -12,8 +13,10 @@ pub const Terminal = union(enum) { success, cancelled, failed: Failure };
 pub const Completion = union(enum) { pending, ready, cancelled, failed: diagnostics.Observation };
 pub const Claim = union(enum) { pending, claimed, value: Value, cancelled, failed: diagnostics.Observation };
 
-/// A prepared failure is borrowed from its issuing exchange through retirement.
-/// Its immutable report and diagnostics cannot be changed after construction.
+/// A token for a failure that an extension prepared in advance. The token
+/// points into the issuing exchange's result without a reference, and it stays
+/// valid until the result is released. The failure's report and diagnostics
+/// cannot change after `prepareFailure` creates them.
 pub const PreparedFailure = opaque {};
 const Choice = struct {
     failure: Failure,
@@ -32,7 +35,9 @@ const State = struct {
     choices: struct { first: ?*Choice = null, last: ?*Choice = null, count: usize = 0, selected: ?*Choice = null } = .{},
     value: union(enum) { available: *messages.Envelope, claimed, discarded, rejected },
 
-    /// Callers hold mutex while choosing the immutable terminal view.
+    /// Returns the diagnostics of the final failure: those of the selected
+    /// prepared failure, or else the replaced diagnostics. The caller must hold
+    /// `mutex`.
     fn diagnosticView(self: *const State) ?*const diagnostics.View {
         return if (self.choices.selected) |choice| choice.details.view() else if (self.details) |details| details.view() else null;
     }
@@ -42,8 +47,9 @@ const State = struct {
     }
 };
 
-/// The exchange owns this state until all observers and controller execution
-/// have released it. Completion never consumes the result or drains transport.
+/// The result of one exchange. The exchange owns the result until every
+/// reader of the result and the controller have released it. Completing the
+/// result neither consumes the value nor drains the transport.
 pub const Result = opaque {
     fn state(self: *Result) *State {
         return @ptrCast(@alignCast(self));
@@ -55,14 +61,17 @@ pub const Result = opaque {
         owned.* = .{ .host = host, .value = .{ .available = initial } };
         return owned.capability();
     }
-    /// Consumes the state after the owning exchange has joined its users.
+    /// Destroys the result. The owning exchange must first have waited for
+    /// every user of the result to finish.
     pub fn release(self: *Result) void {
         const owned = self.state();
         if (owned.value == .available) owned.value.available.release();
         if (owned.details) |details| details.release();
         var choice = owned.choices.first;
-        // At most max_failure_choices records exist; diagnostic release only
-        // enqueues bounded value retirement in the issuing reclamation domain.
+        // This loop is bounded because there are at most `max_failure_choices`
+        // records. Releasing diagnostics only queues their values for
+        // retirement in the issuing release domain, so each release is bounded
+        // work.
         while (choice) |current| {
             choice = current.next;
             current.details.release();
@@ -70,8 +79,10 @@ pub const Result = opaque {
         }
         owned.host.allocator().destroy(owned);
     }
-    /// Success consumes the envelope. Rejection retains it. Previous result
-    /// storage retires outside the state lock, including provisional children.
+    /// Replaces the result value with `incoming`, and returns whether it did.
+    /// When it returns true, the result owns `incoming`. When it returns false,
+    /// the caller still owns `incoming`. The previous value, including any
+    /// ports that were not yet published, is released outside the state lock.
     pub fn replace(self: *Result, incoming: *messages.Envelope) bool {
         const owned = self.state();
         std.Io.Threaded.mutexLockUncancelable(&owned.mutex);
@@ -85,8 +96,11 @@ pub const Result = opaque {
         previous.release();
         return true;
     }
-    /// Success consumes diagnostics; rejection retains them. Final release owns
-    /// their retirement even after close discards ordinary result storage.
+    /// Replaces the diagnostics with `incoming`, and returns whether it did.
+    /// When it returns true, the result owns `incoming`. When it returns false,
+    /// the caller still owns `incoming`. The diagnostics are released only by
+    /// `release`, even after closing the exchange has discarded the result
+    /// value.
     pub fn replaceDetails(self: *Result, incoming: *diagnostics.Owned) bool {
         const owned = self.state();
         std.Io.Threaded.mutexLockUncancelable(&owned.mutex);
@@ -100,8 +114,10 @@ pub const Result = opaque {
         if (previous) |details| details.release();
         return true;
     }
-    /// Success consumes diagnostics; failure retains them. Both the report and
-    /// diagnostic envelope are allocated before commit can freeze this result.
+    /// Records a failure that the extension may select later. On success, the
+    /// result owns `details`. On failure, the caller still owns `details`. The
+    /// report and the diagnostics are both allocated here, before a commit can
+    /// call `freeze`, so selecting the failure later never allocates.
     pub fn prepareFailure(self: *Result, failure: Failure, details: *diagnostics.Owned) error{ OutOfMemory, InvalidState, Overflow }!void {
         const owned = self.state();
         const choice = try owned.host.allocator().create(Choice);
@@ -122,8 +138,11 @@ pub const Result = opaque {
         if (owned.phase != .running) return null;
         return if (owned.choices.last) |choice| choice.capability() else null;
     }
-    /// Selection performs no allocation or value mutation. Validate identity
-    /// against this issuer before dereferencing an extension-supplied token.
+    /// Selects the prepared failure that `token` identifies, and returns it, or
+    /// returns null if the token is not one of this result's prepared failures.
+    /// Selection does not allocate and does not change any value. The token
+    /// comes from an extension, so this function compares it with this
+    /// result's own records before it dereferences anything.
     pub fn selectFailure(self: *Result, token: *const PreparedFailure) ?Failure {
         const owned = self.state();
         std.Io.Threaded.mutexLockUncancelable(&owned.mutex);
@@ -137,9 +156,11 @@ pub const Result = opaque {
         }
         return null;
     }
-    /// Reserve immutable, capability-free output before irreversible work.
-    /// Rejection preserves the current result. No allocation or publication of
-    /// provisional resource attachments can follow this transition.
+    /// Fixes the current result value before the operation does work that
+    /// cannot be undone, and returns whether it did. The value must contain no
+    /// ports. When this function returns false, the current result is
+    /// unchanged. After it returns true, nothing may allocate a new result or
+    /// publish ports that are attached to the result.
     pub fn freeze(self: *Result) bool {
         const owned = self.state();
         std.Io.Threaded.mutexLockUncancelable(&owned.mutex);
@@ -160,8 +181,9 @@ pub const Result = opaque {
         defer std.Io.Threaded.mutexUnlock(&owned.mutex);
         return owned.phase == .running and owned.value == .available;
     }
-    /// Called only after controller return and cancellation acknowledgement.
-    /// The first terminal fact wins; repeating observation cannot revise it.
+    /// Records the final outcome. The caller must call this only after the
+    /// controller has returned and has acknowledged any cancellation. The first
+    /// call decides the outcome, and later calls cannot change it.
     pub fn complete(self: *Result, terminal: Terminal) void {
         const owned = self.state();
         std.Io.Threaded.mutexLockUncancelable(&owned.mutex);
@@ -189,10 +211,14 @@ pub const Result = opaque {
         std.Io.Threaded.mutexUnlock(&owned.mutex);
         if (discarded) |item| item.release();
     }
-    /// The caller reserves output capacity first. Success publishes every
-    /// provisional attachment and claims the value atomically. Allocation and
-    /// scope failures retain the result; terminal rejection discards it. No
-    /// second caller can claim even a scalar-only value.
+    /// Claims the result value for `scope`. The caller must reserve output
+    /// capacity first. On success, the function publishes every port that is
+    /// attached to the value and claims the value in one atomic step. On an
+    /// allocation failure or a task scope failure, the result keeps the value.
+    /// When the claim is rejected, because the outcome is cancellation or
+    /// because a port's publication authority was revoked, the value is
+    /// discarded. Only one
+    /// caller can claim the value, even a value that contains only scalars.
     pub fn claim(self: *Result, scope: *scheduler.TaskScope) error{ OutOfMemory, ScopeClosing, Overflow }!Claim {
         const owned = self.state();
         std.Io.Threaded.mutexLockUncancelable(&owned.mutex);

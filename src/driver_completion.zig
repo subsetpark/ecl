@@ -1,12 +1,14 @@
-//! A terminal driver result owns its cleanup until admission can be released.
-//! Normal completion and abandoned execution advance the same bounded cursor.
+//! Holds the final result of a work driver until the driver's cleanup has
+//! finished, so that the driver's admission is released only after cleanup.
+//! Both normal completion and abandonment run the same bounded cleanup cursor.
 const std = @import("std");
 const heap = @import("heap.zig");
 const machine = @import("machine.zig");
 const Value = @import("value.zig").Value;
 
-// Compute progress can retain the turn. An explicit yield ends it even when
-// there is no park request, as with a bounded host I/O transfer.
+// The progress of one driver step. After `stepped`, the fiber may keep its
+// turn. After `yielded`, the turn ends even when there is no park request; a
+// bounded host I/O transfer is an example.
 pub const Progress = union(enum) { stepped, yielded, completed, output: Value };
 
 pub const Completion = struct {
@@ -27,9 +29,9 @@ pub const Completion = struct {
                 .output => |value| self.phase = .{ .success = value },
             }
         }
-        // Cleanup draws on the fiber's budget but yields rather than stepping
-        // when it is spent: it must finish whether or not the fiber is
-        // cancelled.
+        // Cleanup charges the fiber's work budget. When the budget is spent,
+        // cleanup yields instead of returning `stepped`, because cleanup must
+        // finish whether or not the fiber is cancelled.
         const work = fiber.workBudget();
         while (work.spend()) {
             if (!driver.advanceCleanup(fiber.releases, fiber.allocator)) continue;
@@ -50,7 +52,9 @@ pub const Completion = struct {
         return .{ .yielded = .settle };
     }
 
-    /// Abandoning a pending result consumes it once; cleanup remains resumable.
+    /// Abandons the result and performs one cleanup step, and returns whether
+    /// cleanup is complete. The first call releases any pending output value.
+    /// Later calls continue the cleanup.
     pub fn retire(self: *Completion, driver: anytype, releases: *heap.ReleaseDomain, allocator: std.mem.Allocator) bool {
         if (self.phase == .settled) return true;
         if (self.phase == .success) if (self.phase.success) |value| releases.releaseValue(value);

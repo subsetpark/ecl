@@ -18,8 +18,8 @@ interpretation.
 
 Values are immutable. Bindings associate names with executable bodies and may
 be replaced without mutating either the old body or values that refer to its
-name. Word occurrences retain the scope their names are resolved in. Each word
-is resolved in its own scope when it is reached, so a replacement reaches every
+name. Word occurrences retain the namespace their names are resolved in. Each word
+is resolved in its own namespace when it is reached, so a replacement reaches every
 later call, including calls from code defined before it.
 
 A unit is the boundary of failure and operand-stack rollback. Modules register
@@ -38,17 +38,17 @@ A **form** is a grammatical source construct. Reading a form produces an ECL
 whose identity is its kind and spelling. A **word occurrence** is a stored word
 together with any resolution and provenance metadata assigned to that
 occurrence. A **quotation** is a list applied as a program. A **binding**
-associates a name with an executable body and metadata. A **scope** is a
+associates a name with an executable body and metadata. A **namespace** is a
 binding map with a fixed parent. An **activation** is one invocation of a
 binding. A **module image** is the immutable code and definitions `@defm`
-constructs; a **registration** is the named slot through which an image is
-published and invoked.
+constructs; a **registration** is the named holder, one per module name,
+through which an image is published and invoked.
 
 ## Source language
 
 ### Source text
 
-- Source is UTF-8. Invalid UTF-8 is a `` `parse `` error.
+- Source is UTF-8. Reading invalid UTF-8 raises a `` `parse `` error.
 - `#` begins a comment that runs to end of line, outside strings. Shebang
   lines are therefore comments.
 - Tokens are separated by whitespace: Unicode whitespace, plus comma —
@@ -57,8 +57,9 @@ published and invoked.
 - `|` is a reserved delimiter: legal only as the locals markers
   immediately after `(` or `[` (see Forms); anywhere else it is a parse
   error.
-- Every reader-produced token carries provenance (source name, line,
-  column), which surfaces in error dicts when known.
+- Every token that the reader produces records its provenance (source name,
+  line, and column), and error dicts include that provenance when it is
+  known.
 
 ### Tokens
 
@@ -150,7 +151,7 @@ locals   :=  "|" name+ "|"           # names: distinct unqualified symbols
 
 ##### Domains
 
-> This model is normative for the closed value-kind universe; immutable scalar and aggregate content; whole-value matching; dictionary key identity; recursive readability; and hash congruence. It abstracts over concrete storage, float encoding, source grammar, printing, pervasion, and the operations that construct or consume values. 
+> This model is normative for the closed set of value kinds, immutable scalar and aggregate content, whole-value matching, dictionary key identity, recursive readability, and hash congruence. It abstracts over concrete storage, float encoding, source grammar, printing, pervasion, and the operations that construct or consume values. 
 
 `Value`.
 
@@ -184,7 +185,7 @@ locals   :=  "|" name+ "|"           # names: distinct unqualified symbols
 
 ---
 
-> The value-kind universe is closed: every value has one of these nine kinds.
+> The set of value kinds is closed: every value has one of these nine kinds.
 
 **value-type** *value* = **int-type** ∨ **value-type** *value* = **float-type** ∨ **value-type** *value* = **char-type** ∨ **value-type** *value* = **symbol-type** ∨ **value-type** *value* = **list-type** ∨ **value-type** *value* = **dict-type** ∨ **value-type** *value* = **task-type** ∨ **value-type** *value* = **port-type** ∨ **value-type** *value* = **address-type**.
 
@@ -196,7 +197,7 @@ locals   :=  "|" name+ "|"           # names: distinct unqualified symbols
 
 ##### Domains
 
-> Scalar payloads and aggregate contents determine value identity within their respective kinds. Numeric magnitude separately determines mathematical matching across int and float, so distinct float payloads such as positive and negative zero may still match. A list's contents are finite and ordered. A dictionary maps keys to values, and whole-value matching is its key identity. The model says nothing of how many entries a dictionary holds or in what order. 
+> Scalar payloads and aggregate contents determine value identity within their respective kinds. Numeric magnitude separately determines mathematical matching across int and float, so distinct float payloads such as positive and negative zero may still match. A list's contents are finite and ordered. A dictionary maps keys to values, and two keys are the same key exactly when they match as whole values. The model says nothing of how many entries a dictionary holds or in what order. 
 
 `NumericMagnitude`.
 
@@ -417,9 +418,10 @@ produces a scalar boolean or boolean mask (see Pervasion). For example,
 
 - `cmp` is a three-way total ordering (−1/0/1) on numbers, chars (by
   codepoint), and lists, which order lexicographically by their elements' `cmp`
-  and then by length; strings are lists of chars. Anything else, including
-  cross-kind pairs, is a `` `type `` error, but two lists compare only through
-  their first unequal element pair. `grade` orders by this ordering.
+  and then by length; strings are lists of chars. Any other operands,
+  including a pair of different kinds, raise a `` `type `` error. However, two
+  lists compare only through their first unequal element pair, so the elements
+  after that pair are never compared. `grade` orders by this ordering.
 - A dictionary has no entry order. Every enumeration of one dictionary value
   (`dict.keys`, `dict.vals`, `dict.pairs`, `each`, printing) visits its
   entries in the same unspecified order, so its keys and values correspond by
@@ -447,7 +449,7 @@ Reflection operations inspect binding metadata through separate mechanisms.
 
 ### Resolution
 
-Every word is resolved when it is reached, in the scope that occurrence was
+Every word is resolved when it is reached, in the namespace that occurrence was
 written in (see [Where a word resolves](#where-a-word-resolves)), against the current definitions and module
 registrations. This holds alike for top-level source, for definition bodies,
 and for every quotation applied at run time, by `apply`, a combinator,
@@ -473,21 +475,21 @@ any lookup before then.
 
 A body running when a word it calls is replaced may run the old definition for
 earlier calls and the new one for later ones. There is no historical view: a
-unit, a task, and an `@attempt` see the definitions current as each word is
-reached. Explicit operations on names — `execute`, `doc`, `effect`, and
-`see` — resolve the supplied symbol in its own scope against the current
+unit, a task, and an `@attempt` each use the definitions that are current when
+each word is reached. Explicit operations on names — `execute`, `doc`, `effect`, and
+`see` — resolve the supplied symbol in its own namespace against the current
 definitions each time they run. 
 
 A word written in a module resolves in the module as registered when the word
 is reached, as a qualified name does. Re-registering a module therefore reaches
 code of the module that is already running and quotations that escaped it, and
-a word the new registration no longer defines resolves in core or is
-`` `undefined-word `` where it is reached.
+a word that the new registration no longer defines resolves in core, or
+raises `` `undefined-word `` where it is reached.
 
 A reader-produced aggregate may separately retain **source spans**, which
 record where the aggregate and its reader-built descendants were read. Spans
-support diagnostics and reflection; they are not an AST, a captured
-environment, or a quotation-wide resolution scope. Runtime aggregate
+support diagnostics and reflection. They are not an AST, a captured
+environment, or a resolution namespace for a whole quotation. Runtime aggregate
 reconstruction does not acquire spans. Resolution context, spans, and
 provenance are semantic metadata on stored occurrences and aggregates, but
 none is part of value identity.
@@ -502,7 +504,7 @@ running. `raise` initiates that propagation from an error value, and `fail` is
 sugar for raising an error whose kind is `` `user `` and whose message is the
 supplied string.
 
-Failure is observed as data only outside an explicit boundary: `@attempt`, or
+A program receives a failure as data only outside an explicit boundary: `@attempt`, or
 the concurrent `@spawn`/`task.await` path, returns `{ok (values)}` after
 success or `{err error}` after failure. Each envelope is an ordinary dictionary
 and is the boundary's only result value. The REPL is the implicit top-level
@@ -515,7 +517,7 @@ represented by an absent field, never by a nil value. Runtime-assembled code
 has no source position by construction, and no host exception or host stack
 frame is exposed as ECL error data.
 
-An error built from a failure records where it happened. `'data` carries
+An error built from a failure records where it happened. `'data` contains
 `'source`, `'line`, and `'col` for the failure's position, and `'sites`, a
 list parallel to `'trace` giving each entry's call site as a dictionary of
 the same three fields, empty where no position is known. A word whose body
@@ -533,7 +535,7 @@ has.
 
 ##### Rules
 
-> ECL errors are ordinary values with the dictionary kind. An error has a required symbol at `'kind`; when present, `'msg` is a string, `'word` is a symbol, `'trace` is a list of symbols, and `'data` is a dictionary. Other diagnostic and kind-specific fields are permitted. The predicates here classify immutable values independently of execution state.
+> ECL errors are ordinary values with the dictionary kind. An error has a required symbol at `'kind`. The other schema fields are optional, and each has a fixed type when it is present: `'msg` is a string, `'word` is a symbol, `'trace` is a list of symbols, and `'data` is a dictionary. Other diagnostic and kind-specific fields are permitted. The predicates here classify immutable values independently of execution state.
 
 **error-value?** *value*: `Value` ⇒ `Bool`.
 
@@ -611,7 +613,7 @@ has.
 
 ##### Rules
 
-> The core error-kind taxonomy is closed. Every other symbol remains available as a user-defined error kind; being outside this predicate does not make a symbol invalid in an error's `'kind` field.
+> The core error-kind taxonomy is closed. Every other symbol remains available as a user-defined error kind, so a symbol that this predicate rejects is still valid in an error's `'kind` field.
 
 **core-error-kind?** *value*: `Value` ⇒ `Bool`.
 
@@ -655,7 +657,7 @@ has.
 
 ##### Rules
 
-> Results are ordinary values with the dictionary kind. A successful result has exactly one `'ok` entry carrying the ordered values left on the successful unit stack. A failed result has exactly one `'err` entry carrying an error value. No value is both forms.
+> Results are ordinary values with the dictionary kind. A successful result has exactly one `'ok` entry, which contains the ordered values left on the successful unit's stack. A failed result has exactly one `'err` entry, which contains an error value. No value has both forms.
 
 **result-value?** *value*: `Value` ⇒ `Bool`.
 
@@ -711,7 +713,7 @@ has.
 
 ##### Rules
 
-> Cancellation and timeout errors are classified by their required `'kind` field. They retain the ordinary error schema, including any optional or kind-specific diagnostic fields. Their result forms are ordinary failed result envelopes. A timeout result is an observation only; it is not the target task's terminal result.
+> Cancellation and timeout errors are classified by their required `'kind` field. They retain the ordinary error schema, including any optional or kind-specific diagnostic fields. Their result forms are ordinary failed result envelopes. A timeout result reports only that a wait ended, and it is not the target task's terminal result.
 
 **cancelled-error?** *value*: `Value` ⇒ `Bool`.
 
@@ -758,7 +760,7 @@ surviving execution state at the point of failure.
 
 ##### Action
 
-> This model is normative for the lifecycle of a general ECL unit: successful completion with an ordered result stack, failure with an error, and the strict nesting of units opened inside another.  It deliberately abstracts over evaluation steps, name resolution, concrete values and error dictionaries, environment writes, I/O, randomness, and all other non-stack effects. The surrounding language specification governs those subjects and requires that unit failure does not roll back effects already performed. The model also omits the code a unit runs, the stack it begins on, launch and observation policy, task identity, task trees, scheduling, awaiting, deadlines, cancellation causes, and reclamation. In particular, cancellation reaches this model only as an evaluator-supplied failure error, while a waiting operation's timeout does not alter the target unit.  `@attempt` begins a unit, waits synchronously for one terminal transition, and reifies that outcome. `@spawn` begins the same kind of unit and returns a task capability immediately; `task.await` later reifies the attached unit's terminal outcome through the same mapping. The two therefore agree on result envelope and failure mapping. They differ in ownership: `@spawn` creates a task, which owns the tasks spawned inside it, while `@attempt` is a stack transaction that owns nothing, so tasks spawned inside it belong to the enclosing task or the session root. Task lifetime, ownership, and waiting behavior are governed by the concurrency model.  `Begin unit` starts a unit with no parent. Submissions and unit constructors differ in how they expose the eventual outcome; those policies do not change unit execution semantics. A unit that running code opens inside another unit, such as `@attempt`, `@load`, and module construction, begins through `Begin nested unit`.
+> This model is normative for the lifecycle of a general ECL unit: successful completion with an ordered result stack, failure with an error, and the strict nesting of units opened inside another.  It deliberately abstracts over evaluation steps, name resolution, concrete values and error dictionaries, environment writes, I/O, randomness, and all other non-stack effects. The surrounding language specification governs those subjects and requires that unit failure does not roll back effects already performed. The model also omits the code a unit runs, the stack it begins on, launch and observation policy, task identity, task trees, scheduling, awaiting, deadlines, cancellation causes, and reclamation. In particular, cancellation reaches this model only as an evaluator-supplied failure error, while a waiting operation's timeout does not alter the target unit.  `@attempt` begins a unit, waits synchronously for one terminal transition, and reifies that outcome. `@spawn` begins the same kind of unit and returns a task capability immediately; `task.await` later reifies the attached unit's terminal outcome through the same mapping. The two therefore agree on result envelope and failure mapping. They differ in ownership: `@spawn` creates a task, which owns the tasks spawned inside it, while `@attempt` is a stack transaction that owns nothing, so tasks spawned inside it belong to the enclosing task or the session root. Task lifetime, ownership, and waiting behavior are governed by the concurrency model.  `Begin unit` starts a unit with no parent. Submissions and unit constructors differ in how they expose the eventual outcome, but those policies do not change how a unit executes. A unit that running code opens inside another unit, such as `@attempt`, `@load`, and module construction, begins through `Begin nested unit`.
 
 **`Units`** ↝ Begin unit.
 
@@ -788,7 +790,7 @@ surviving execution state at the point of failure.
 
 {**`Units`**} **unit-error** *unit*: `Unit`, **unit-failed?** *unit* ⇒ `Value`.
 
-> Nesting is fixed when a unit begins. A unit without a parent is a submission's or a task's; its failure is observed by the Session or through `task.await`, never by another unit.
+> Nesting is fixed when a unit begins. A unit without a parent belongs to a submission or to a task. Its failure is reported to the Session or returned through `task.await`, and it is never reported to another unit.
 
 {**`Nesting`**} **unit-nested?** *unit*: `Unit` ⇒ `Bool`.
 
@@ -808,7 +810,7 @@ surviving execution state at the point of failure.
 
 **unit-succeeded?** *unit* → **value-type** (**unit-stack** *unit*) = **list-type**.
 
-> A failed unit carries an error value and exposes no stack.
+> A failed unit holds an error value and exposes no stack.
 
 **unit-failed?** *unit* → **error-value?** (**unit-error** *unit*).
 
@@ -832,7 +834,7 @@ initially ∀ *candidate*: `Unit` · ¬**unit-active?** *candidate* ∧ ¬**unit
 
 ##### Action
 
-> `Complete unit successfully` accepts the result produced by the omitted evaluator, makes the active unit terminal, and retains that result as the unit's result stack. The evaluator supplies the result; it is not chosen by the ECL operation that launched the unit.
+> `Complete unit successfully` accepts the result produced by the omitted evaluator, makes the active unit terminal, and retains that result as the unit's result stack. The evaluator supplies the result, and the ECL operation that launched the unit does not choose it.
 
 **`Units`** ↝ Complete unit successfully *unit*: `Unit`, *result*: `Value`, **unit-active?** *unit*, **value-type** *result* = **list-type**, (∀ *child*: `Unit`, **unit-nested?** *child*, **unit-parent** *child* = *unit* · ¬**unit-active?** *child*), (∀ *child*: `Unit`, **unit-nested?** *child*, **unit-parent** *child* = *unit*, **unit-failed?** *child* · **unit-reifying?** *child* ∧ ¬**cancelled-error?** (**unit-error** *child*)).
 
@@ -854,7 +856,7 @@ initially ∀ *candidate*: `Unit` · ¬**unit-active?** *candidate* ∧ ¬**unit
 
 ##### Action
 
-> `Complete unit with failure` accepts the error produced by the evaluator or by a facility such as concurrency cancellation. Errors are ordinary ECL values satisfying the imported `error-value?` schema. Completion makes the active unit terminal and records the error value. The evaluator's partial stack is neither retained nor exposed. Every error kind follows this same unit transition; causes and concrete error data are outside the model.
+> `Complete unit with failure` accepts the error produced by the evaluator or by a facility such as concurrency cancellation. Errors are ordinary ECL values satisfying the imported `error-value?` schema. Completion makes the active unit terminal and records the error value. The evaluator's partial stack is neither retained nor exposed. Every error kind follows this same unit transition. Causes and concrete error data are outside the model.
 
 **`Units`** ↝ Complete unit with failure *unit*: `Unit`, *error*: `Value`, **unit-active?** *unit*, **error-value?** *error*, (∀ *child*: `Unit`, **unit-nested?** *child*, **unit-parent** *child* = *unit* · ¬**unit-active?** *child*).
 
@@ -876,7 +878,7 @@ initially ∀ *candidate*: `Unit` · ¬**unit-active?** *candidate* ∧ ¬**unit
 
 ##### Action
 
-> `Begin nested unit` opens a unit inside an active parent unit. Units nest strictly: a parent cannot become terminal while a unit nested in it is active. A reifying nested unit, as `@attempt` opens, turns its failure into data its parent continues with. Any other nested failure propagates, so its parent cannot succeed. Cancellation is never reified: a nested unit failed by a cancellation error prevents its parent's success whatever boundary opened it, so cancellation fails every unit of the cancelled task or root from the innermost out.
+> `Begin nested unit` opens a unit inside an active parent unit. Units nest strictly: a parent cannot become terminal while a unit nested in it is active. A reifying nested unit, such as the one that `@attempt` opens, turns its failure into data that its parent continues with. Any other nested failure propagates, so its parent cannot succeed. Cancellation is never reified: a nested unit that failed with a cancellation error prevents its parent's success, whichever boundary opened it. As a result, cancellation fails every unit of the cancelled task or root unit, from the innermost unit outward.
 
 **`Units`**, **`Nesting`** ↝ Begin nested unit *parent*: `Unit`, **unit-active?** *parent*.
 
@@ -972,9 +974,9 @@ the restored state. On 0, `pre` runs from the restored state, the recursive
 descent begins from `pre`'s resulting stack, and `post` runs after that descent
 returns. Consequently the four applications share ambient stack state
 intentionally; none has an isolated quotation contract. Fewer than four
-operands is `` `underflow ``, a non-quotation parameter is `` `type ``, and a
-missing or non-boolean predicate result follows the ordinary guard ``
-`underflow ``/`` `type `` behavior.
+operands raise `` `underflow ``, a parameter that is not a quotation raises
+`` `type ``, and a missing or non-boolean predicate result follows the
+ordinary guard behavior, raising `` `underflow `` or `` `type ``.
 
 #### The `@` spelling convention
 
@@ -994,11 +996,11 @@ execution context rather than consumed from the operand stack. `*file*` returns
 the source name attached to its currently executing reader-authored occurrence;
 a definition therefore keeps reporting the file that authored its body when
 another file calls it. Runtime-assembled code has no source provenance, so
-`*file*` is `` `domain `` there rather than falling back to its caller.
+`*file*` raises `` `domain `` there rather than falling back to its caller.
 `*module*` returns the name of the module whose code is running, the name
 `@defm` published it under even when the call came through an import, including
-a construction body that has not yet published; at the root there is no module
-and it is `` `domain ``. The stars are ordinary word characters with no reader
+a construction body that has not yet published. At the root there is no
+module, so `*module*` raises `` `domain ``. The stars are ordinary word characters with no reader
 meaning, and the convention applies to shipped vocabulary without reserving the
 spelling from user definitions.
 
@@ -1008,15 +1010,15 @@ A unit started by `@attempt`, `@spawn`, `@defm`, or `@load` begins on an empty
 stack, and one started by `@give` begins on the ports it was given, in list
 order. 
 
-## Bindings and scope
+## Bindings and namespaces
 
-### Scopes and names
+### Namespaces and names
 
-Definitions live in *scopes*, each a place definitions are current in. There
+Definitions live in *namespaces*, each a place definitions are current in. There
 are three kinds:
 
 ```text
-core           frozen; primitives and the prelude
+core           sealed; primitives and the prelude
 session        → core
 module         → core; one per module name, holding its current registration
 ```
@@ -1027,10 +1029,11 @@ core if it's not found. If resolution fails it produces an `` `undefined-word ``
 error (see Core evaluation). Names are introduced and replaced, never
 removed. 
 
-Session-authored code may therefore shadow core definitions. A module
-sees the public and private bindings of its current registration followed by
-core and never sees the invoking session. Core and prelude definitions resolve in core. There are no
-other scopes.
+Session-authored code may therefore shadow core definitions. A word written
+in a module resolves against the public and private bindings of the module's
+current registration, then against core, and never against the invoking
+session. Core and prelude definitions resolve in core. There are no
+other namespaces.
 
 `core` is a reserved qualifier. A qualified word whose
 module segment is `core` resolves its binding segment in core alone,
@@ -1049,39 +1052,40 @@ core word.
 
 Standard-library module names are reserved too. Only the standard library
 registers them, so a qualified name under one means the embedded module in
-every scope, whether or not it has loaded; an implementation may load it on
-first use. `@defm` with a standard-library module name is `` `domain ``. A
+every namespace, whether or not it has loaded; an implementation may load it on
+first use. `@defm` with a standard-library module name raises
+`` `domain ``. A
 dotted name below one, such as `dict.extra`, is an ordinary module name.
 
-Every activation has a **current scope**. A word belonging to a module runs with
-that module as its current scope; every other word, whether a session
-definition, a core primitive, or a prelude word, runs in its caller's scope.
-Outside any module word the current scope is the session, or the module under
-construction in a module's construction body. The current scope decides where
-definition words write, what `*module*` reports, and the scope a symbol built at
+Every activation has a **current namespace**. A word belonging to a module runs with
+that module as its current namespace; every other word, whether a session
+definition, a core primitive, or a prelude word, runs in its caller's namespace.
+Outside any module word the current namespace is the session, or the module under
+construction in a module's construction body. The current namespace decides where
+definition words write, what `*module*` reports, and the namespace a symbol built at
 run time links to. A core word such as `*module*` written in an escaped
-quotation runs in its caller's scope, so it reports the caller's module, or is
-`` `domain `` when the current scope is the session.
+quotation runs in its caller's namespace, so it reports the caller's module, or
+raises `` `domain `` when the current namespace is the session.
 
 ### Where a word resolves
 
-Every word occurrence resolves first in the scope it was written in, and if
-there's no binding in that scope, then in core.
+Every word occurrence resolves first in the namespace it was written in, and if
+there's no binding in that namespace, then in core.
 
-An occurrence gets its scope in one of three ways:
+An occurrence gets its namespace in one of three ways:
 
-- The reader gives a word the scope its source is read into: the session, or
+- The reader gives a word the namespace its source is read into: the session, or
   core for the prelude.
-- `@defm` gives every word of a module body the module as its scope (see
+- `@defm` gives every word of a module body the module as its namespace (see
   [Construction and definitions](#construction-and-definitions)).
 - A symbol built at run time by `qualify`, `symbol`, `intern`, or native code
-  takes the current scope of the activation that built it, so a quotation
+  takes the current namespace of the activation that built it, so a quotation
   assembled from strings resolves where it was assembled, not where it is
   later called. 
 
-Individual words link to their own scopes; thus a quotation could consist of
+Individual words link to their own namespaces; thus a quotation could consist of
 words which resolve in different contexts. ECL therefore has syntactic closure
-without value capture: a word keeps the scope it was written in, while a
+without value capture: a word keeps the namespace it was written in, while a
 quotation value captures no bindings and no ordinary values.
 
 Two consequences follow:
@@ -1096,15 +1100,15 @@ but the shadow will only apply within the session.
   1 wrap                                  
 [1] # wrap is defined as (() cons)
   (pop pop 42) `cons def 1 wrap          
-[1] # `cons` has been shadowed in session scope, 
+[1] # `cons` has been shadowed in session namespace, 
     # but wrap was defined in the core and thus retains its semantics
   (pop pop 42) `cons def 1 [] cons
 42 # inside the session, `cons` has a new sense
   (pop pop 42) `cons def (() cons) `wrap def 1 wrap    
-42 # other words defined in the session scope also pick up the new sense
+42 # other words defined in the session namespace also pick up the new sense
 ```
 
-#### Code passed between scopes resolves where it was written 
+#### Code passed between namespaces resolves where it was written 
 
 Any word which takes a quotation can execute the quotation *without* changing
 that quotation's semantics, even if the word and the quotation were defined in
@@ -1136,8 +1140,8 @@ The annotation is ordinary quotation data and is recognized only when it
 contains a top-level word `--` or `:`. Nested markers and the quoted symbols ``
 `-- ``/`` `: `` are inert. A recognized annotation is validated as a whole
 before the binding publishes: at most one marker of each kind, `--` before `:`,
-and one string after `:`. A malformed recognized annotation is a `` `domain ``
-error. 
+and one string after `:`. A malformed recognized annotation raises a
+`` `domain `` error. 
 
 Annotations are optional everywhere. Module `def`/`defp` accept the same four
 forms as top-level `def`: no annotation, effect only, documentation only, or
@@ -1183,8 +1187,8 @@ first element:
 The words `--`, `:`, and `...` are reserved against binding: they remain
 legal symbol values and can be built into annotations at runtime, but cannot be
 introduced as definitions, values, locals, module names, imports, exports, or
-native entries. Binding attempts are `` `domain ``; use as a local name is a
-parse error. Longer names containing the same punctuation remain legal.
+native entries. An attempt to bind one raises `` `domain ``, and using one
+as a local name is a parse error. Longer names containing the same punctuation remain legal.
 
 ## Pervasion and conformability
 
@@ -1224,11 +1228,11 @@ into those keys.
   promotion to float or bignum. Scalar and array arithmetic behave identically.
 - `/` is float division. `div` is checked integer division, floored toward
   negative infinity; `mod` is its remainder and takes the sign of the divisor,
-  so `x y div y * x y mod +` is `x`. Division by zero is `` `domain ``.
+  so `x y div y * x y mod +` is `x`. Division by zero raises `` `domain ``.
 - Float arithmetic follows IEEE 754, so a finite computation may produce
   `inf` or `-inf`: overflow (`1e308 10 *`), poles (`0 log` is `-inf`), and
   division of a nonzero number by zero (`1 0 /` is `inf`, `1 -0.0 /` is
-  `-inf`). Any operation whose IEEE result would be NaN is `` `domain `` (e.g.
+  `-inf`). Any operation whose IEEE result would be NaN raises `` `domain `` (e.g.
   `-1 log`, `0 0 /`, `inf -inf +`). NaN therefore never occurs in the
   language.
 - `floor`, `ceil`, and `round` return int64 (`` `overflow `` when the result
@@ -1238,14 +1242,14 @@ into those keys.
   numeric everywhere (see Equality).
 - The bitwise words `band`, `bor`, `bxor`, `bnot`, `bsl`, and `bsr` read an int
   as its 64-bit two's-complement pattern; they are otherwise int-only, so a
-  float is `` `type `` rather than a coercion. They never overflow — `bsl`
+  float raises `` `type `` rather than being coerced. They never overflow — `bsl`
   truncates bits off the top where `*` would raise. Their `count` operand is the one place they can fail on a value: a shift
-  outside `0..63` is `` `domain ``. They pervade and align dicts like every
+  outside `0..63` raises `` `domain ``. They pervade and align dicts like every
   other pervasive word.
 - The wrapping words `+%`, `-%`, and `*%` are the integer sum, difference, and
   product modulo 2^64 in two's complement: where `+`, `-`, and `*` raise
   `` `overflow ``, they wrap. They are
-  int-only like the bitwise words (a float is `` `type ``), and with
+  int-only like the bitwise words (a float raises `` `type ``), and with
   `band` they give arithmetic modulo any power of two up to 2^64.
 
 ## Randomness
@@ -1271,22 +1275,23 @@ so composed and decomposed `"café"` have lengths 4 and 5.
 ### Conversions
 
 Conversion between kinds is explicit. `chars` yields a value's text content as
-a string. Bytes that are not valid UTF-8 are `` `domain `` with `` `reason
-`invalid-utf8 ``. `bytes` is the inverse: it encodes a string as UTF-8 and
+a string. For bytes that are not valid UTF-8, `chars` raises `` `domain ``
+with `` `reason `invalid-utf8 ``. `bytes` is the inverse: it encodes a string as UTF-8 and
 returns a byte list unchanged. `int` accepts an int, a string in the
 integer-literal grammar, or a char, whose codepoint it returns. `float` accepts
 a float, an int, or a string in the numeric-literal grammar. `char` accepts a
 char or a string, returned unchanged, an int in the Unicode scalar range, or a
-list of such ints and chars. A string outside the literal grammar is `` `parse
-``; an int outside the scalar range is `` `domain ``; every other operand kind
-is `` `type ``. `str` remains the readable representation and `parse` remains
+list of such ints and chars. A string outside the literal grammar raises
+`` `parse ``, an int outside the scalar range raises `` `domain ``, and every
+other operand kind raises `` `type ``. `str` remains the readable representation and `parse` remains
 the reader; neither is a conversion.
 
 Symbol conversion is split so that programs cannot grow the interned name space
 by accident. `symbol` accepts a symbol unchanged and converts a string only
 when that spelling is already interned, failing `` `domain `` otherwise.
 `intern` accepts the same operands and creates the symbol when the spelling is
-new. Both reject a string that is not a valid symbol spelling as `` `domain ``.
+new. Both raise `` `domain `` for a string that is not a valid symbol
+spelling.
 The interned name space grows only through reading source, `parse`, `intern`,
 and the module loaders; words that materialize values from external data
 produce strings, never symbols. A symbol built from a string is the same value
@@ -1301,17 +1306,17 @@ registrations. Modules are not values.
 ### Operations
 
 - `@defm` has the signature ``( annotation? body `module-name -- )``. It
-  validates the name before evaluating anything: a non-symbol is `` `type ``; a
-  name that is not a valid module path, the reserved name `core`, or a
-  standard-library module name is `` `domain ``, and in each case the body
-  never runs. With a valid name it runs the body in a fresh, isolated
-  environment, freezes the resulting image (its environment and its
-  definitions), and publishes that image as the registration's new generation.
-  A body that leaves one or more values on its stack is `` `domain `` at
-  completion and publishes nothing. A body failure publishes nothing.
+  validates the name before evaluating anything. A name that is not a symbol
+  raises `` `type ``. A name that is not a valid module path, the reserved
+  name `core`, or a standard-library module name raises `` `domain ``. In
+  each of these cases the body never runs. With a valid name, `@defm` runs the
+  body in a fresh, isolated environment, seals the resulting image (its
+  environment and its definitions), and publishes that image as the
+  registration's new generation. A body that leaves one or more values on its
+  stack raises `` `domain `` at completion and publishes nothing. A body failure publishes nothing.
 - Module annotation never has a stack effect, only a docstring. `` `m
-  module-doc `` returns the current generation's documentation---a module
-  without documentation, or `` `core ``, is `` `domain ``.
+  module-doc `` returns the current generation's documentation. For a module
+  without documentation, or for `` `core ``, it raises `` `domain ``.
 
 **Imports:** ECL_VALUES
 
@@ -1335,7 +1340,7 @@ registrations. Modules are not values.
 
 ##### Action
 
-> This model is normative for registry names, generations, and publication, including the construction of the images they publish; abstract definitions and visibility; and call contexts. Modules are pure code: a registration carries no operand stack and no state of its own, and a generation is nothing but an image published under a name.  It deliberately abstracts over source spelling and name validation. It also abstracts over construction-body evaluation (including the refusal of a body that leaves values on its stack), concrete and nested values, error construction and propagation, task and unit ownership, scheduling and fairness, and storage reclamation. The surrounding language specification governs those subjects. Begin and complete actions expose semantic concurrency boundaries; they are not ECL words. Contexts grant formal write authority and do not denote runtime values or additional language state. An `InvocationContext` is either the top-level evaluator or identifies the exact active call performing a registry mutation.  A call selects a registry name's current image and a binding in it in one atomic action, when the call begins, so code written before a replacement reaches the replacement at its next call. The word a call begins from denotes a module name and a binding name, fixed where it was written. A word written in that module may select any of its bindings; any other word selects only a public one. Explicit lookup performs the same fresh selection each time it runs.
+> This model is normative for three subjects. The first is registry names, generations, and publication, including the construction of the images that they publish. The second is abstract definitions and their visibility. The third is call contexts. Modules are pure code. A registration holds no operand stack and no state of its own, and a generation is only an image published under a name.  It deliberately abstracts over source spelling and name validation. It also abstracts over construction-body evaluation (including the refusal of a body that leaves values on its stack), concrete and nested values, error construction and propagation, task and unit ownership, scheduling and fairness, and storage reclamation. The surrounding language specification governs those subjects. The begin and complete actions mark the points at which concurrent operations can interleave, and they are not ECL words. Contexts grant formal write authority, and they do not denote runtime values or additional language state. An `InvocationContext` is either the top-level evaluator or the exact active call that performs a registry mutation.  A call selects a registry name's current image and a binding in it in one atomic action, when the call begins, so code written before a replacement reaches the replacement at its next call. The word a call begins from denotes a module name and a binding name, fixed where it was written. A word written in that module may select any of the module's bindings, and any other word may select only a public binding. Explicit lookup performs the same fresh selection each time it runs.
 
 **`Calls`** ↝ Begin call *word*: `Word`.
 
@@ -1349,7 +1354,7 @@ registrations. Modules are not values.
 
 ##### Domains
 
-> The model has one kind of module object: an immutable image, published under one module name as one generation. An image exists only as a published generation: no program can hold one any other way. Reload publishes a new image under the same name, and the image it replaces is retired: published, and no longer what its name maps to. No action removes a registration, and no retired image becomes current again, because a registration always publishes a fresh image.  Definitions are immutable background relations. Each definition belongs to one image and binding name, binding names are unique within an image, and visibility controls which calls may select it. The model begins with no published images, occupied names, or calls. Domain atoms are possibilities rather than initially existing language values.  No call begins in a retired image: a word retains the name of the module it was written in, never an image.
+> The model has one kind of module object: an immutable image, published under one module name as one generation. An image exists only as a published generation, and no program can hold an image any other way. Reload publishes a new image under the same name, and the image that it replaces becomes superseded: the image is still published, but its name no longer maps to it. No action removes a registration, and no superseded image becomes current again, because a registration always publishes a fresh image.  Definitions are immutable background relations. Each definition belongs to one image and one binding name. Binding names are unique within an image, and a definition's visibility controls which calls may select it. The model begins with no published images, occupied names, or calls. Domain atoms are possibilities rather than initially existing language values.  No call begins in a superseded image, because a word holds the name of the module it was written in, and never an image.
 
 `Call`.
 
@@ -1428,7 +1433,7 @@ initially ∃ *invoker*: `InvocationContext` · ¬**call-invocation?** *invoker*
 
 ##### Action
 
-> `Register` is `@defm`'s publication: it constructs a fresh image and publishes it in one step, because no program can observe an image between the two. It is an ordered upsert. Publishing under a missing module name creates the registration; publishing under an existing module name retires that name's current image. Nothing else carries over. The supplied invocation context is the top-level evaluator or the exact call performing the mutation.
+> `Register` is the publication that `@defm` performs. It constructs a fresh image and publishes it in one step, because no program can access an image between construction and publication. It is an ordered upsert. Publishing under a module name that has no registration creates the registration, and publishing under an existing module name supersedes that name's current image. The new image keeps nothing else from the old one. The supplied invocation context is the top-level evaluator or the exact call that performs the mutation.
 
 **`Registry`** ↝ Register *invoker*: `InvocationContext`, *image*: `Image`, *module-name*: `RegistryName`, ¬**image-published?** *image*.
 
@@ -1440,7 +1445,7 @@ initially ∃ *invoker*: `InvocationContext` · ¬**call-invocation?** *invoker*
 
 ##### Action
 
-> `Complete call` ends the call after its invocation has completed. Calls are split into begin and complete actions only to express publication concurrency; the prose-level invocation remains one language operation.
+> `Complete call` ends the call after its invocation has completed. Calls are split into begin and complete actions only to express publications that run concurrently with a call. In the language, the invocation remains one operation.
 
 **`Calls`** ↝ Complete call *completed*: `Call`, **call-active?** *completed*.
 
@@ -1453,15 +1458,15 @@ initially ∃ *invoker*: `InvocationContext` · ¬**call-invocation?** *invoker*
 ### Construction and definitions
 
 Inside a module body, `def` and `set` create public bindings, and `defp` and
-`setp` create private ones. Module bindings carry the same optional annotations
+`setp` create private ones. Module bindings accept the same optional annotations
 as top-level ones, so a module word may be unannotated, documentation-only,
 effect-only, or both.
 
 Executing a module body constructs a fresh image. `@defm` creates the image,
-and gives every word in the body the module as its scope. This is how new,
-bounded scopes are created, without introducing lexical scoping. Instead, each
-module scope has a simple, two-part resolution path: module words are looked up
-first in the module scope, and then in core.
+and gives every word in the body the module as its namespace. This is how new,
+bounded namespaces are created, without introducing lexical scoping. Instead, each
+module namespace has a simple, two-part resolution path: module words are looked up
+first in the module namespace, and then in core.
 
 Module namespaces don't nest. A module body may define another module
 with `@defm`, but that registration creates an independent module with its
@@ -1492,24 +1497,26 @@ body has staged is not yet registered, so the body cannot call it.
 publishes those attributes under the same names in the current environment.
 
 `import` validates the spelling of every operand before publishing the first
-name: a malformed operand is `` `type `` and a malformed name is `` `domain ``.
+name: a malformed operand raises `` `type ``, and a malformed name raises
+`` `domain ``.
 It does not load the module and does not check the attributes. Both happen when
-an imported word is reached, where a missing or private attribute is
+an imported word is reached, and a missing or private attribute then raises
 `` `undefined-word ``.
 
 Imports behave like a simple alias (as opposed to capturing or republishing the
-actual contents of the aliased word). This makes import cycles possible; an
-imported word whose aliases never reach a definition is a `` `domain `` error
-where it is reached. Because an import is only an alias for the qualified word,
+actual contents of the aliased word). This makes import cycles possible. An
+imported word whose aliases never reach a definition raises a `` `domain ``
+error where it is reached. Because an import is only an alias for the qualified word,
 there's no loading-order dependency between modules, and modules may import
 from each other.
 
 A qualified name looks like `module-name "." word`, where `word` can't contain
 any dots but `module-name` can. Core words aren't in their own module, but the
-synthetic module-name `core` allows qualified access to that scope. This allows
-reference to any core word that's been shadowed in the current scope. 
+synthetic module-name `core` allows qualified access to that namespace. This allows
+reference to any core word that's been shadowed in the current namespace. 
 
-`qualify` is the way to dynamically construct qualified names at runtime. It canstructs a symbol from any module name symbol (including `core`) and a binding symbol.  
+`qualify` is the word that constructs qualified names at run time. It builds a
+symbol from any module-name symbol (including `core`) and a binding symbol.
 
 Qualified names can be resolved and executed with `execute`.
 
@@ -1517,7 +1524,7 @@ Qualified names can be resolved and executed with `execute`.
 
 Tests are a distinct module-owned namespace. ``annotation? (body) `name test``
 accepts the same optional effect and documentation forms as `def`. Being
-defined inside a module, tests can invoke both private public words, but
+defined inside a module, tests can invoke both private and public words, but
 they're only exposed under `ecl test`.
 
 Test discovery and execution form a closed Session mode. There are two words
@@ -1546,11 +1553,11 @@ if `ecl test` is called without a `--runner` argument.
 
 ##### Domains
 
-> This model is normative for structured task identity, attachment to the general unit lifecycle, task ownership, cached terminal results, observation by `task.await`, deadline expiry, cancellation, the requirement that a task quiesce the tasks it owns before its attached unit becomes terminal, and the lifecycle of the messages a task's mailbox holds.  It abstracts over evaluator steps, scheduling policy, elapsed time, I/O interleaving, handle storage and lexical scope, and the selection algorithms used by `task.await-any`, sequential awaits, and `@each`. The surrounding language specification governs those operations. A conforming scheduler may run runnable tasks serially; the model promises lifetime and result semantics, without promising simultaneous progress or fairness. Task capabilities are immutable ECL values and may be shared. The mutable evaluation state of each task remains confined to its attached unit.  Task scopes exist at two places: the session root and each spawned task. A spawn is owned by the task whose attached unit is executing it, or by the session root when no task is executing. Nested units, such as `@attempt`, `@load`, and module construction, are stack transactions and never owners: a task spawned inside one belongs to the enclosing scope and is unaffected by that unit's success or failure. The session root closes only at `exit` or session end, which this model leaves outside its actions.  A created task permanently refers to one attached unit and is owned either by the session root or by one other task. Its capability is an ECL value of the task kind. No two task identities attach to the same unit or expose the same capability value. `task-owner` is meaningful only for a task that is not root-owned; every proposition that reads it is guarded accordingly.
+> This model is normative for structured task identity, attachment to the general unit lifecycle, task ownership, cached terminal results, observation by `task.await`, deadline expiry, cancellation, the requirement that a task quiesce the tasks it owns before its attached unit becomes terminal, and the lifecycle of the messages a task's mailbox holds.  It abstracts over evaluator steps, scheduling policy, elapsed time, I/O interleaving, handle storage and lexical scope, and the selection algorithms used by `task.await-any`, sequential awaits, and `@each`. The surrounding language specification governs those operations. A conforming scheduler may run runnable tasks serially, because the model promises lifetime and result semantics but promises neither simultaneous progress nor fairness. Task capabilities are immutable ECL values and may be shared. The mutable evaluation state of each task remains confined to its attached unit.  Task scopes exist at two places: the session root and each spawned task. A spawn is owned by the task whose attached unit is executing it, or by the session root when no task is executing. Nested units, such as `@attempt`, `@load`, and module construction, are stack transactions and never owners. A task spawned inside one of them belongs to the enclosing task scope, and that unit's success or failure does not affect the task. The session root closes only at `exit` or session end, which this model leaves outside its actions.  A created task permanently refers to one attached unit and is owned either by the session root or by one other task. Its capability is an ECL value of the task kind. No two task identities attach to the same unit or expose the same capability value. `task-owner` is meaningful only for a task that is not root-owned, so every proposition that reads it has a guard for that case.
 
 `Task`.
 
-> Every task owns one mailbox, open exactly while its attached unit is active. A message is created by `task.send` addressed to one task and is queued until that task receives it or its mailbox closes. Message payloads, capacity and parking, per-sender order, and the handle check on send are governed by the surrounding specification; the model carries only existence, target, and the queued/received/discarded lifecycle.
+> Every task owns one mailbox, open exactly while its attached unit is active. A message is created by `task.send` addressed to one task and is queued until that task receives it or its mailbox closes. Message payloads, capacity and parking, per-sender order, and the handle check on send are governed by the surrounding specification. The model represents only a message's existence, its target, and its lifecycle of queued, received, and discarded.
 
 `Message`.
 
@@ -1590,7 +1597,7 @@ if `ecl test` is called without a `--runner` argument.
 
 ∀ *left*: `Task`, *right*: `Task`, **task-created?** *left*, **task-created?** *right*, **task-capability** *left* = **task-capability** *right* · *left* = *right*.
 
-> A created message addresses a created task and is in at most one terminal state. A message is queued when it is created and neither received nor discarded; a queued message's target is still active, because closing a mailbox discards everything it holds.
+> A created message addresses a created task and is in at most one terminal state. A message is queued when it has been created and has been neither received nor discarded. The target of a queued message is still active, because closing a mailbox discards every message it holds.
 
 **message-created?** *message* → **task-created?** (**message-target** *message*) ∧ ¬(**received?** *message* ∧ **discarded?** *message*).
 
@@ -1620,7 +1627,7 @@ initially ∀ *message*: `Message` · ¬**message-created?** *message*.
 
 ##### Action
 
-> `Spawn task under root` is the same boundary when no task is executing: code at the root, including a stack transaction there, spawns into the session root scope.
+> `Spawn task under root` is the same boundary when no task is executing. Code that runs outside every task, including a stack transaction there, spawns into the session's root task scope.
 
 **`Units`**, **`Concurrency`** ↝ Spawn task under root.
 
@@ -1632,7 +1639,7 @@ initially ∀ *message*: `Message` · ¬**message-created?** *message*.
 
 ##### Rules
 
-> A task's terminal result is a single immutable ECL value. A successful attached unit yields the exact ordered terminal stack in an `'ok` envelope; a failed attached unit yields its unchanged error value in an `'err` envelope. Because `task-result` is immutable, every observation of a terminal task produces the same value.
+> A task's terminal result is a single immutable ECL value. A successful attached unit yields the exact ordered terminal stack in an `'ok` envelope, and a failed attached unit yields its unchanged error value in an `'err` envelope. Because `task-result` is immutable, every observation of a terminal task's result produces the same value.
 
 **task-result** *task*: `Task` ⇒ `Value`.
 
@@ -1660,7 +1667,7 @@ initially ∀ *message*: `Message` · ¬**message-created?** *message*.
 
 ##### Action
 
-> `Send` is the formal `task.send`: it creates one message addressed to an active task. Sending to a task whose attached unit is terminal fails and creates nothing; the surrounding specification specifies that failure. Parking under pressure is outside the model.
+> `Send` is the formal `task.send`: it creates one message addressed to an active task. Sending to a task whose attached unit is terminal fails and creates nothing, and the surrounding specification defines that failure. Parking under pressure is outside the model.
 
 **`Mailboxes`** ↝ Send *target*: `Task`, **task-created?** *target*, **unit-active?** (**task-unit** *target*).
 
@@ -1766,7 +1773,7 @@ initially ∀ *message*: `Message` · ¬**message-created?** *message*.
 
 ##### Action
 
-> `Await task` observes only a terminal attached unit and leaves both unit and task state unchanged. It yields `task-result task`; repeating the action is therefore safe and produces the cached result again. Parking and resumption before the terminal observation are scheduling details outside the model.
+> `Await task` applies only to a task whose attached unit is terminal, and it leaves both the unit state and the task state unchanged. It yields `task-result task`. Repeating the action is therefore safe, and it produces the cached result again. Parking and resumption before the await observes the terminal unit are scheduling details outside the model.
 
 **`Concurrency`** ↝ Await task *observer*: `Unit`, *task*: `Task`, **unit-active?** *observer*, **task-created?** *task*, (**unit-succeeded?** (**task-unit** *task*) ∨ **unit-failed?** (**task-unit** *task*)).
 
@@ -1780,7 +1787,7 @@ initially ∀ *message*: `Message` · ¬**message-created?** *message*.
 
 ##### Action
 
-> `Await task until deadline expires` is the timeout branch of `task.await-for`. It is available only while the attached unit is active, yields a value satisfying `timeout-result?`, and leaves the task and attached unit unchanged. A terminal task therefore wins over deadline expiry, including at a zero deadline. Deadline measurement and parking are outside the model.
+> `Await task until deadline expires` is the timeout branch of `task.await-for`. It is available only while the attached unit is active. It yields a value that satisfies `timeout-result?`, and it leaves the task and the attached unit unchanged. A terminal task therefore takes precedence over deadline expiry, including at a zero deadline. Deadline measurement and parking are outside the model.
 
 **`Concurrency`** ↝ Await task until deadline expires *observer*: `Unit`, *task*: `Task`, **unit-active?** *observer*, **task-created?** *task*, **unit-active?** (**task-unit** *task*).
 
@@ -1794,7 +1801,7 @@ initially ∀ *message*: `Message` · ¬**message-created?** *message*.
 
 ##### Action
 
-> `Cancel active task` is ordinary unit failure with a cancellation error. The unit becomes terminal only after the task's own descendants are quiescent and every unit nested in its attached unit has failed, which no nested boundary reifies.
+> `Cancel active task` is ordinary unit failure with a cancellation error. The unit becomes terminal only after two conditions hold: the task's own descendants are quiescent, and every unit nested in its attached unit has failed. No nested boundary reifies that failure.
 
 **`Units`**, **`Concurrency`**, **`Mailboxes`** ↝ Cancel active task *task*: `Task`, *error*: `Value`, **task-created?** *task*, **unit-active?** (**task-unit** *task*), **cancelled-error?** *error*, (∀ *child*: `Task`, **task-created?** *child*, ¬**root-owned?** *child*, **task-owner** *child* = *task* · **unit-succeeded?** (**task-unit** *child*) ∨ **unit-failed?** (**task-unit** *child*)), (∀ *nested*: `Unit`, **unit-nested?** *nested*, **unit-parent** *nested* = **task-unit** *task* · ¬**unit-active?** *nested*).
 
@@ -1882,12 +1889,12 @@ owns, then terminates the process with the supplied status.
 
 ### Mailboxes
 
-Inter-process communication is accomplished through *mailboxes*: ordered
-message queues that tasks can park on in order to receive messages.
+Tasks communicate through *mailboxes*: ordered message queues on which a task
+can park in order to receive messages.
 
 Every running task owns one mailbox. `task.address` and `task.self` return
-opaque values of type `address`, which are be consumed as the destination
-argument to `task.send`. 
+opaque values of type `address`, which `task.send` consumes as its destination
+argument.
 
 Thus, messages are sent to tasks via `<address> task.send`, and tasks park on
 receive with a bare `task.receive` inside of the task body. Mailboxes can
@@ -1926,7 +1933,7 @@ consuming more memory.
 
 #### Byte endpoints
 
-Endpoints carry exact byte lists. Text crosses them only through the `io`
+Endpoints transfer exact byte lists. Text crosses them only through the `io`
 words, which encode and decode UTF-8 at the boundary.
 
 A read returns the bytes available, and `[]` at end of input and on every
@@ -1935,8 +1942,8 @@ read ahead with the endpoint value. Writes from different tasks are served in
 the order they began, and each call's bytes stay contiguous.
 
 `port.close` closes an endpoint that is its own resource, such as an open file.
-Such an endpoint is owned as a port is. An endpoint borrowed from a port
-closes with that port.
+Such an endpoint is owned in the same way as a port. An endpoint obtained from
+a port closes with that port.
 
 The standard streams `stream.in`, `stream.out`, and `stream.err` belong to the session
 rather than to a task. Every task and the root share the same three values,
@@ -1949,7 +1956,7 @@ Filesystem words take a named directory root and a relative path beneath it.
 The command line provides its startup working directory as `` `cwd ``. Every
 operation is available on every root, subject to operating-system permissions.
 The root itself enforces containment; path manipulation is pure string
-computation and proves nothing about it. A mutation either takes effect
+computation and guarantees nothing about containment. A mutation either takes effect
 atomically or leaves its destination unchanged.
 
 #### Processes
@@ -1957,7 +1964,7 @@ atomically or leaves its destination unchanged.
 The shipped `proc` module provides subprocess words. A process specification
 carries an absolute executable path, an argument vector, an optional absolute
 working directory, and the child's complete environment. It never denotes a
-shell command and never searches `PATH`, and the child inherits no host
+shell command, it never searches `PATH`, and the child inherits no host
 environment variable the program did not pass.
 
 A process port has three byte endpoints — stdin, stdout, and stderr — and one
@@ -1984,8 +1991,9 @@ requests an ephemeral one.
 
 A listener is a port, bound and listening before its value is returned. Accept
 is its only operation that parks. Its bound address and port number are
-readable while it is open. A bind failure is `` `io `` carrying the requested
-address, the requested port number, and one reason from a closed vocabulary.
+readable while it is open. A bind failure raises `` `io ``, and the error
+contains the requested address, the requested port number, and one reason
+from a closed vocabulary.
 
 Closing a listener, explicitly or by its owner ending, is idempotent.
 Afterwards its address is no longer readable, every pending accept fails, and
@@ -1996,11 +2004,13 @@ the same address and port number may be bound again.
 Accepting yields a connection: a port owned by whoever accepted it, not by
 the listener's owner. Closing the listener leaves accepted connections open. A
 connection not yet accepted stays in the host's backlog; the runtime takes one
-only while an accept is pending and a live-connection slot is free.
+only while an accept is pending and the limit on live connections has not
+been reached.
 
 A connection's two directions are byte endpoints. Both ends' addresses are
-readable while it is open. A peer failure is `` `io `` carrying the peer's
-address, the peer's port number, and one reason from a closed vocabulary.
+readable while it is open. A peer failure raises `` `io ``, and the error
+contains the peer's address, the peer's port number, and one reason from a
+closed vocabulary.
 
 An explicit close delivers the bytes already queued and then shuts the socket
 down. An owner's end discards them and shuts down at once.

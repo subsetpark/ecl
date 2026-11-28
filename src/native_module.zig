@@ -1,4 +1,7 @@
-//! Native image loading, descriptor ownership, and per-Session image pins.
+//! Loads native modules. This file owns each module's validated descriptor and
+//! its native library (the loaded shared library, or the statically linked
+//! descriptor), and it tracks the references that keep each instance alive
+//! within a Session.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,9 +16,10 @@ const supported_platform = builtin.os.tag == .macos or
     (builtin.os.tag == .linux and builtin.link_libc and
         !(builtin.abi == .musl and builtin.link_mode == .static));
 
-/// Host-only configuration of a dynamically loaded module: its startup bytes
-/// and limits. Input strings are copied by Owner.initConfigured; neither ECL
-/// factory arguments nor extension callbacks can select a policy.
+/// The configuration of a dynamically loaded module, which only the host can
+/// set: its startup bytes and its limits. `Owner.initConfigured` copies the
+/// input strings. Neither the arguments of an ECL factory nor an extension's
+/// callbacks can choose these settings.
 pub const Configuration = struct {
     name: []const u8,
     bytes: []const u8 = "",
@@ -61,11 +65,11 @@ pub const LoadProgress = union(enum) {
     failure: LoadFailure,
 };
 
-const ImagePin = union(enum) {
+const LibraryPin = union(enum) {
     dynamic: std.DynLib,
     static,
 
-    fn close(self: *ImagePin) void {
+    fn close(self: *LibraryPin) void {
         switch (self.*) {
             .dynamic => |*library| library.close(),
             .static => {},
@@ -77,37 +81,38 @@ pub const Loading = union(enum) {
     opened: struct {
         loader: *Loader,
         requested: intern.ModuleName,
-        image: ImagePin,
+        library: LibraryPin,
         entry: abi.EntryFn,
     },
     described: struct {
         loader: *Loader,
         requested: intern.ModuleName,
-        image: ImagePin,
+        library: LibraryPin,
         descriptor: *const abi.Descriptor,
     },
     validated: struct {
         loader: *Loader,
-        image: ImagePin,
+        library: LibraryPin,
         descriptor: *descriptor_api.ValidatedDescriptor,
     },
     initialized: struct {
         loader: *Loader,
-        image: ImagePin,
+        library: LibraryPin,
         descriptor: *descriptor_api.ValidatedDescriptor,
     },
     published: *ModuleInstance,
 };
 
-/// Owns an opened image and the validator that is copying its descriptor.
-/// One `advance` performs at most the caller's explicit validation budget.
+/// A cursor that loads one module. It owns the opened native library and the
+/// validator that is copying the library's descriptor. One call to `advance`
+/// performs at most as much work as the caller's work budget allows.
 pub const LoadCursor = struct {
     loader: *Loader,
     state: State,
 
     const State = union(enum) {
         validating: struct {
-            image: ImagePin,
+            library: LibraryPin,
             validator: descriptor_api.ValidateCursor,
         },
         initializing: *ModuleInstance,
@@ -117,13 +122,13 @@ pub const LoadCursor = struct {
     fn init(
         loader: *Loader,
         requested: intern.ModuleName,
-        image: ImagePin,
+        library: LibraryPin,
         descriptor: *const abi.Descriptor,
     ) LoadCursor {
         return .{
             .loader = loader,
             .state = .{ .validating = .{
-                .image = image,
+                .library = library,
                 .validator = descriptor_api.ValidateCursor.init(
                     loader.state().host,
                     requested,
@@ -137,7 +142,7 @@ pub const LoadCursor = struct {
         switch (self.state) {
             .validating => |*validating| {
                 validating.validator.deinit();
-                validating.image.close();
+                validating.library.close();
             },
             .initializing => |instance| instance.releasePin(),
             .complete => {},
@@ -159,8 +164,9 @@ pub const LoadCursor = struct {
                 .initialized => unreachable,
             };
             const table = state.instanceTable();
-            // The extension reports no consumption, so its whole grant is
-            // charged to the caller's allowance before it runs.
+            // The extension does not report how much work it used, so the
+            // whole grant is charged to the caller's work budget before the
+            // extension runs.
             const grant = work.take(256);
             if (grant == 0) return .pending;
             switch (lifecycle.definition.initialize(lifecycle.storage.ptr, &table, state, @intCast(grant))) {
@@ -203,11 +209,11 @@ pub const LoadCursor = struct {
         return switch (progress) {
             .pending => .pending,
             .complete => |descriptor| complete: {
-                const image = validating.image;
+                const library = validating.library;
                 self.state = .complete;
                 const validated: Loading = .{ .validated = .{
                     .loader = self.loader,
-                    .image = image,
+                    .library = library,
                     .descriptor = descriptor,
                 } };
                 const initialized = initialize(validated);
@@ -226,7 +232,7 @@ fn initialize(loading: Loading) Loading {
     const validated = loading.validated;
     return .{ .initialized = .{
         .loader = validated.loader,
-        .image = validated.image,
+        .library = validated.library,
         .descriptor = validated.descriptor,
     } };
 }
@@ -236,19 +242,19 @@ fn publish(loading: Loading) error{ OutOfMemory, InvalidConfiguration }!Loading 
     const owner = initialized.loader.owner();
     const state_value = owner.state().host.allocator().create(InstanceState) catch |err| {
         initialized.descriptor.deinit();
-        initialized.image.close();
+        initialized.library.close();
         return err;
     };
     state_value.* = .{
         .host = owner.state().host,
         .owner = owner,
-        .image = initialized.image,
+        .library = initialized.library,
         .descriptor = initialized.descriptor,
         .memory = .{ .context = state_value, .allocate = InstanceState.allocateNative, .release = InstanceState.releaseNative },
     };
     errdefer {
         initialized.descriptor.deinit();
-        initialized.image.close();
+        initialized.library.close();
         owner.state().host.allocator().destroy(state_value);
     }
     if (owner.state().configuration(initialized.descriptor.name())) |configuration| {
@@ -279,7 +285,7 @@ const InstanceState = struct {
     host: *const heap.HostCleanup,
     owner: *Owner,
     refs: std.atomic.Value(u32) = .init(1),
-    image: ImagePin,
+    library: LibraryPin,
     descriptor: *descriptor_api.ValidatedDescriptor,
     diagnostic_emitted: std.atomic.Value(bool) = .init(false),
     retired_next: ?*InstanceState = null,
@@ -376,8 +382,9 @@ const InstanceState = struct {
     }
 };
 
-/// Nominal code-image and validated-metadata pin. Bindings can retain/release
-/// it but cannot reach a loader handle, allocator, or reclamation domain.
+/// A reference-counted handle to a loaded module instance: its native library and
+/// its validated descriptor. A binding can take and release references, but
+/// it cannot reach the loader handle, the allocator, or the release domain.
 pub const ModuleInstance = opaque {
     fn state(self: *const ModuleInstance) *const InstanceState {
         return @ptrCast(@alignCast(self));
@@ -400,10 +407,11 @@ pub const ModuleInstance = opaque {
         return false;
     }
 
-    /// Releases one image pin. Reaching the final pin performs only an O(1)
-    /// intrusive enqueue; bounded state cleanup runs through the issuing
-    /// retirement domain. Descriptor destruction and dlclose require the
-    /// Session-owned `Owner.settle` authority.
+    /// Releases one reference to the instance. Releasing the last reference
+    /// only adds the instance to the issuing release domain's queue, which
+    /// takes constant time, and the release domain then cleans up its state in
+    /// bounded steps. Destroying the descriptor and closing the shared library
+    /// require `ClosingOwner.settle`, which only the Session can call.
     pub fn releasePin(self: *ModuleInstance) void {
         const state_value = self.mutableState();
         const prior = state_value.refs.fetchSub(1, .release);
@@ -434,9 +442,9 @@ pub const ModuleInstance = opaque {
         return false;
     }
 
-    /// Derives the only host surface passed to this instance. Optional wire
-    /// operations stay null unless descriptor validation granted the matching
-    /// capability.
+    /// Returns the host table that this instance receives; the instance
+    /// receives no other host functions. An optional operation stays null
+    /// unless descriptor validation granted the matching capability.
     pub fn restrictHostTable(self: *const ModuleInstance, full: abi.HostTable) abi.HostTable {
         var result = full;
         if (!self.hasCapability(.build_values)) {
@@ -460,9 +468,10 @@ pub const ModuleInstance = opaque {
         return result;
     }
 
-    /// Native-memory storage charged to this instance's limit. A caller must
-    /// hold an instance pin across the allocation's whole lifetime and release
-    /// it before that pin.
+    /// Allocates native memory and charges it to this instance's memory limit.
+    /// The caller must hold a reference to the instance for the allocation's
+    /// whole lifetime, and must free the allocation before it releases that
+    /// reference.
     pub fn allocateNative(self: *ModuleInstance, length: usize) ?[]align(64) u8 {
         std.debug.assert(length != 0);
         const bytes = InstanceState.allocateNative(self.mutableState(), length) orelse return null;
@@ -473,9 +482,10 @@ pub const ModuleInstance = opaque {
         InstanceState.releaseNative(self.mutableState(), bytes.ptr, bytes.len);
     }
 
-    /// Resizes a nonempty native allocation in place or by moving it, keeping
-    /// the common prefix. Only growth is charged to the limit, so shrinking
-    /// never fails on it; a refused resize leaves the allocation unchanged.
+    /// Resizes a nonempty native allocation, in place or by moving it, and
+    /// keeps the bytes that the old and new lengths have in common. Only growth
+    /// is charged to the limit, so shrinking never fails because of the limit.
+    /// When the resize is refused, the allocation is unchanged.
     pub fn resizeNative(self: *ModuleInstance, bytes: []align(64) u8, length: usize) ?[]align(64) u8 {
         std.debug.assert(bytes.len != 0 and length != 0);
         return InstanceState.resizeNative(self.mutableState(), bytes, length);
@@ -550,8 +560,10 @@ const OwnerState = struct {
 
 const OwnerPhase = enum(u8) { open, closing, settled };
 
-/// Session-owned factory and intrusive instance root. Worker-visible code can
-/// load/adopt instances but cannot close the host reclamation root.
+/// The Session's native module owner. It creates instances and holds the
+/// head of the intrusive list of every instance. Code that runs on a worker
+/// can load and adopt instances through `Loader`, but it cannot close the
+/// owner or reclaim instances.
 pub const Owner = opaque {
     fn state(self: *Owner) *OwnerState {
         return @ptrCast(@alignCast(self));
@@ -588,15 +600,16 @@ pub const Owner = opaque {
         return ownerFromState(state_value);
     }
 
-    /// Derives the only native-image capability inherited by worker Fibers.
-    /// Its surface can open/validate an image but cannot settle or destroy the
-    /// Session-owned reclamation root.
+    /// Returns the loader, which is the only native module capability that
+    /// worker fibers receive. The loader can open and validate a native library,
+    /// but it cannot settle or destroy this owner.
     pub fn loader(self: *Owner) *Loader {
         return @ptrCast(self);
     }
 
-    /// First phase of Session shutdown. Once closed, no loader can mint a new
-    /// image lifetime while the scheduler is joining existing transactions.
+    /// Closes the owner to new loads and calls, which is the first phase of
+    /// Session shutdown. Afterward, no loader can create a new instance while
+    /// the scheduler waits for existing transactions to finish.
     pub fn closeCalls(self: *Owner) *ClosingOwner {
         const prior = self.state().phase.cmpxchgStrong(
             .open,
@@ -633,8 +646,8 @@ pub const Owner = opaque {
     }
 };
 
-/// Worker-visible image loading authority. It deliberately lacks owner
-/// settlement and destruction operations.
+/// The capability to load native modules, which code on a worker may use. It
+/// deliberately has no operation that settles or destroys the owner.
 pub const Loader = opaque {
     fn state(self: *Loader) *OwnerState {
         return @ptrCast(@alignCast(self));
@@ -673,7 +686,7 @@ pub const Loader = opaque {
         return self.startOpened(.{ .opened = .{
             .loader = self,
             .requested = requested,
-            .image = .{ .dynamic = library },
+            .library = .{ .dynamic = library },
             .entry = entry,
         } });
     }
@@ -690,7 +703,7 @@ pub const Loader = opaque {
         return self.startDescribed(.{ .described = .{
             .loader = self,
             .requested = requested,
-            .image = .static,
+            .library = .static,
             .descriptor = descriptor,
         } });
     }
@@ -700,7 +713,7 @@ pub const Loader = opaque {
         var entry_result = abi.EntryResult{ .status = .fail };
         opened.entry(&entry_result);
         if (entry_result.size != @sizeOf(abi.EntryResult)) {
-            opened.image.close();
+            opened.library.close();
             return .{ .failure = .init(
                 "native module entry failed: invalid result record size",
                 .{},
@@ -712,8 +725,9 @@ pub const Loader = opaque {
             _ => false,
         };
         if (!accepted) {
-            // The message can point into the image. Materialize the owned
-            // diagnostic before closing that image on platforms that unload.
+            // The message can point into the shared library's memory, so the
+            // diagnostic is copied before the library is closed, because
+            // closing it unloads it on some platforms.
             const failure: LoadFailure = if (entry_result.message_ptr) |pointer|
                 if (descriptor_api.guestUtf8(
                     pointer,
@@ -728,13 +742,13 @@ pub const Loader = opaque {
                     )
             else
                 .init("native module entry failed: entry point returned no descriptor", .{});
-            opened.image.close();
+            opened.library.close();
             return .{ .failure = failure };
         }
         return self.startDescribed(.{ .described = .{
             .loader = opened.loader,
             .requested = opened.requested,
-            .image = opened.image,
+            .library = opened.library,
             .descriptor = entry_result.descriptor.?,
         } });
     }
@@ -744,14 +758,15 @@ pub const Loader = opaque {
         return .{ .loading = .init(
             self,
             described.requested,
-            described.image,
+            described.library,
             described.descriptor,
         ) };
     }
 };
 
-/// Consumed Session shutdown authority. Only `Owner.closeCalls` can mint it,
-/// after new call/image creation has been closed.
+/// The owner during Session shutdown. Only `Owner.closeCalls` can create it,
+/// and it does so after it has stopped the creation of new calls and
+/// instances.
 pub const ClosingOwner = opaque {
     fn owner(self: *ClosingOwner) *Owner {
         return @ptrCast(self);
@@ -770,7 +785,7 @@ pub const ClosingOwner = opaque {
         while (owner_value.popRetired()) |instance| {
             const allocator = instance.host.allocator();
             instance.descriptor.deinit();
-            instance.image.close();
+            instance.library.close();
             allocator.destroy(instance);
             const prior = owner_value.state().live_instances.fetchSub(1, .release);
             std.debug.assert(prior != 0);
@@ -781,8 +796,8 @@ pub const ClosingOwner = opaque {
     }
 };
 
-/// Final Session-only owner capability. No image lifetime can be created or
-/// retired when this value is available.
+/// The owner after it has been settled, which only the Session holds. Once
+/// this value exists, no instance can be created or retired.
 pub const SettledOwner = opaque {
     pub fn deinit(self: *SettledOwner) void {
         const state_value: *OwnerState = @ptrCast(@alignCast(self));

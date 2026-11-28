@@ -1,4 +1,5 @@
-//! Frozen value and heap-header layouts.
+//! The layouts of values and of heap object headers. Other code relies on
+//! these layouts, so they change only by a deliberate design decision.
 
 const std = @import("std");
 
@@ -14,8 +15,9 @@ pub const Tag = enum(u8) {
     address,
 };
 
-/// The representation tag is a construction-time fact. Extending this enum is
-/// a design event: all dispatch sites switch exhaustively over these members.
+/// The storage representation of a heap object. The representation is fixed
+/// when the object is constructed. Adding a member is a design decision,
+/// because every dispatch site switches exhaustively over these members.
 pub const HeapKind = enum(u8) {
     generic_spine,
     leaf_u8,
@@ -30,9 +32,10 @@ pub const HeapKind = enum(u8) {
     address,
 };
 
-/// The heap representation is deliberately opaque outside heap.zig. Values
-/// expose only identity plus read-only metadata; construction and mutation
-/// require heap-issued capabilities.
+/// The header of a heap object. Its layout is deliberately opaque outside
+/// heap.zig. Code outside heap.zig can read only the object's identity and
+/// read-only metadata. To construct or modify an object, code needs a
+/// capability that heap.zig issues.
 pub const Header = opaque {
     pub fn kind(self: *const Header) HeapKind {
         return @import("heap.zig").kind(self);
@@ -43,9 +46,10 @@ pub const Header = opaque {
     }
 };
 
-/// Public values carry kind-specific handles.  The three pointer types have
-/// the same representation, but cannot be interchanged without returning to
-/// heap.zig, which is the sole issuer and eraser of these capabilities.
+/// A handle to a heap list. Each kind of heap value has its own handle type.
+/// The handle types have the same representation, but code cannot convert
+/// one into another except through heap.zig, which is the only code that
+/// creates these handles or converts them back to headers.
 pub const ListHandle = opaque {
     pub fn kind(self: *ListHandle) HeapKind {
         return @import("heap.zig").listKind(self);
@@ -64,8 +68,9 @@ pub const DictHandle = opaque {
 
 pub const TaskHandle = opaque {};
 
-/// Runtime capability roles share the language's opaque `'port` type. Only
-/// resources and exchanges own scope membership; the other roles share use.
+/// The role of a port. All roles have the language's opaque `'port` type.
+/// Only a resource or an exchange is a member of a task scope; ports with the
+/// other roles are used without task scope membership.
 pub const PortVariant = enum {
     factory,
     operation_selector,
@@ -75,66 +80,77 @@ pub const PortVariant = enum {
     endpoint,
 };
 
-/// An identity-bearing port capability. Its role, backend payload, and
-/// lifecycle remain inside the runtime; language code receives no descriptor
-/// or PID.
+/// A handle to a port. A port has identity. Its role, its backend data, and
+/// its lifecycle are visible only inside the runtime, so ECL code never
+/// receives a file descriptor or a process id.
 pub const PortHandle = opaque {};
 
-/// A task mailbox's name. It reaches the mailbox and nothing else, which is
-/// what lets an address be sent where a task handle cannot.
+/// A handle to a task's mailbox. An address gives access to the mailbox and
+/// to nothing else. For this reason an address may be sent to places where a
+/// task handle may not be sent.
 pub const AddressHandle = opaque {};
 
-/// Kept beside Header so equality can inspect dicts without importing the
-/// operations layer and creating a module cycle.
+/// The three lists that store a dict. This type is declared here, next to
+/// `Header`, so that equality can read dicts without importing the dict
+/// operations, which would create an import cycle.
 pub const DictPayload = struct {
     keys: *ListHandle,
     vals: *ListHandle,
     hashes: *ListHandle,
 };
 
-/// A symbol: its interned name, and its name's link in the root it was
-/// written in — by the reader, or by `symbol`, `intern`, or `qualify` on
-/// behalf of the activation that built it. The link rides here
-/// rather than on the enclosing quotation because a symbol occurrence is the
-/// unit that resolves when its list runs — which is what makes splicing work,
-/// since `cat` copies `Value`s and each token keeps the link it was given.
-/// The link is resolution metadata, never identity: equality, hashing,
-/// and printing ignore it, and a zero link means core's binding. It
-/// costs nothing: `Value` is pinned at 16 bytes and the name uses four of
+/// A symbol: its interned name and its link. The link is set by the reader,
+/// or by `symbol`, `intern`, or `qualify` for the activation that built the
+/// symbol, and it refers to the name's place in the root where the symbol
+/// was written.
+///
+/// The link is stored in the symbol, not in the enclosing quotation, because
+/// each word occurrence is resolved separately when its list runs. This is
+/// what makes splicing work: `cat` copies `Value`s, so each occurrence keeps
+/// the link it was given.
+///
+/// The link affects only resolution and is never part of the symbol's
+/// identity. Equality, hashing, and printing ignore it. The link adds no
+/// size, because `Value` is fixed at 16 bytes and the name uses only four of
 /// its eight payload bytes.
 pub const Symbol = struct {
     name: u32,
-    /// `env.CellId` as a bare integer, kept untyped here so `value.zig` stays
-    /// free of any dependency on the environment. Zero is a symbol the
-    /// implementation built for itself (it means core's binding when run) or
-    /// one of the locals backend's reserved words.
+    /// The link, as a bare integer. It holds an `env.CellId`, a locals
+    /// operand, or zero, and it may also have `quote_flag` set. It is untyped
+    /// here so that `value.zig` does not depend on the environment. Zero
+    /// marks a symbol that the interpreter built for its own use, and such a
+    /// symbol resolves in core when it runs.
     link: u32 = 0,
 };
 
-/// A quoted occurrence, which the reader writes for `` `x ``, carries this
-/// flag in its link field: run, it pushes its symbol
-/// with the link and without the flag, the value `(x) first` pushes. The flag
-/// is occurrence metadata like the link, so the occurrence is still the
-/// symbol `x` as data. Kept here rather than in `env` so the reader can set
-/// it without depending on the environment.
+/// The bit of a link that marks a quoted occurrence. The reader sets it for
+/// `` `x ``. When a quoted occurrence runs, it pushes its symbol with the
+/// link but without the flag, which is the same value that `(x) first`
+/// pushes. Like the rest of the link, the flag is not part of the symbol's
+/// identity, so the occurrence is still the symbol `x` as data. The flag is
+/// declared here, not in `env`, so that the reader can set it without
+/// depending on the environment.
 pub const quote_flag: u32 = 1 << 29;
 
-/// Whether an occurrence's link field marks it quoted. No other encoding sets
-/// the flag: links and locals operands stay below it.
+/// Whether an occurrence's link marks it as quoted. No other part of a link
+/// uses this bit: cell ids and locals operands are smaller than it, and the
+/// locals flag is a higher bit.
 pub fn isQuotedLink(link: u32) bool {
     return link & quote_flag != 0;
 }
 
-/// A stack value as the list element it becomes when a word stores it at
-/// run time. Every value but a symbol pushes itself when the list runs; a
-/// bare symbol would run as a word, so it enters as its quoted occurrence,
-/// linked as it was, and the built list pushes the symbol. This is the one
-/// rule that makes a runtime value data wherever it is stored: `cons`, the
-/// collecting combinators, every dict entry, and every list a native builds
-/// for itself (`exports`, an error's `trace`, `json.parse`) apply it, while
-/// copies between lists (`cat`, `rest`, `reverse`, ...) carry each occurrence
-/// as written. Code is written or parsed, and `effect` returns an annotation
-/// as written; `execute` runs a symbol a list pushes.
+/// Returns the list element that a stack value becomes when a word stores it
+/// at run time. Every value except a symbol pushes itself when the list
+/// runs. A bare symbol would run as a word, so it is stored as a quoted
+/// occurrence with its link unchanged, and the list then pushes the symbol.
+///
+/// This is the only rule that makes a runtime value into data wherever it is
+/// stored. `cons`, the collecting combinators, every dict entry, and every
+/// list that native code builds for itself (`exports`, an error's `trace`,
+/// `json.parse`) apply it. Copies between lists (`cat`, `rest`, `reverse`,
+/// and so on) keep each occurrence as it was written. Code is written or
+/// parsed instead, and `effect` returns an annotation as it was written. To
+/// run a symbol that a list pushes, a program uses `execute`.
 pub fn datum(item: Value) Value {
     return switch (item) {
         .symbol => |word| .{ .symbol = .{ .name = word.name, .link = word.link | quote_flag } },
@@ -172,7 +188,8 @@ pub const Value = union(Tag) {
         return self == .int or self == .float;
     }
 
-    /// A string is a list whose representation is a width-tagged char leaf.
+    /// Whether the value is a string: a list stored as a char leaf of any
+    /// width.
     pub fn isString(self: Value) bool {
         if (self != .list) return false;
         return switch (self.list.kind()) {
@@ -182,8 +199,10 @@ pub const Value = union(Tag) {
     }
 };
 
-/// Validate and narrow the integer representation shared by every character
-/// producer to the Unicode scalar domain accepted by UTF-8.
+/// Returns `codepoint` as a Unicode scalar value, or null if it is not one.
+/// A Unicode scalar value is a codepoint that UTF-8 can encode: at most
+/// 0x10FFFF, and not a surrogate. Every operation that produces a char
+/// checks its integer through this function.
 pub fn unicodeScalar(codepoint: u64) ?u21 {
     if (codepoint > 0x10ffff or (codepoint >= 0xd800 and codepoint <= 0xdfff)) return null;
     return @intCast(codepoint);

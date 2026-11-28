@@ -27,18 +27,19 @@ const programs = [_][]const u8{
     "[1 2 3 4] ((0 /) @attempt pop) @each",
     // Allocation-heavy tasks keep retirement busy between ready turns.
     "[1] 16 take (pop [1] 64 take (pop [1 2 3]) each len) @each",
-    // A finite task beats a spinner in await-any under every order.
+    // Under every order, a finite task finishes before a spinner in await-any.
     "((1) () while) @spawn `spin set (5) @spawn spin pair task.await-any " ++
         "spin task.cancel spin task.await pop",
-    // A composed request and reply: the helper's address travels as 'from.
+    // A composed request and reply: the helper's address is sent as 'from.
     "(|a v| (task.receive) @spawn dup task.address {} `value v put `from rolldown put a swap task.send task.await `ok at first) `ask def " ++
         "(task.receive dup `from at swap `value at 1 + task.send) @spawn task.address 41 ask",
     // Three senders race into one mailbox; cross-sender order is unspecified.
     "(3 (task.receive) times 3 pack dup grade at) @spawn dup task.address `box set " ++
         "(box 1 task.send) @spawn (box 2 task.send) @spawn (box 3 task.send) @spawn " ++
         "pop pop pop task.await",
-    // A send races a receiver that exits: queued-then-discarded or refused as
-    // closed, so only completion is compared.
+    // A send races a receiver that exits. The message is either queued and
+    // then discarded, or refused because the mailbox is closed. Therefore
+    // only completion is compared.
     "(1) @spawn dup task.address 5 pair (task.send) cat @attempt pop task.await pop `done",
 };
 

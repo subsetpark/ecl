@@ -1,7 +1,8 @@
 ### module tar
-(: "Hostile-input-safe tar reading and extraction. Binary payloads are ordinary lists of integers in
-    `0...255`; compressed archives pass through [`gzip`](#gzip) first. `unpack` validates the whole
-    archive before touching the filesystem, then publishes through the [`fs`](#fs) staging words.")
+(: "Tar reading and extraction that are safe against hostile input. Binary payloads are ordinary
+    lists of integers in `0...255`, and a compressed archive must pass through [`gzip`](#gzip)
+    first. `unpack` validates the whole archive before it changes the filesystem, and then it
+    publishes the members through the [`fs`](#fs) staging words.")
 (
  `tar.core [read] import
 
@@ -20,9 +21,9 @@
 
  ### def unpack
  (root destination bytes -- regular-file-paths :
-  "Validate and atomically unpack a tar byte list beneath a previously absent `destination`, a
-   canonical relative path under a filesystem root or directory resource. Return normalized
-   regular-file paths in archive order.")
+  "Validate a tar byte list and unpack it atomically at `destination`, which must not exist yet.
+   `destination` is a canonical relative path under a filesystem root or a directory resource.
+   Return the normalized paths of the regular files, in archive order.")
  (|root destination bytes|
   bytes tar.core.read dup (`kind at `file match?) filter (`path at) each swap
   root destination fs.stage-dir

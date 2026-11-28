@@ -22,9 +22,9 @@ Precedence follows Semantic Versioning 2.0.0 section 11:
 
 1. Compare major, minor, and patch numerically.
 2. A prerelease precedes the same core version without a prerelease.
-3. Compare prerelease identifiers from left to right. Numeric identifiers
-   precede alphanumeric identifiers; numeric identifiers compare numerically;
-   alphanumeric identifiers compare by ECL string order.
+3. Compare prerelease identifiers from left to right. A numeric identifier
+   precedes an alphanumeric identifier. Two numeric identifiers compare
+   numerically, and two alphanumeric identifiers compare by ECL string order.
 4. When every shared identifier is equal, the shorter prerelease precedes the
    longer one.
 
@@ -68,8 +68,8 @@ package through multiple aliases. Selected package names cannot overlap under
 the ownership rule below.
 
 Manifest values may contain ints, floats, chars, symbols, strings, lists, and
-dictionaries; a manifest is read, never evaluated. Comments are accepted by the
-reader and omitted by manifest rewrites.
+dictionaries. A manifest is read, and it is never evaluated. Comments are
+accepted by the reader and omitted by manifest rewrites.
 
 ### Package names and exports
 
@@ -82,8 +82,8 @@ boundary is a dot, so `foo` owns `foo.bar` and excludes `foobar`.
 The source list contains distinct portable globs. Globs use relative
 `/`-separated paths and support `*`, `?`, and a whole-segment
 `**`. They exclude absolute paths, backslashes, and empty, `.`, or `..`
-segments. A glob may match no files; overlapping globs
-select a file only once. An empty source list is valid.
+segments. A glob may match no files, and a file that several globs match is
+selected only once. An empty source list is valid.
 
 A package's exports are the modules its selected source files declare: each
 top-level literal declaration, a module-name symbol followed by `@defm`. Every
@@ -91,5 +91,5 @@ declared module must be package-owned and declared in exactly one file. A
 source file may declare several modules. File and directory names do not
 determine module names.
 
-A file may register no other module: a computed or nested registration is
-`` `domain `` when it runs.
+A file may register no other module. A computed or nested registration
+raises `` `domain `` when it runs.

@@ -1,4 +1,6 @@
-//! Native controller ownership, bounded streams, and scheduler readiness.
+//! Native ports: the resources and exchanges that native modules declare,
+//! the controllers that run them, their bounded streams, and their readiness
+//! for the scheduler.
 const std = @import("std");
 const abi = @import("native-abi");
 const poll = @import("poll.zig");
@@ -27,8 +29,9 @@ const RegisteredState = struct {
     definition: u32,
 };
 
-/// A registered capability pins its issuing module instance. Its descriptor
-/// index is sealed at module publication and cannot be supplied by ECL code.
+/// A port capability that a native module registered. It holds a reference to
+/// the module instance that issued it. Its descriptor index is fixed when the
+/// module is published, and ECL code cannot supply it.
 pub const RegisteredCapability = opaque {
     fn state(self: *RegisteredCapability) *RegisteredState {
         return @ptrCast(@alignCast(self));
@@ -82,8 +85,10 @@ pub const RegisteredCapability = opaque {
     }
 };
 
-/// Module publication owns the returned reference on success. Failure retains
-/// the caller's module pin and publishes no partially initialized capability.
+/// Creates the capability value for definition `index` of `instance`. On
+/// success, module publication owns the returned reference. On failure, the
+/// caller keeps its reference to the module instance, and no partially
+/// initialized capability is published.
 pub fn registerCapability(instance: *native.ModuleInstance, index: u32) error{OutOfMemory}!Value {
     const owner = instance.portAccess().state();
     const owned = try owner.allocator().create(RegisteredState);
@@ -125,14 +130,16 @@ pub const Limits = struct {
     callback_quantum: WorkQuantum = .q256,
     construction_quantum: WorkQuantum = .q64,
 
-    /// Shared extension capacity keeps its existing bounded admission policy.
+    /// Checks limits for the capacity that all extensions share. That capacity
+    /// must have a bounded number of live ports.
     pub fn validate(self: Limits) error{InvalidLimits}!void {
         try self.validateInstance();
         const count = self.max_live_ports orelse return error.InvalidLimits;
         if (count > 4096 or self.ring_capacity > 16 * 1024 * 1024) return error.InvalidLimits;
     }
-    /// A host may grant a service independent capacity. Unlimited resource
-    /// counts additionally require a cooperative-only validated descriptor.
+    /// Checks limits for a service that the host grants its own capacity. Such
+    /// a service may have an unlimited number of resources only if its
+    /// validated descriptor uses cooperative execution alone.
     pub fn validateInstance(self: Limits) error{InvalidLimits}!void {
         if ((if (self.max_live_ports) |count| count == 0 else false) or
             self.max_operations == 0 or self.max_operations > 256 or
@@ -217,8 +224,10 @@ pub const Owner = opaque {
     pub fn access(self: *Owner) *Access {
         return @ptrCast(self);
     }
-    /// The parent closes admission for every instance. The returned owner
-    /// must be joined and destroyed before its parent owner is destroyed.
+    /// Creates an owner for one module instance that has its own limits.
+    /// Closing the parent owner stops admission for every instance owner. The
+    /// returned owner must be joined and destroyed before the parent owner is
+    /// destroyed.
     pub fn initInstance(self: *Owner, limits: Limits, validated: *const descriptor.ValidatedDescriptor) error{ OutOfMemory, InvalidLimits }!*Owner {
         try limits.validateInstance();
         var kind: u32 = 0;
@@ -257,8 +266,10 @@ pub const Access = opaque {
     fn state(self: *Access) *OwnerState {
         return @ptrCast(@alignCast(self));
     }
-    /// Borrows validated configuration on either outcome; a created cell owns
-    /// its independent retained reference before any controller starts.
+    /// Creates a resource of `kind` in `scope`. This function does not take
+    /// ownership of `config` on success or on failure. A created resource
+    /// record takes its own reference to the configuration before any
+    /// controller starts.
     pub fn createConfigured(self: *Access, instance: *native.ModuleInstance, kind: u32, scope: *scheduler.TaskScope, config: *const port_message.Validated) CreateError!Value {
         const owner = self.state();
         const cell = Resource.create(owner, .{ instance, kind, config, scope.scheduler }, ResourceBackend.initializeAllocation) catch |err| return switch (err) {
@@ -455,9 +466,10 @@ const Protocol = struct {
         bytes: byte_transport.Pair,
         messages: message_transport.Pair,
         fn create(cell: *Record, endpoint_owner: enum { resource, exchange }, endpoint: u6, kind: @import("port-declarations").Transport) error{OutOfMemory}!Transport {
-            // Construct a complete transport before publishing its variant in
-            // an owning slot. Fallible arm initializers can otherwise expose
-            // a tag whose payload was never initialized during rollback.
+            // Construct the complete transport before storing its variant in
+            // an owning slot. Otherwise a failing initializer could leave a
+            // tag whose payload was never initialized, and rollback would read
+            // that payload.
             switch (kind) {
                 .bytes => {
                     const pair = byte_transport.create(cell.adapter.owner.host, (if (endpoint_owner == .resource) cell.adapter.instance.endpointCapacity(cell.adapter.kind, endpoint) else cell.adapter.owner.limits.ring_capacity)) catch |err| return switch (err) {
@@ -641,9 +653,9 @@ pub const OperationBackend = struct {
         std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
         defer std.Io.Threaded.mutexUnlock(&cell.mutex);
         while (cell.phase == .reserved or cell.phase == .initializing) cell.changed.waitUncancelable(io(), &cell.mutex);
-        // The caller owns the initialized or failed child while observing its
-        // semantic failure and retaining diagnostics. Creation errors above
-        // have no child to observe.
+        // The caller owns the child, whether it initialized or failed, while
+        // it reads the child's failure and keeps its diagnostics. A creation
+        // error above returns before any child exists.
         return item;
     }
     const ChildMode = enum { controller, cooperative };
@@ -690,8 +702,9 @@ pub const OperationBackend = struct {
     }
 };
 
-/// A child readiness notification can only schedule its parent invocation;
-/// cancellation of the registration joins callbacks before releasing that pin.
+/// The wake target for a child's readiness. A notification can only schedule
+/// the parent's next invocation. Cancelling the registration waits for
+/// running callbacks to finish before it releases the reference to the parent.
 const ChildWake = opaque {
     fn borrow(owned: *Operation) *ChildWake {
         return @ptrCast(owned);
@@ -748,8 +761,10 @@ const EndpointState = struct {
     loan: union(enum) { reader: *byte_transport.Pipe, writer: *byte_transport.Pipe, receiver: *message_transport.Queue, sender: *message_transport.Queue },
 };
 
-/// The endpoint's variant is its complete transport authority. Its retained
-/// parent identity keeps the transport alive without transferring scope.
+/// An endpoint of a native resource or exchange. The endpoint's variant is the
+/// only authority that it has over the transport. Its reference to the parent
+/// keeps the transport alive, but does not transfer the parent's task scope
+/// ownership.
 pub const Endpoint = opaque {
     pub const Permit = byte_transport.WritePermit;
     pub fn allocator(self: *Endpoint) std.mem.Allocator {
@@ -815,8 +830,10 @@ pub const Endpoint = opaque {
     }
 };
 
-/// Failure leaves both inputs owned by their caller. Success retains the
-/// source identity and publishes an attenuated borrow, never another owner.
+/// Creates an endpoint value for `parent`. On failure, the caller still owns
+/// both inputs. On success, the endpoint takes a reference to the parent and
+/// receives a restricted, borrowed view of the transport; it never becomes a
+/// second owner.
 fn borrowRegisteredEndpoint(parent: Value, selector: *RegisteredCapability) error{ OutOfMemory, WrongKind, Unsupported }!Value {
     const spec = switch (selector.definition()) {
         .endpoint => |endpoint| endpoint,
@@ -958,8 +975,9 @@ fn controllerParent(raw: *anyopaque, identity: *const anyopaque) callconv(.c) ?*
         .independent, .initializing, .inherited, .retired => return null,
     };
     if (parent.adapter.instance != cell.adapter.instance or parent.adapter.definition.wire.identity != identity) return null;
-    // Membership remains attached until child cleanup and controller join.
-    // The parent joins it before destroying the borrowed native state.
+    // The child's membership stays attached until the child's cleanup and
+    // its controller have finished. The parent waits for that before it
+    // destroys the native state that this function returns.
     return parent.adapter.backend.ptr;
 }
 
@@ -1058,8 +1076,10 @@ fn builderSymbolLength(request: *const abi.MessageBuildRequest) message_builder.
 }
 const ValueBuildProgress = enum { idle, working };
 
-/// Decode common ABI value construction once. Resumable callers supply stable
-/// symbol storage; publication and execution authority remain with each caller.
+/// Decodes an ABI value-construction request and applies it to `builder`. All
+/// callers share this decoding. A resumable caller supplies symbol storage
+/// that stays valid across calls. Each caller keeps its own authority over
+/// publication and execution.
 fn buildValue(builder: anytype, request: *const abi.MessageBuildRequest, input: ?Value, symbol_storage: ?[]u8) message_builder.Error!?ValueBuildProgress {
     switch (request.action) {
         .scalar => {
@@ -1473,8 +1493,8 @@ fn recordOperationFailure(op: *Operation, failure: OperationBackend.ControllerFa
     } else op.adapter.failure = failure;
 }
 fn storeControllerFailure(destination: *?Failure, failure: Failure) void {
-    // Preserve the originating failure during controller unwind. Allocation
-    // exhaustion takes precedence and cannot be masked by a later report.
+    // Keep the first failure while the controller unwinds. Allocation failure
+    // takes precedence, so a later report cannot hide it.
     if (destination.* != null and failure != .out_of_memory) return;
     destination.* = failure;
 }
@@ -1503,7 +1523,8 @@ fn controllerStopOutput(raw: *anyopaque, identity: *const anyopaque, index: u32)
 
 const controller_table: abi.ControllerTable = .{ .initialization_resource = controllerInitializationResource, .stop_output = controllerStopOutput, .fail_streams = controllerFailStreams, .finish_input = controllerFinishInput, .instance_state = controllerInstance, .initialization_parent = controllerInitializationParent, .resolve_endpoint = controllerResolveEndpoint, .read_bytes = controllerReadBytes, .write_bytes = controllerWriteBytes, .receive_event = controllerReceiveEvent, .fail_resource = controllerFailResource, .parent_state = controllerParent, .discard_message = controllerDiscardMessage, .build_message = controllerBuildMessage, .fail_allocation = controllerFailAllocation, .received_message = controllerReceivedMessage, .forward_message = controllerForwardMessage, .result_message = controllerResultMessage, .input = controllerInput, .finish_endpoint = controllerFinishEndpoint, .cancelled = controllerCancelled, .acknowledge_cancellation = controllerAcknowledge, .fail = controllerFail };
 
-/// Immutable kind observation; no backend pointer or admission escapes.
+/// Whether `item` is a resource of the kind that `identity` identifies in
+/// `instance`. The check exposes no backend pointer and no admission.
 pub fn isResourceKind(item: Value, instance: *native.ModuleInstance, identity: *const anyopaque) bool {
     const cell = resource_api.Resource.project(Record, item) orelse return false;
     return cell.adapter.instance == instance and cell.adapter.definition.wire.identity == identity;
@@ -1541,8 +1562,9 @@ fn buildCooperative(ctx: *ControllerContext, request: *const abi.MessageBuildReq
         if (op.mode == .finalizer and request.action == .child) return error.InvalidState;
     }
     if (ctx.builder == .none) {
-        // Allocate before publishing the union tag: result-location semantics
-        // may otherwise expose a partial payload to the failure unwinder.
+        // Allocate before storing the union tag. Otherwise Zig's result
+        // location semantics could set the tag before the payload exists, and
+        // the failure path would see a partial payload.
         const owned = try message_builder.ResumableBuilder.createConfigured(ctx.cell.adapter.owner.host, ctx.cancellation(), ctx.cell.adapter.owner.builderLimits());
         ctx.builder = .{ .cooperative = .{ .value = owned } };
     }
@@ -1788,8 +1810,9 @@ const CooperativeInvocation = struct {
                 },
                 .finished => unreachable,
             }
-            // Moving to another host phase spends the same allowance as
-            // extension work. An explicit callback yield always returns above.
+            // Moving to another host phase is charged to the same work budget
+            // as extension work. An explicit yield from the callback has
+            // already returned above.
             if (!cooperativeConsume(ctx, 1) or ctx.cooperative.?.budget == 0) return .yielded;
             if (running.cancelled()) {
                 self.phase = .retiring;
@@ -1807,7 +1830,8 @@ const CooperativeInvocation = struct {
     }
 };
 
-/// The opaque opening owns the diagnostic state directly, without an erased wrapper.
+/// Advances a rejected opening. The opaque opening is the diagnostic state
+/// itself, without a type-erased wrapper.
 pub fn advanceOpening(opening: *factories.Opening, work: *poll.WorkBudget) error{OutOfMemory}!factories.Progress {
     const owned: *RejectedOpening = @ptrCast(@alignCast(opening));
     return owned.advance(work);
@@ -1817,9 +1841,10 @@ pub fn retireOpening(opening: *factories.Opening) void {
     owned.release();
 }
 
-/// A failed admission owns only diagnostic work. It cannot consume a resource
-/// permit or start a controller. Its issuing instance owns all allocation and
-/// retirement authority, including cancellation before an error is published.
+/// An opening whose admission failed. It owns only the work of building the
+/// diagnostic, so it cannot use a resource permit or start a controller. Its
+/// issuing instance holds all authority over allocation and retirement,
+/// including cancellation before the error is published.
 const RejectedOpening = struct {
     instance: *native.ModuleInstance,
     definition: descriptor.CapacityFailureDefinition,
@@ -1853,8 +1878,9 @@ const RejectedOpening = struct {
         definition.init_state(backend.ptr);
         return @ptrCast(owned);
     }
-    /// The extension reports no consumption, so the callback's whole slice is
-    /// charged to the caller's allowance before it runs.
+    /// Runs one slice of the diagnostic callback. The extension does not report
+    /// how much work it used, so the callback's whole slice is charged to the
+    /// caller's work budget before the callback runs.
     pub fn advance(self: *RejectedOpening, work: *poll.WorkBudget) error{OutOfMemory}!factories.Progress {
         self.budget = @intCast(work.take(self.instance.portAccess().state().limits.callback_quantum.count()));
         if (self.budget == 0) return .yielded;

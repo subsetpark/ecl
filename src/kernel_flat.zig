@@ -1,25 +1,28 @@
-//! Shared typed machinery for monomorphic flat-leaf kernels.
+//! Shared typed code for monomorphic kernels over flat leaves.
 //!
-//! Three pieces live here and nothing else does:
+//! The file holds three main pieces:
 //!
-//!   * `FlatCursor` — an absolute logical position plus the rule for choosing
+//!   * `FlatCursor`: an absolute logical position, and the rule for choosing
 //!     the next half-open range. A range is bounded by the caller's remaining
-//!     kernel budget and by the kernel quantum, is charged before it runs, and
-//!     an incomplete operation yields once at that chunk boundary rather than
-//!     once per element.
-//!   * `Block` and the fault protocol — a bounded staging block with one fault
+//!     kernel budget and by the kernel quantum, and it is charged before it
+//!     runs. As a result, an incomplete operation yields once at a range
+//!     boundary rather than once per element.
+//!   * `Block` and the fault protocol: a bounded staging block with one fault
 //!     flag. A block that faults is replayed through the same scalar semantics
-//!     the generic path uses, so the reported index, kind, message, and data are
-//!     the scalar path's. Nothing is stored until a block is known clean, which
-//!     is what lets a result share an input's buffer without destroying the
-//!     evidence the replay needs.
-//!   * `Family` — the comptime loop generator. One instantiation per
-//!     (element in, element in, element out) triple, with the operation's body
-//!     inlined, so the loop the CPU runs has no representation switch in it.
+//!     that the generic path uses, so the reported index, kind, message, and
+//!     data are the scalar path's. Nothing is stored until a block is known to
+//!     be free of faults. This rule lets a result share an input's buffer
+//!     without destroying the input values that the replay needs.
+//!   * The loop families (`InfallibleFamily`, `CheckedFamily`, and
+//!     `VectorFamily`): comptime loop generators. Each family is instantiated
+//!     once per triple of left element, right element, and output element
+//!     types, with the operation's body inlined. As a result, the loop that
+//!     the CPU runs contains no switch on representation.
 //!
-//! This file imports the heap capabilities and `kernel_support`, and nothing
-//! else on purpose: `list.atUnchecked` and `OwnedValueBuffer` are the boxed
-//! route, and a typed loop that could reach them would not be a typed loop.
+//! This file deliberately imports only the heap capabilities and
+//! `kernel_support`. `list.atUnchecked` and `OwnedValueBuffer` belong to the
+//! boxed path, and a typed loop that could call them would not be a typed
+//! loop.
 const std = @import("std");
 const heap = @import("heap.zig");
 const support = @import("kernel_support.zig");
@@ -37,15 +40,15 @@ pub const Chunk = struct {
     }
 };
 
-/// The staging block size. Small enough to live on the native stack and to keep
-/// a faulting replay short; large enough that the per-block bookkeeping is
-/// noise next to the loop body.
+/// The staging block size. The block is small enough to fit on the native
+/// stack and to keep a faulting replay short. It is also large enough that the
+/// per-block bookkeeping costs little compared with the loop body.
 pub const block_size: usize = 256;
 
-/// An exact-width character result selected after a bounded profiling pass.
-/// Text and arithmetic kernels share this capability so width selection and
-/// narrowing stores have one implementation. The union switch happens once
-/// per block; each copy loop itself is monomorphic.
+/// A character result of exact width, where the width is chosen after a
+/// bounded profiling pass. Text kernels and arithmetic kernels share this type,
+/// so that width selection and narrowing stores have one implementation. The
+/// union switch happens once per block, and each copy loop is monomorphic.
 pub const CodepointWriter = union(enum) {
     char1: heap.LeafWriter(.leaf_char1),
     char2: heap.LeafWriter(.leaf_char2),
@@ -93,12 +96,12 @@ pub const CodepointWriter = union(enum) {
     }
 };
 
-/// Chooses the next range without touching the budget, so the rule itself is
-/// testable in isolation. Returns null exactly when the operation is complete.
+/// Returns the next range without charging the budget, so that the rule can
+/// be tested in isolation. Returns null exactly when the operation is complete.
 ///
-/// At least one element is always planned: a zero-length range would let a
-/// cursor spin without progress when the interval is exhausted, and the charge
-/// itself is what resets that interval.
+/// The range always holds at least one element. A zero-length range would let
+/// a cursor loop without progress when the interval is exhausted, because
+/// charging a range is what resets the interval.
 pub fn planRange(index: usize, length: usize, remaining: usize, quantum: usize) ?Chunk {
     std.debug.assert(index <= length);
     std.debug.assert(quantum != 0);
@@ -109,9 +112,10 @@ pub fn planRange(index: usize, length: usize, remaining: usize, quantum: usize) 
     return .{ .start = index, .end = index + count };
 }
 
-/// An absolute position in one typed operation. Cursors carry the absolute
-/// index rather than a per-chunk local one so a fault reports a logical index
-/// and a resumption cannot silently restart an interval.
+/// An absolute position in one typed operation. A cursor holds the absolute
+/// index rather than an index local to one range. As a result, a fault reports
+/// a logical index, and a resumed operation cannot silently restart an
+/// interval.
 pub const FlatCursor = struct {
     index: usize = 0,
     length: usize,
@@ -124,16 +128,18 @@ pub const FlatCursor = struct {
         return self.index == self.length;
     }
 
-    /// Reserves and charges the next range. The charge lands on the unit's one
-    /// kernel budget, whose refill polls at the interval boundary,
-    /// so cancellation surfaces here as an error rather than as a missed check.
-    /// Element accounting is deliberately conservative: a copied or gathered
-    /// element is charged like a computed one.
+    /// Reserves and charges the next range, or returns null when the
+    /// operation is complete. The charge goes to the fiber's single kernel
+    /// budget. When that budget is refilled at the interval boundary, the
+    /// refill checks for cancellation, so cancellation appears here as an
+    /// error rather than as a missed check. Element accounting is deliberately
+    /// conservative: a copied or gathered element is charged like a computed
+    /// one.
     pub fn nextRange(self: *FlatCursor, fiber: *Fiber) MachineError!?Chunk {
         const plan = planRange(
             self.index,
             self.length,
-            fiber.remainingKernelFuel(),
+            fiber.remainingKernelBudget(),
             support.poll_quantum,
         ) orelse return null;
         try fiber.advanceKernel(plan.len());
@@ -142,8 +148,9 @@ pub const FlatCursor = struct {
     }
 };
 
-/// A bounded staged block of results. Whether a checked producer completed is
-/// returned as a nominal status instead of being correlated with this storage.
+/// Returns a bounded block of staged results. A checked producer returns
+/// whether it completed as a separate status (`CheckedStatus`), rather than
+/// encoding that in this storage.
 pub fn Block(comptime Element: type) type {
     return struct {
         const Self = @This();
@@ -168,29 +175,32 @@ pub fn Block(comptime Element: type) type {
 
 pub const CheckedStatus = enum { clean, faulted };
 
-/// Where a checked vector loop writes. A fresh buffer is unread until
-/// published, so a block may be stored before its faults are known. A buffer
-/// that is also an operand holds the input at every position not yet stored.
+/// Where a checked vector loop writes. Nothing reads a fresh buffer until the
+/// result is finished, so a block may be stored there before its faults are
+/// known. A buffer that is also an operand holds the input value at every
+/// position not yet stored.
 pub const Placement = enum { fresh, over_operands };
 
-/// How a checked vector range ended. `faulted` holds the first position a
-/// replay must scan, which is also the first whose operands are still the
-/// input's: the range start for a fresh output, and the first faulting vector
-/// for one written over its operands.
+/// How a checked vector range ended. `faulted` holds the first position that a
+/// replay must scan, which is also the first position whose operands still
+/// hold the input values. For a fresh output, that position is the range
+/// start. For an output written over its operands, it is the start of the
+/// first faulting vector.
 pub const CheckedOutcome = union(enum) { clean, faulted: usize };
 
-// The loop families below are `inline`: a numeric kernel and a scalar
-// program block both run the same instantiation, and each must keep the loop
-// compiled into its own range loop, as it is when it is the only caller.
+// The loop families below are `inline`. A numeric kernel and a scalar program
+// block run the same instantiation, and each of them must have the loop
+// compiled into its own range loop, as happens when it is the only caller.
 
-/// Monomorphic loops whose element types prove that the operation cannot fault.
+/// Returns monomorphic loops for operations whose element types prove that
+/// they cannot fault.
 pub fn InfallibleFamily(comptime Left: type, comptime Right: type, comptime Out: type) type {
     return struct {
         pub const Staging = Block(Out);
 
-        /// leaf x leaf over one range. Both slices are indexed by the absolute
-        /// logical position, which is what makes a resumed chunk read the same
-        /// elements a fault replay would.
+        /// Computes leaf x leaf over one range. Both slices are indexed by the
+        /// absolute logical position, so a resumed range reads the same
+        /// elements that a fault replay would.
         pub inline fn binary(
             comptime body: fn (Left, Right) Out,
             left: []const Left,
@@ -207,8 +217,9 @@ pub fn InfallibleFamily(comptime Left: type, comptime Right: type, comptime Out:
             block.len = range.len();
         }
 
-        /// leaf x scalar. The scalar operand remains one value; the loop reads
-        /// it from a register at stride zero without materializing a broadcast.
+        /// Computes leaf x scalar over one range. The scalar operand remains
+        /// one value: the loop reads it from a register at stride zero and
+        /// does not build a broadcast vector.
         pub inline fn binaryScalarRight(
             comptime body: fn (Left, Right) Out,
             left: []const Left,
@@ -225,8 +236,8 @@ pub fn InfallibleFamily(comptime Left: type, comptime Right: type, comptime Out:
             block.len = range.len();
         }
 
-        /// scalar x leaf, the mirror image; operand order is preserved because
-        /// the operations are not all commutative.
+        /// Computes scalar x leaf over one range. Operand order is preserved,
+        /// because not all operations are commutative.
         pub inline fn binaryScalarLeft(
             comptime body: fn (Left, Right) Out,
             left: Left,
@@ -260,8 +271,9 @@ pub fn InfallibleFamily(comptime Left: type, comptime Right: type, comptime Out:
     };
 }
 
-/// Scalar-classified checked loops. A failure returns before the staged prefix
-/// becomes publishable; the caller replays the original inputs for diagnostics.
+/// Returns checked loops for operations that are classified as scalar. When
+/// the body fails, the loop returns before the staged prefix can be stored,
+/// and the caller replays the original inputs to produce the diagnostic.
 pub fn CheckedFamily(comptime Left: type, comptime Right: type, comptime Out: type) type {
     return struct {
         pub const Staging = Block(Out);
@@ -336,14 +348,16 @@ pub fn CheckedFamily(comptime Left: type, comptime Right: type, comptime Out: ty
     };
 }
 
-/// One vector result and a lane mask of exactly the lanes the scalar body
-/// rejects, so the hot loop can test it once per block and a flagged block's
-/// scalar replay is certain to find its fault.
+/// One vector result, together with a mask of exactly the lanes that the
+/// scalar body rejects. The hot loop can therefore test the mask once per
+/// block, and the scalar replay of a flagged block is certain to find its
+/// fault.
 ///
-/// The mask is all-ones or zero per lane in an integer as wide as `MaskLane`,
-/// the shape a vector compare produces. A `@Vector(lanes, bool)` crossing the
-/// body boundary is lowered on x86 as a packed bitmask and re-expanded, which
-/// costs more than the arithmetic it guards.
+/// Each lane of the mask is all ones or zero, in an integer as wide as
+/// `MaskLane`, which is the shape that a vector compare produces. A
+/// `@Vector(lanes, bool)` passed across the body's boundary is lowered on x86
+/// to a packed bitmask and then expanded again, which costs more than the
+/// arithmetic it guards.
 pub fn MaskedVector(comptime Element: type, comptime MaskLane: type, comptime lanes: comptime_int) type {
     return struct {
         values: @Vector(lanes, Element),
@@ -351,12 +365,14 @@ pub fn MaskedVector(comptime Element: type, comptime MaskLane: type, comptime la
     };
 }
 
-/// Explicit vector loops for a same-width input pair. Full vectors use the
-/// target's suggested width; the scalar callback owns the bounded tail.
+/// Returns explicit vector loops for a pair of inputs of the same width. Full
+/// vectors use the target's suggested width, and the scalar body handles the
+/// bounded tail.
 ///
-/// Each loop writes one range into `dest`, exactly `range.len()` elements: the
-/// output's own range, which may also be the storage of an operand. A loop
-/// reads every operand at a position before it stores that position.
+/// Each loop writes one range into `dest`, exactly `range.len()` elements.
+/// `dest` is the output's own range, which may also be an operand's storage.
+/// A loop therefore reads every operand at a position before it stores that
+/// position.
 pub fn VectorFamily(
     comptime Left: type,
     comptime Right: type,
@@ -373,7 +389,7 @@ pub fn VectorFamily(
         const LaneMask = @Vector(lanes, MaskLane);
         pub const Masked = MaskedVector(Out, MaskLane, lanes);
 
-        /// A lane condition in the mask shape `Masked` carries.
+        /// Returns a lane condition in the mask shape that `Masked` holds.
         pub fn mask(condition: FaultMask) LaneMask {
             const none: LaneMask = @splat(0);
             const all: LaneMask = @splat(std.math.maxInt(MaskLane));
@@ -382,9 +398,10 @@ pub fn VectorFamily(
         const Fault = error{Fault};
 
         /// The two bodies of a checked operation. `vector` masks exactly the
-        /// lanes `scalar` rejects, because a block declared faulted is replayed
-        /// through the scalar authority, which must then find its fault. A
-        /// unary family's bodies take the one operand.
+        /// lanes that `scalar` rejects. This is required because a block
+        /// marked as faulted is replayed through `scalar`, which defines the
+        /// correct result and must then find the fault. In a unary family,
+        /// the bodies take one operand.
         pub const Checked = if (Right == void) struct {
             vector: fn (LeftVector) Masked,
             scalar: fn (Left) Fault!Out,
@@ -397,9 +414,10 @@ pub fn VectorFamily(
             dest[offset..][0..lanes].* = values;
         }
 
-        /// Vectors a loop handles per iteration. Spelling a group out lets the
-        /// target pair its loads and stores and pay loop control once per
-        /// group; one vector per iteration ran at about half the bandwidth.
+        /// The number of vectors that a loop handles per iteration. Writing out
+        /// a group lets the target pair its loads and stores and pay for loop
+        /// control once per group. With one vector per iteration, the loop ran
+        /// at about half the bandwidth.
         const unroll = 4;
 
         /// Calls `step.visit` with the offset of each of `vectors` whole
@@ -489,10 +507,12 @@ pub fn VectorFamily(
             }
         }
 
-        /// Into a fresh output, accumulates the fault masks across the whole
-        /// range and reduces them once, instead of reducing and branching on
-        /// every vector. Over its operands, a vector is stored only once known
-        /// clean, so a fault leaves the input intact from that vector on.
+        /// Runs a checked operation over one range. For a fresh output, the
+        /// function accumulates the fault masks across the whole range and
+        /// reduces them once, instead of reducing and branching on every
+        /// vector. For an output over its operands, a vector is stored only
+        /// after it is known to be free of faults, so a fault leaves the input
+        /// intact from that vector onward.
         inline fn checkedRange(
             comptime placement: Placement,
             comptime body: Checked,
@@ -502,9 +522,9 @@ pub fn VectorFamily(
         ) CheckedOutcome {
             std.debug.assert(dest.len == range.len());
             if (placement == .over_operands) return checkedOverOperands(body, source, range, dest);
-            // Counting whole vectors keeps one induction variable; stepping an
+            // Counting whole vectors keeps one induction variable. Stepping an
             // index by `lanes` against `index + lanes <= end` kept two, and the
-            // loop control cost more than the arithmetic.
+            // loop control then cost more than the arithmetic.
             const vectors = range.len() / lanes;
             const vector_end = range.start + vectors * lanes;
             var suspect: LaneMask = @splat(0);
@@ -526,9 +546,10 @@ pub fn VectorFamily(
             return if (@reduce(.Or, suspect) == 0) .clean else .{ .faulted = range.start };
         }
 
-        /// Vectors computed before one mask test over a buffer written in
-        /// place. They wait in registers until the group is known clean;
-        /// testing every vector cost more than its arithmetic.
+        /// The number of vectors computed before one mask test, for a buffer
+        /// written in place. The vectors stay in registers until the group is
+        /// known to be free of faults. Testing every vector separately cost
+        /// more than its arithmetic.
         const over_operands_group = 8;
 
         inline fn checkedOverOperands(comptime body: Checked, source: anytype, range: Chunk, dest: []Out) CheckedOutcome {
@@ -679,9 +700,9 @@ pub fn VectorFamily(
     };
 }
 
-/// The block size a cursor may plan for at once: staging is bounded by the
-/// block, so a range longer than one block is executed one block at a time
-/// within the same charged chunk.
+/// Returns the part of `range` that starts at `offset` and holds at most one
+/// block. Staging is bounded by the block size, so a range longer than one
+/// block runs one block at a time within the same charged range.
 pub fn blockRange(range: Chunk, offset: usize) Chunk {
     std.debug.assert(offset <= range.len());
     const start = range.start + offset;
@@ -689,22 +710,19 @@ pub fn blockRange(range: Chunk, offset: usize) Chunk {
     return .{ .start = start, .end = end };
 }
 
-/// Why an index cannot select from a collection, and where it is.
+/// The reason an index cannot select from a collection, and the index's
+/// position.
 pub const IndexFault = struct {
     kind: enum { negative, out_of_bounds },
     position: usize,
 };
 
-/// The fault of the first index in `indices` that is negative or not below
-/// `count`, with its position in `indices`, or null when every index selects. Read as unsigned, a negative
-/// index is also past `count`, so the common case is one vector compare per
-/// lane group folded into a flag; only a flagged slice is rescanned in order,
-/// so the reported fault is the first one a sequential check would meet. A
-/// byte index cannot reach a collection longer than a byte's range.
-/// Copies `items` into `out`, which may overlap it in either direction, 64
-/// bytes a trip with every load of a trip before its stores. The `@memmove`
-/// this replaces for long runs goes to compiler_rt, whose loop LLVM 22 (Zig
-/// 0.17.1) leaves at one 16-byte vector a trip; the tail stays `@memmove`.
+/// Copies `items` into `out`, which may overlap `items` in either direction.
+/// The function copies 64 bytes per iteration, and it performs every load of
+/// an iteration before that iteration's stores. A plain `@memmove` of a long
+/// run calls compiler_rt, whose loop LLVM 22 (Zig 0.17.1) compiles to one
+/// 16-byte vector per iteration. The function therefore copies long runs
+/// itself, and it uses `@memmove` only for short runs and for the tail.
 pub fn moveBytes(out: []u8, items: []const u8) void {
     std.debug.assert(out.len == items.len);
     const len = items.len;
@@ -715,7 +733,8 @@ pub fn moveBytes(out: []u8, items: []const u8) void {
     const source = @intFromPtr(items.ptr);
     if (destination == source) return;
     if (destination < source or destination >= source + len) {
-        // Forward: a trip stores only below the sources still to be read.
+        // Forward copy: each iteration stores only below the source bytes
+        // that are still to be read.
         var at: usize = 0;
         while (at + trip <= len) : (at += trip) {
             var lanes: [4]Lane = undefined;
@@ -724,7 +743,8 @@ pub fn moveBytes(out: []u8, items: []const u8) void {
         }
         @memmove(out[at..], items[at..]);
     } else {
-        // Backward: the destination lies above, so start from the end.
+        // Backward copy: the destination lies above the source, so the copy
+        // starts from the end.
         var end = len;
         while (end >= trip) : (end -= trip) {
             const at = end - trip;
@@ -753,6 +773,15 @@ test "moveBytes copies disjoint and overlapping runs in both directions" {
     }
 }
 
+/// Returns the fault of the first index in `indices` that is negative or not
+/// below `count`, with its position in `indices`, or null when every index
+/// selects an element. Read as an unsigned number, a negative index is also at
+/// or above `count`. The common case therefore needs one vector compare per
+/// lane group, folded into one flag. Only when the flag is set does the
+/// function scan the indices again in order, so the reported fault is the
+/// first one that a sequential check would find. A byte index cannot be out of
+/// bounds for a collection longer than a byte's range, so the function then
+/// returns null at once.
 pub fn firstIndexFault(comptime Index: type, indices: []const Index, count: usize) ?IndexFault {
     comptime std.debug.assert(Index == u8 or Index == i64);
     if (Index == u8 and count > std.math.maxInt(u8)) return null;
@@ -785,15 +814,18 @@ pub fn firstIndexFault(comptime Index: type, indices: []const Index, count: usiz
 test "range planning bounds by budget quantum and remaining length" {
     // A complete operation plans nothing.
     try std.testing.expect(planRange(4, 4, 100, 100) == null);
-    // The shortest of remaining length, budget, and quantum wins.
+    // The range length is the smallest of the remaining length, the budget,
+    // and the quantum.
     try std.testing.expectEqual(Chunk{ .start = 0, .end = 3 }, planRange(0, 3, 100, 100).?);
     try std.testing.expectEqual(Chunk{ .start = 0, .end = 8 }, planRange(0, 100, 8, 100).?);
     try std.testing.expectEqual(Chunk{ .start = 0, .end = 5 }, planRange(0, 100, 8, 5).?);
     // Positions are absolute across the full input.
     try std.testing.expectEqual(Chunk{ .start = 90, .end = 100 }, planRange(90, 100, 32, 32).?);
-    // An exhausted interval still makes progress; the charge resets it.
+    // An exhausted interval still produces a range of one element, because
+    // charging that range resets the interval.
     try std.testing.expectEqual(Chunk{ .start = 0, .end = 1 }, planRange(0, 100, 0, 32).?);
-    // ceil(n / budget) advances, never O(n): 100 elements at budget 8 is 13.
+    // The number of advances is ceil(n / budget), not O(n): 100 elements at
+    // budget 8 take 13 advances.
     var cursor = FlatCursor.init(100);
     var advances: usize = 0;
     while (planRange(cursor.index, cursor.length, 8, 32)) |plan| : (advances += 1) {
@@ -822,8 +854,8 @@ test "infallible and checked blocks have distinct publication outcomes" {
     Ints.binaryScalarLeft(add, 1000, &right, .{ .start = 2, .end = 4 }, &block);
     try std.testing.expectEqualSlices(i64, &.{ 1030, 1040 }, block.written());
 
-    // One overflow marks the block, whatever its position, and the clean
-    // elements are not published from a faulted block.
+    // One overflow marks the whole block as faulted, whatever its position,
+    // and no clean element of a faulted block is stored.
     const CheckedInts = CheckedFamily(i64, i64, i64);
     const checked_add = struct {
         fn body(a: i64, b: i64) error{Fault}!i64 {
@@ -872,8 +904,9 @@ test "a long range is executed one bounded block at a time" {
 }
 
 fn typedWriteFailureProbe(allocator: std.mem.Allocator) !void {
-    // The typed output path a flat loop uses: one exact-size writer, block
-    // stores, one consuming publish. The staging block itself never allocates.
+    // This probe exercises the typed output path that a flat loop uses: one
+    // writer of exact size, one store per block, and one `finish` that
+    // consumes the writer. The staging block itself never allocates.
     var cleanup = heap.testing.Cleanup.init(allocator);
     defer cleanup.deinit();
     var writer = try heap.LeafWriter(.leaf_i64).init(allocator, block_size + 1);

@@ -1,9 +1,11 @@
-//! Reproducible WorkDriver characterization through the public Session surface.
+//! A reproducible benchmark of work drivers, measured through the public
+//! Session interface.
 //!
-//! The build runs this source twice. The timing artifact uses the ordinary
-//! runtime, while the counter artifact enables compile-time machine counters.
-//! Keeping those passes separate prevents instrumentation from becoming part
-//! of the wall/CPU baseline it is intended to explain.
+//! The build compiles this source twice. The timing artifact uses the ordinary
+//! runtime, and the counter artifact enables the machine's compile-time
+//! counters. The two runs are kept separate so that the instrumentation does
+//! not become part of the wall-clock and CPU baseline that it is meant to
+//! explain.
 const std = @import("std");
 const builtin = @import("builtin");
 const ecl = @import("ecl-internal");
@@ -317,10 +319,10 @@ fn runLatency(
     }
 }
 
-/// Isolates the per-operation first-frame allocation identified by the
-/// allocation-budget suite. The focused range stops at 65,536 because that is
-/// enough to expose linear allocation while keeping the durable full run
-/// proportionate to the general throughput cases.
+/// Measures, in isolation, the allocation of the first frame in each
+/// operation, which the allocation-budget suite identified. The range of sizes
+/// stops at 65,536, because that is enough to show linear allocation while it
+/// keeps the full run in proportion to the general throughput cases.
 fn runCursorStorage(
     io: std.Io,
     out: *std.Io.Writer,
@@ -342,9 +344,10 @@ fn runCursorStorage(
     }
 }
 
-/// Exercises a parent cursor repeatedly completing a structural comparison
-/// child. This is the focused case that distinguishes conservative integer
-/// handoff from one explicit parent/child allowance.
+/// Measures a parent cursor that repeatedly runs a child cursor for a
+/// structural comparison until the child completes. This case distinguishes a
+/// conservative handoff of an integer budget from one explicit budget allowance
+/// shared by parent and child.
 fn runNestedCursorBatching(
     io: std.Io,
     out: *std.Io.Writer,
@@ -370,9 +373,9 @@ fn runNestedCursorBatching(
     }
 }
 
-/// Exercises many small result materializers nested under one membership
-/// cursor without invoking structural equality. Each singleton needle builds
-/// a one-element result before the outer result is materialized.
+/// Measures many small result materializers nested under one membership
+/// cursor, without structural equality. Each single-element needle builds a
+/// one-element result before the outer result is materialized.
 fn runMaterializerBudget(
     io: std.Io,
     out: *std.Io.Writer,
@@ -398,10 +401,11 @@ fn runMaterializerBudget(
     }
 }
 
-/// Repeated application continuations: an unrecognized `each` body, an empty
-/// `times` body that dispatches no form, and a two-word `times` body. These
-/// isolate what each finished application costs the scheduler, separately
-/// from the body's own dispatch.
+/// Measures repeated application continuations with three bodies: an `each`
+/// body that is not a recognized idiom, an empty `times` body that dispatches
+/// no form, and a two-word `times` body. These cases measure what each
+/// finished application costs the scheduler, separately from the dispatch of
+/// the body itself.
 fn runApplicationContinuations(
     io: std.Io,
     out: *std.Io.Writer,
@@ -437,10 +441,11 @@ fn runApplicationContinuations(
     }
 }
 
-/// Separates a cold canonical qualified call from repeated execution of one
-/// reader-owned call site. The quotation passed to `times` is one stable code
-/// root, so every iteration after the first is eligible for the same cache
-/// entry without changing the called module or binding.
+/// Measures the first canonical qualified call separately from repeated
+/// execution of one call site that the reader created. The quotation passed to
+/// `times` is one stable code list, and the called module and binding do not
+/// change. Therefore every iteration after the first finds the definition
+/// already cached in the cell that the word occurrence links to.
 fn runQualifiedCallSite(
     io: std.Io,
     out: *std.Io.Writer,
@@ -466,8 +471,9 @@ fn runQualifiedCallSite(
     }
 }
 
-/// Keeps the outer qualified call identical in both variants and isolates the
-/// repeated direct lookup of one word defined in the running module image.
+/// Measures the repeated direct lookup of one word defined in the running
+/// module image. The outer qualified call is identical in both variants, so
+/// only the inner lookup differs.
 fn runModuleLocalCallSite(
     io: std.Io,
     out: *std.Io.Writer,
@@ -559,8 +565,9 @@ pub fn main(init: std.process.Init) !void {
     else
         try out.writeAll("case,workers,size,allocations,peak_bytes,root_polls,root_logical_transitions,root_driver_resumes,root_application_resumes,root_scheduler_handoffs\n");
     if (custom_source) |source| {
-        // One Session per process lets an external driver alternate artifacts
-        // and discard exactly one warmup independently of instrumentation.
+        // With one Session per process, an external driver can alternate
+        // between the two artifacts and discard exactly one warmup run,
+        // regardless of instrumentation.
         try printCase(init.io, out, mode, custom_workers, 0, .{
             .name = "custom",
             .setup = custom_setup,

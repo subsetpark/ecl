@@ -1,11 +1,11 @@
-# DoD-28: invalid candidates are never implicitly repaired or reclassified. A
-# malformed argument is reported by the word that meets it.
+# Invalid candidates are never implicitly repaired or reclassified. A
+# malformed argument is reported by the word that receives it.
 `table
 (table? rows from-rows from-records select rename
  with-column inner-join left-join-with rows records)
 import
 
-# table? answers 0 for every convention mismatch, and only for those.
+# table? returns 0 for every convention mismatch, and only for those.
 5 table? io.pp
 {} table? io.pp
 {"a" [1 2] "b" [3]} table? io.pp
@@ -27,8 +27,8 @@ import
 ({"id" [1 2]} {"cid" [2] "n" ["y"]} [["id" "cid"]] {} left-join-with) @attempt `err at `kind at
 io.pp
 
-# Core put can forge an invalid candidate; the next boundary rejects it and
-# core reflection keeps telling the truth.
+# Core put can create an invalid candidate. The next table word that requires
+# a table rejects it, and core reflection still reports it accurately.
 {"a" [1 2]} "b" [9] put `broken set
 broken type io.pp
 broken table? io.pp
