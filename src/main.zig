@@ -1,3 +1,20 @@
+//! The `ecl` command, which is the only host of a Session.
+//!
+//! `entry` reads the startup directory and the environment entries once, and
+//! every command that starts a Session passes the same `Startup` value to it,
+//! so all Sessions of one command run against the same host inputs. Project
+//! root discovery starts at that startup directory.
+//!
+//! Each command that evaluates source creates one `CliRuntime`. The runtime
+//! holds the writer buffers, the writers, the filesystem root storage, and the
+//! Session, because the Session holds pointers into the other fields until it
+//! is destroyed. When Session construction fails, the runtime holds no live
+//! Session.
+//!
+//! The command constructs the line editor only when standard input is a
+//! terminal and no arguments were given. Every other mode (a script, `-e`,
+//! source text, or standard input that is not a terminal) runs its source as
+//! one submission through the same `Session.runUnit` that the REPL uses.
 const std = @import("std");
 const ecl = @import("ecl-internal");
 /// The errors of the command-line entry point. `HostConfigReported` means that

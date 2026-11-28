@@ -749,6 +749,11 @@ pub fn build(b: *std.Build) void {
         "formal_values",
         @embedFile("design/formal/values.pant"),
     );
+    audit_options.addOption(
+        []const u8,
+        "interpreter_doc",
+        @embedFile("design/INTERPRETER.md"),
+    );
     audit_mod.addOptions("source_audit_options", audit_options);
     const audit_exe = b.addExecutable(.{ .name = "ecl-source-audit", .root_module = audit_mod });
     const run_audit = addCheckCommand(b, "source audit", .always);
@@ -992,7 +997,7 @@ pub fn build(b: *std.Build) void {
             "fs: streaming publication enforces total limits and rollback",
             "fs: directory kinds and child errors retain public type precedence and context",
             "fs: concurrent symlink replacement cannot escape retained roots",
-            "fs: open writers and lock waiters hold no live-operation slot",
+            "fs: open writers and lock waiters hold no admission permit",
             "fs: completed operations release admission before the next call",
             "fs: direct writers serialize chunks and preserve validation before admission",
             "fs: direct writer finalization joins admitted chunks",

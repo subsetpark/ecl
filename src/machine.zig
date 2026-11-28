@@ -3409,7 +3409,10 @@ pub const Fiber = struct {
     /// the word's cell holds, or, when the cell is empty, the definition that
     /// one resolution against the current view finds, which the registry is
     /// asked to store in the cell. The turn keeps the definition alive,
-    /// because the turn is a reader of the directory that owns it.
+    /// because the turn is a reader of the directory that owns it. Unlike
+    /// dispatch, this function never loads a module: a word whose module is
+    /// not registered returns null, and the reader treats it as a word it
+    /// knows nothing about.
     pub inline fn denoted(self: *Fiber, word: value.Symbol) error{OutOfMemory}!?*env.Definition {
         if (env.isCell(word.link)) if (self.cells.of(word.link).definition.load(.seq_cst)) |definition| return definition;
         return self.resolveDenoted(word);

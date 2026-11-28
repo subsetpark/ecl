@@ -3,6 +3,12 @@
 //! application sets a soft floor, which moves down on demand, and afterwards
 //! the application restores the values that its quotation only read. All code
 //! that reads or moves the floor is in this file.
+//!
+//! Floors nest. Code that sets a floor over another floor keeps the floor
+//! beneath as one `Beneath` value and restores it when it closes. A boundary
+//! or an isolated application sets a hard floor, so a soft floor beneath it
+//! admits nothing while that boundary or application is open. Underflow
+//! happens only at the lowest hard floor.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");

@@ -13,6 +13,10 @@
 //! - Only one reader may be pending at a time.
 //! - Writers are served in FIFO order of their tickets, so each call's bytes
 //!   stay contiguous however the scheduler interleaves the writers' chunks.
+//!
+//! Below the FIFO turns, the console serializes each whole write, and the
+//! text words write at that same level. Therefore a text write can appear
+//! between the chunks of a concurrent byte write, but never inside one chunk.
 const std = @import("std");
 const heap = @import("heap.zig");
 const external = @import("external.zig");

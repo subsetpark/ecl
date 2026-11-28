@@ -13,6 +13,11 @@ pub const abi_version: u32 = 26;
 pub const max_error_message_bytes: u32 = 4096;
 pub const max_guest_scalar_bytes: u32 = 4096;
 pub const max_builder_slots: u32 = 1024;
+/// The largest continuation record that a native callback may keep across
+/// yields. A continuation record contains only scalar state, tagged scalar
+/// unions, and fixed buffers (the SDK rejects anything else at compile time).
+/// The ceiling is large enough for bulk decoding to keep its state without
+/// the extension holding any allocation authority.
 pub const max_continuation_state_bytes: u32 = 8192;
 pub const max_continuation_alignment: u32 = 64;
 /// The maximum number of steps in a `read_path` path. Because of this bound,

@@ -4,6 +4,20 @@
 //! directory operation opens its own descriptor before it releases the
 //! lifetime lock. A lock handle has a type distinct from a directory handle,
 //! so one cannot be used as the other.
+//!
+//! Only a staging directory creates a dependency group for the handles opened
+//! beneath it. A child directory, an enumeration, or a streamed file opened
+//! from a stage, or from a directory that itself depends on a stage, joins
+//! that group permanently, and a transfer of its task scope ownership does
+//! not remove it. Committing the stage first stops admission, then closes the
+//! group and waits until every dependent handle has closed and no admitted
+//! operation still uses the stage's descriptor, and only then renames the
+//! stage into place. A handle opened from an ordinary directory is
+//! independent of that directory, so closing the directory leaves it open.
+//!
+//! An enumeration copies each entry's name into a fixed-size result while it
+//! holds the lifetime lock. Neither a later read nor closure can then
+//! invalidate the bytes that the caller holds.
 const std = @import("std");
 const heap = @import("heap.zig");
 const external = @import("external.zig");

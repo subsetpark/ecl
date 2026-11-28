@@ -1,5 +1,21 @@
 //! A port that fetches a snapshot of a Git repository over HTTPS. It uses only
 //! the native SDK. The C backend owns every native object that it creates.
+//!
+//! One `fetch` controller invocation owns the complete libgit2 object graph
+//! and a private scratch repository until the invocation returns, and the
+//! controller is joined before the resource is cleaned up. libgit2's options
+//! and allocator are global to the process. Therefore one library mutex in
+//! `snapshot.c` covers initialization, configuration, allocator selection,
+//! fetch, export, and destruction of the graph. A request never changes the
+//! process environment or working directory.
+//!
+//! Cancellation is checked while the request waits for the library mutex and
+//! throughout the backend work, and the deadline bounds network waits.
+//! Cancellation never releases ownership before the controller has returned.
+//! The allocation budget, the deadline, and cancellation bound a correct
+//! backend. They do not isolate it from the process or terminate it by force.
+//! The snapshot is streamed through the exchange's byte endpoint, and the
+//! structured result holds the resolved commit.
 const std = @import("std");
 const ecl = @import("ecl-native");
 const c = @import("c");

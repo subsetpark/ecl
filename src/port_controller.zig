@@ -1,8 +1,11 @@
 //! Runs port work on controller threads. A backend supplies typed work and a
 //! retirement callback that runs after the work's thread has been joined. The
 //! extension ABI is only one of the backends that submit work. No scheduler
-//! worker ever joins a controller thread. In this file, the type parameter
-//! `Record` is a port's state record.
+//! worker ever joins a controller thread. A reaper thread joins finished jobs
+//! and runs their retirement callbacks, so a blocked backend never delays
+//! another resource's retirement, and closing a task scope never blocks a
+//! scheduler worker. In this file, the type parameter `Record` is a port's
+//! state record.
 const std = @import("std");
 const scheduler = @import("scheduler.zig");
 

@@ -2,6 +2,52 @@
 //! its native library (the loaded shared library, or the statically linked
 //! descriptor), and it tracks the references that keep each instance alive
 //! within a Session.
+//!
+//! A dynamic `.eclmod` library and a descriptor linked into the binary enter
+//! the same `LoadCursor`. They differ only in `LibraryPin`: a linked descriptor
+//! has no shared library to open or close. A loaded library stays open for the
+//! rest of the Session, so there is no native hot reload.
+//!
+//! Host configuration is copied, validated, and sorted by module name once, in
+//! `Owner.initConfigured`. Instance publication finds a module's configuration
+//! by binary search over that immutable array. The lookup selects no library,
+//! because the ordinary loader finds the library. No extension-facing operation
+//! accepts a module name, so an extension can read only its own configuration.
+//!
+//! The owner moves through three phases, each a distinct type, so that worker
+//! code cannot run a later phase early:
+//!
+//! 1. `Owner` (open). Workers load modules and call native words through
+//!    `Loader`.
+//! 2. `ClosingOwner`, created by `Owner.closeCalls`. New loads, calls, and port
+//!    creation are refused while the Session joins its tasks and resources and
+//!    drains retirement.
+//! 3. `SettledOwner`, created by `ClosingOwner.settle`. Settling destroys the
+//!    port owners, which joins their controllers, drains the release domain,
+//!    and then destroys the descriptor and closes the library of every
+//!    retired instance. The Session calls it after every other pin holder has
+//!    been released.
+//!
+//! An instance outlives every allocation charged to its native-memory account:
+//!
+//! 1. What the structure holds. `InstanceState` holds the reference count of
+//!    pins, and the bytes in use and the limit, under `memory_mutex`.
+//! 2. Who writes it and who reads it. Native definitions, exported
+//!    capabilities, call transactions, and native resource and operation
+//!    records hold pins. Extension code allocates through the instance's
+//!    `abi.NativeMemory` from scheduler workers and controllers.
+//! 3. Why the invariant holds.
+//!    1. A holder takes its pin before its first allocation;
+//!       `ModuleInstance.retainCall` refuses once the owner is closing.
+//!    2. A holder frees what it charged before it releases its pin.
+//!    3. Releasing the last pin only queues the instance in the release
+//!       domain. `InstanceState.advanceRetirement` runs the extension's
+//!       `retire` callback in bounded steps, and `allocateNative` and
+//!       `resizeNative` fail once the count is zero, so retirement admits no
+//!       new allocation.
+//!    4. Only `ClosingOwner.settle` destroys the descriptor and closes the
+//!       library, and it does so only for instances that have finished
+//!       retirement, after it has drained the release domain.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -105,7 +151,10 @@ pub const Loading = union(enum) {
 
 /// A cursor that loads one module. It owns the opened native library and the
 /// validator that is copying the library's descriptor. One call to `advance`
-/// performs at most as much work as the caller's work budget allows.
+/// performs at most as much work as the caller's work budget allows. The
+/// cursor first validates and copies the whole descriptor, then initializes
+/// the instance state in bounded steps, and then publishes the module image
+/// in one step. A failure in any phase publishes nothing.
 pub const LoadCursor = struct {
     loader: *Loader,
     state: State,

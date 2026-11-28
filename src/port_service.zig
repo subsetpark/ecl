@@ -1,6 +1,15 @@
 //! The resource record that every native port backend uses. It runs the
 //! resource's controller lanes, and it orders the resource's publication,
 //! cancellation, and cleanup.
+//!
+//! An operation declared as a finalizer seals the resource. Admission of a
+//! finalizer stops all later admission in the same locked step that queues
+//! it, so no operation can be admitted behind it. Before the finalizer's
+//! callback runs, the record closes the group of dependent children, waits
+//! until that group has closed, and waits until no admitted operation still
+//! uses the resource's state. Admission never reopens, even when the
+//! finalizer fails, because a failed finalizer's private state stays owned
+//! until the resource's joined cleanup.
 const ResourceBackend = @import("native_port.zig").ResourceBackend;
 const std = @import("std");
 const heap = @import("heap.zig");

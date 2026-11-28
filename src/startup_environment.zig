@@ -1,5 +1,10 @@
-//! The host's environment variables as they were when the session started.
-//! Evaluation and child processes both read this copy, and it never changes.
+//! The host's environment variables as they were when the Session started.
+//! `getenv` reads only this copy, and the copy never changes, so a program
+//! reads one fixed environment and no primitive races with a change to the
+//! process environment. A child process does not inherit the copy: each
+//! process specification supplies its child's complete environment, so an
+//! entry reaches a child only through a value that the program read with
+//! `getenv`.
 const std = @import("std");
 const poll = @import("poll.zig");
 

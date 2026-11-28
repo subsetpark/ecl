@@ -263,6 +263,19 @@ fn isControl(codepoint: u21) bool {
 }
 
 pub const ClassifyProgress = poll.Progress(Classification);
+/// A cursor that classifies one whole token as an integer, a float, or a
+/// symbol. Source literals and string-to-number conversions both use it, so
+/// the two always agree on what a spelling denotes.
+///
+/// Each call to `advance` consumes one byte of the token. A decimal float
+/// keeps only a bounded prefix of its significant digits, together with a
+/// sticky flag that records whether any discarded digit is nonzero. When the
+/// token ends, `finishFloat` writes that prefix and an adjusted exponent into
+/// a bounded buffer and rounds to binary64 once. As a result, the conversion
+/// never rescans a token whose length the user controls, and it never scales
+/// a significand and an exponent that were rounded separately. The explicit
+/// exponent saturates at a limit that grows with the token's length, so a
+/// long fraction and an exponent that cancels it still denote the same value.
 pub const ClassifyCursor = struct {
     token: []const u8,
     unsigned: []const u8,

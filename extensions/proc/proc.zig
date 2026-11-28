@@ -1,6 +1,38 @@
 // zlint-disable homeless-try suppressed-errors -- zlint 0.9.1 cannot resolve SDK error unions or scope suppression to individual lines.
 // Zig validates callback signatures. Teardown deliberately ignores endpoint/wait errors to join the child and drain activities.
 //! The bundled subprocess port. It uses only the public native SDK.
+//!
+//! Each child is spawned as the leader of a new process group, and its
+//! environment is exactly the one that the process specification supplies.
+//! Four activities run beside the controller. `input`, `output`, and `errors`
+//! each move one pipe through its bounded endpoint, so a full endpoint pauses
+//! only the pipe that feeds it. `supervisor` (handler `supervise`) owns the
+//! process group.
+//!
+//! The supervisor ends the group in this order, which `GroupPhase` records:
+//!
+//! 1. It detects that the leader has exited with `waitid(..., WNOWAIT)`, which
+//!    leaves the leader unreaped (`running`).
+//! 2. It sends SIGTERM to the whole group and starts a grace period (`grace`).
+//! 3. When the grace period ends, it sends SIGKILL to the group (`killed`).
+//! 4. Only then does it reap the leader (`reaping`, then `reaped`).
+//!
+//! A `terminate` request starts step 2 early, and a `kill` request sends
+//! SIGKILL at once. In both cases the leader is still reaped only after step 1.
+//!
+//! An unreaped leader keeps its PID reserved, so the group id cannot be reused
+//! by an unrelated process while the supervisor still sends signals to it.
+//! Reaping the leader therefore never cuts short the cleanup of its
+//! descendants.
+//!
+//! A stop request comes from cancellation (`kill`), from shutdown
+//! (`terminate`), or from the `terminate` and `kill` operations. After a stop
+//! request, the output activities discard what they read, and the supervisor
+//! finishes the input endpoint and stops both output endpoints. The `wait`
+//! operation returns once the leader is reaped and the input activity has
+//! finished, without waiting for output readers, so a write failure on the
+//! child's stdin is still reported after the exit status is known. Shutdown
+//! waits until the supervisor has joined.
 const std = @import("std");
 const builtin = @import("builtin");
 const ecl = @import("ecl-native");

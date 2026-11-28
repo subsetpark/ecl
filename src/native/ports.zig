@@ -108,7 +108,7 @@ pub fn Endpoint(comptime P: type, comptime endpoint_name: P.Endpoints.Name) type
                 const controller: *Controller = @ptrCast(self);
                 try controller.builder().apply(.{ .action = .reply_endpoint, .owner = owner, .endpoint = id });
             }
-            /// Receives one message into the controller's received slot, and
+            /// Receives one message, which the controller then holds, and
             /// returns a view of it, or null at end of file. After end of file,
             /// every later call also returns null. While a received message has
             /// not been consumed, another receive fails.

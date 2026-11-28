@@ -132,8 +132,9 @@ pub fn failDefinitionsChanged(fiber: *Fiber) machine.MachineError {
 }
 
 /// The fiber's cache of summaries for the quotations it applied, all
-/// computed in one publication. When the fiber applies a quotation again in
-/// the same root, the summary comes from the cache without a walk. An entry
+/// computed in one publication. When the fiber applies a quotation again,
+/// wherever it runs, the summary comes from the cache without a walk, because
+/// a summary depends only on the quotation and the publication. An entry
 /// holds a reference to its quotation, so the address that the entry is
 /// keyed by cannot be reused by another quotation.
 ///

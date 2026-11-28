@@ -237,6 +237,11 @@ const ParentMembership = union(enum) {
     },
 };
 
+/// The completion object of one parked root unit. A worker-pool root blocks
+/// on it without competing for the worker queue. A cooperative root instead
+/// keeps running other fibers (`runNextCooperative`) until its own wait
+/// completes, because no other thread would run the fiber that completes it,
+/// and a cooperative Session would otherwise deadlock.
 const RootWaiter = struct {
     fiber: *machine.Fiber,
     mutex: std.Io.Mutex = .init,
@@ -502,6 +507,13 @@ const TimerHeap = struct {
     }
 };
 
+/// One parked fiber's wait, on tasks, a deadline, a sleep, external
+/// readiness, or a mailbox. `advanceSetup` creates the registrations in
+/// bounded steps, and the wait becomes active only after every registration
+/// and its timer are in place. Every possible result (a task completion,
+/// cancellation, a timeout, readiness, or a failure) is a candidate for the
+/// one `core.Wait` state. The first candidate is selected, later candidates
+/// are ignored, and only the selected result is delivered and runs cleanup.
 const WaitSet = struct {
     allocator: std.mem.Allocator,
     scheduler: *const WorkerScheduler,
@@ -1348,6 +1360,27 @@ pub const ExternalGroup = opaque {
     }
 };
 
+/// The scheduler's record of one external resource that is attached to a task
+/// scope.
+///
+/// 1. What it holds: a reference to the backend's member, and one count in the
+///    task scope's children. It starts with two references: one for the task
+///    scope's external list and one for the `external.ScopeMembership` token
+///    that the backend receives after the node is linked.
+/// 2. Who changes it: the backend calls `detachExternalMembership` after its
+///    own final cleanup. A scope cancellation cursor may hold a third
+///    reference while it walks the list.
+/// 3. Why the task scope cannot quiesce while cleanup is still running:
+///    1. `detachExternal` unlinks the node under the task scope's mutex and
+///       releases the list's reference, moving any cursor past the node.
+///    2. The cursor's reference and the membership token's reference are
+///       released, in either order.
+///    3. Only the release that drops the last reference destroys the member
+///       and calls `finishExternalDetach`, which decrements the child count
+///       and publishes quiescence.
+///
+///    Therefore scheduler and allocator teardown, which wait for quiescence,
+///    cannot run before the backend's cleanup has finished.
 pub const ExternalNode = struct {
     allocator: std.mem.Allocator,
     scope: *TaskScope,

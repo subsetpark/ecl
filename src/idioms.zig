@@ -3,6 +3,36 @@
 //! expected core builtin where the phrase runs. When no phrase matches, or a
 //! matched phrase's operands do not qualify, execution falls back to the
 //! generic code.
+//!
+//! The registry holds these entries, grouped by the context that submits the
+//! candidate:
+//!
+//!   * `each`: a unary numeric word, a binary numeric word with a constant on
+//!     either side (`(c op)` or `(c swap op)`), `(len)`, which reads the
+//!     stored lengths of the children into a typed result, `(int)` and
+//!     `(float)`, and `(c match?)`. Dictionary inputs keep the generic `each`
+//!     semantics.
+//!   * `zip-with`: a binary numeric word.
+//!   * `fold`, `fold1`, and `scan`: a binary numeric word, including the
+//!     boolean words. Over an int seed and int or byte lanes it runs as one
+//!     typed sequential loop; the `comptime` check below requires a typed plan
+//!     for every such entry. A scan whose word returns 0 or 1 stores a mask. A
+//!     recognized `fold1` starts after the first element of the original
+//!     input, so it never builds a tail. An empty fold returns its seed and a
+//!     singleton `fold1` returns its one element, without running the word.
+//!   * `lex-cmp-with`: `(cmp)` as the element comparator.
+//!   * `stencil`: `(c match?)`, which writes the mask of matching windows
+//!     without building the windows, where every window can be decided on flat
+//!     data and `stencil` would apply the quotation at least once.
+//!   * Phrases continued after a kernel head: `reshape sum`,
+//!     `reshape product`, `where at`, `cons apply`, `cons dip`, and
+//!     `dup grade at`.
+//!
+//! A quotation passed to `each`, `zip-with`, `fold`, `fold1`, or `scan` that
+//! matches no entry may still compile to a scalar program (`compileProgram`).
+//! A finite iteration records the match for each word position in its
+//! `ResolutionPlan`, keyed by the publication counter, so later elements in
+//! the same publication skip the match.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");

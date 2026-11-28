@@ -94,6 +94,10 @@ pub fn autoLoadModule(via: *Loading, name: intern.ModuleName, request: Qualified
 }
 
 /// Loads one found source file without resuming any qualified operation.
+/// Test discovery uses this to load each project file that declares a
+/// module. It takes the same file loading lease as an automatic load of a
+/// module that the file declares, and it checks the same loaded flag, so a
+/// file that either kind of request already loaded is not evaluated again.
 pub fn loadSource(via: *Loading, source: *const module_search.Source) MachineError!void {
     const fiber = via.fiber();
     try via.startDriver(AutoLoadDriver{

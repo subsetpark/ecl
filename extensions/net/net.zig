@@ -1,5 +1,24 @@
 // zlint-disable homeless-try -- zlint 0.9.1 does not resolve the SDK's aliased error unions; Zig validates every callback signature.
 //! The bundled TCP port. It uses only the public native SDK.
+//!
+//! A listener binds and listens during its initialization, so a listener
+//! value is always listening. Accepts run on the `accept` lane, and address
+//! queries run on the independent `control` lane. An accept first takes a
+//! live-connection permit from the shared `Service.State` count, waiting on
+//! its condition while the count is at the maximum, and only then takes one
+//! socket from the kernel backlog. A waiting accept therefore holds no permit
+//! and leaves the peer in the backlog. Closing a connection returns its permit
+//! and wakes every waiting accept. Each listener and connection has a wake
+//! pipe, which cancellation writes to so that a blocked `poll` returns.
+//!
+//! The listener keeps an accepted socket in its own state until the new
+//! connection's initialization takes it through `initializationParent`. The
+//! connection is created as an independent child, so it stays provisionally
+//! owned by the accept exchange until a claim publishes it, and closing the
+//! listener cannot close it afterwards. A connection's two byte streams are
+//! long-running jobs over the common transport. Graceful shutdown finishes the
+//! output stream and waits until its writer has sent the bytes already
+//! accepted. Cancellation instead wakes the jobs through the wake pipe.
 const std = @import("std");
 const builtin = @import("builtin");
 const ecl = @import("ecl-native");

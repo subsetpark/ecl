@@ -1,5 +1,15 @@
 //! Checked arithmetic on scalars and flat leaves, and the pervasive descent
 //! through nested lists and dictionaries.
+//!
+//! A typed operation is selected as an opaque plan (`NumericBinaryPlan`,
+//! `NumericUnaryPlan`, or `NumericReducePlan`), which binds the operand
+//! classes, the result storage, and the range loop. The `support.Kernel`
+//! executor for a plan depends only on the form of its result
+//! (`BinaryKernel`, `ReduceKernel`), so it is compiled once per result form,
+//! and each plan adds only its loop. A class pair with no result class has no
+//! plan and takes the generic path. An operation that does not depend on
+//! operand order compiles one loop per unordered pair, and the other order
+//! runs that loop with its operands exchanged (`mirrorsOnto`).
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");

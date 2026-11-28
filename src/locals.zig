@@ -2,6 +2,15 @@
 //! forms that use no names. The output list starts with a word that moves the
 //! locals off the operand stack, replaces each read of a local with a word
 //! that pushes that local, and ends with a word that drops the locals.
+//!
+//! Each of the three words stores its count or index in its link with
+//! `env.local_operand_flag` set, so dispatch runs it without a lookup. Their
+//! names are reserved (`intern.isReservedWordBytes`), so in every root they
+//! can denote only their core primitives. Slots use the same lowering: the
+//! reader declares a list's slots as the names `.x` through its highest slot.
+//! No symbol has a slot's spelling, so a slot cannot capture a word that the
+//! body writes. Each produced form keeps the source span of the text it came
+//! from, so a diagnostic points at what the user wrote.
 
 const std = @import("std");
 const env = @import("env.zig");

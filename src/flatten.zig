@@ -3,8 +3,11 @@
 //! it runs the list at an execution site, and it caches the result for one
 //! publication. The machine then runs the flattened list. The `Flattened`
 //! record states where each of the flattened list's forms came from and what
-//! each of its guards protects, so nothing that a program observes depends on
-//! which list ran.
+//! each of its guards protects, so failures, call sites, and traces do not
+//! depend on which list ran. The one difference that a program can detect is
+//! that a flattened cleave, spread, `above`, or `below` fails with `domain`
+//! when a publication occurs between its quotations
+//! (`Fiber.recheckFlattened`), as a cleave that runs by its summaries does.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");

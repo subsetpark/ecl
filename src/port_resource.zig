@@ -265,7 +265,9 @@ const ProvisionalResource = struct {
 /// and the memberships that publication replaces, are released only after
 /// every publication lock is released. If the ownership has changed since the
 /// snapshot, the claim retries. If any publication authority was revoked, the
-/// claim is rejected.
+/// claim is rejected. Each entry retains the common resource handle, and
+/// through it the adapter, so releasing the last language value cannot
+/// invalidate a claim that is in progress.
 const PublicationState = struct {
     const Entry = struct {
         cell: ProvisionalResource,

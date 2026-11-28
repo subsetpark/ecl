@@ -193,6 +193,23 @@ const OwnerState = struct {
     }
 };
 
+/// The admission authority for native resources: a live-resource limit and,
+/// for descriptors that can use controllers, the controller executor.
+///
+/// The Session holds one shared owner, which every instance without its own
+/// resource policy uses. `initInstance` creates a private owner for an
+/// instance whose host configuration sets `port_limits`. A private owner
+/// derives its execution mode from the validated descriptor. When every port
+/// kind is cooperative, the owner has no controller executor and may admit
+/// resources without a numeric limit. Otherwise, the owner reserves a finite
+/// executor capacity before any resource is published. Both modes use the same
+/// admission check, ownership transfers, and joined retirement, and both
+/// return capacity only after a resource has been joined.
+///
+/// A private owner reads the shared owner's closing flag through
+/// `root_admission`. Therefore `closeCreation` on the shared owner, which
+/// Session shutdown calls, also stops admission in every private owner, and
+/// the shared owner must outlive every private owner.
 pub const Owner = opaque {
     fn state(self: *Owner) *OwnerState {
         return @ptrCast(@alignCast(self));

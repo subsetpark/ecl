@@ -1,9 +1,19 @@
 //! String interning. The table is append-only and has a fixed number of hash
 //! buckets. Writers take a lock, and readers do not.
 //!
-//! An interned string lives as long as the process. Therefore code that
-//! interns external input of unbounded size can grow this table without
-//! bound. The table never rehashes its bucket chains.
+//! An interned string lives as long as the process, because the table never
+//! frees a spelling. The table also has a fixed capacity (`max_segments`).
+//! Therefore code that interns external input can exhaust the table, and
+//! after that no reader in the process can intern a new spelling. The table
+//! never rehashes its bucket chains.
+//!
+//! For this reason only three paths intern a spelling that comes from input:
+//! reading source (including `parse`), the module loaders, and the `intern`
+//! word. Every other conversion from data to a name, such as `symbol`, uses
+//! `lookupCursor` and fails for a spelling that is not already interned.
+//! Words that decode external bytes produce strings, never symbols. An
+//! interned id never leaves the process: persistence and the native ABI
+//! transmit spelling bytes, and the receiver interns them.
 
 const std = @import("std");
 const poll = @import("poll.zig");

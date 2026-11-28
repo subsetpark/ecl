@@ -626,7 +626,7 @@ fn exploreAdmission(model: AdmissionModel, depth: usize) !void {
     }
 }
 
-test "admission conserves slots, serves waiters first-come, and always drains" {
+test "admission conserves permits, serves waiters first-come, and always drains" {
     try exploreAdmission(.{}, 6);
 }
 

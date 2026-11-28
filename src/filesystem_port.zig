@@ -1294,7 +1294,7 @@ test "filesystem config rejects relative roots, duplicate names, and zero limits
     try std.testing.expect(findRoot(owner.access(), try intern.intern("other")) == null);
 }
 
-test "admission queues in arrival order and hands released slots to the oldest waiter" {
+test "admission queues in arrival order and hands released permits to the oldest waiter" {
     var cleanup = heap.HostOwner.init(std.testing.allocator);
     defer cleanup.cleanup().drain();
     var scratch = std.testing.tmpDir(.{});

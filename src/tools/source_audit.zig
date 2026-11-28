@@ -252,6 +252,7 @@ pub fn main(init: std.process.Init) !void {
     failed = auditResultAdoption() or failed;
     failed = auditKernelDriverStarts() or failed;
     failed = auditUnreferencedDeclarations(init) or failed;
+    failed = auditDesignReferences() or failed;
     if (failed) return error.SourceAuditFailed;
 }
 
@@ -1313,6 +1314,124 @@ fn auditHttpServerWriteSink() bool {
         failed = true;
     }
     return failed;
+}
+
+/// Checks that every Zig identifier that design/INTERPRETER.md cites still
+/// exists, so that a rename or a deletion fails the build instead of leaving
+/// the document stale.
+///
+/// A citation is an inline code span of the form `file.Name` or
+/// `file.Name.member`, optionally followed by an argument list such as `(T)`.
+/// `file` must be the stem of an audited source file, and at least one
+/// component after it must contain an uppercase letter. The second rule skips
+/// ECL words such as `dict.size`, which are written in lowercase. Each
+/// component after the stem must occur as a whole identifier in a source file
+/// with that stem. A bare capitalized identifier, such as `TaskScope`, must
+/// occur in some audited source file. The check does not resolve
+/// declarations, so it catches
+/// names that no longer exist anywhere in the file, not names that moved to
+/// another declaration in the same file.
+fn auditDesignReferences() bool {
+    const doc = source_audit_options.interpreter_doc;
+    var failed = false;
+    var in_fence = false;
+    var lines = std.mem.splitScalar(u8, doc, '\n');
+    var line_number: usize = 0;
+    while (lines.next()) |line| {
+        line_number += 1;
+        if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "```")) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if (in_fence) continue;
+        var scan: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, line, scan, '`')) |open| {
+            const close = std.mem.indexOfScalarPos(u8, line, open + 1, '`') orelse break;
+            scan = close + 1;
+            const span = line[open + 1 .. close];
+            const citation = if (std.mem.indexOfScalar(u8, span, '(')) |paren| span[0..paren] else span;
+            if (checkDesignCitation(citation, line_number)) failed = true;
+        }
+    }
+    return failed;
+}
+
+/// Returns true when `citation` is a Zig identifier citation that names
+/// something missing from its source file. Returns false for text that is not
+/// a citation.
+fn checkDesignCitation(citation: []const u8, line_number: usize) bool {
+    if (std.mem.indexOfScalar(u8, citation, '.') == null) return checkBareCitation(citation, line_number);
+    var parts = std.mem.splitScalar(u8, citation, '.');
+    const stem = parts.next() orelse return false;
+    if (stem.len == 0) return false;
+    for (stem) |byte| if (!std.ascii.isLower(byte) and byte != '_') return false;
+    const rest = parts.rest();
+    if (rest.len == 0) return false;
+    var has_upper = false;
+    var components = std.mem.splitScalar(u8, rest, '.');
+    while (components.next()) |component| {
+        if (component.len == 0) return false;
+        for (component) |byte| {
+            if (!std.ascii.isAlphanumeric(byte) and byte != '_') return false;
+            if (std.ascii.isUpper(byte)) has_upper = true;
+        }
+    }
+    if (!has_upper) return false;
+    var found_file = false;
+    for (source_groups) |group| for (group.files, group.sources) |file, source| {
+        if (!std.mem.eql(u8, std.fs.path.stem(file), stem)) continue;
+        found_file = true;
+        var all_present = true;
+        components = std.mem.splitScalar(u8, rest, '.');
+        while (components.next()) |component| {
+            if (!containsIdentifier(source, component)) all_present = false;
+        }
+        if (all_present) return false;
+    };
+    if (!found_file) return false;
+    std.log.err("design reference: INTERPRETER.md:{d} cites `{s}`, which no `{s}.zig` declares", .{
+        line_number,
+        citation,
+        stem,
+    });
+    return true;
+}
+
+/// Returns true when `citation` is a single capitalized Zig identifier, such
+/// as `TaskScope`, that no audited source file contains.
+fn checkBareCitation(citation: []const u8, line_number: usize) bool {
+    if (citation.len == 0 or !std.ascii.isUpper(citation[0])) return false;
+    var has_lower = false;
+    for (citation) |byte| {
+        if (!isIdentifierByte(byte)) return false;
+        if (std.ascii.isLower(byte)) has_lower = true;
+    }
+    // An all-capitals span is an acronym or a constant, not a type name.
+    if (!has_lower) return false;
+    for (source_groups) |group| for (group.sources) |source| {
+        if (containsIdentifier(source, citation)) return false;
+    };
+    std.log.err("design reference: INTERPRETER.md:{d} cites `{s}`, which no audited source file contains", .{
+        line_number,
+        citation,
+    });
+    return true;
+}
+
+fn containsIdentifier(source: []const u8, name: []const u8) bool {
+    var scan: usize = 0;
+    while (std.mem.indexOfPos(u8, source, scan, name)) |found| {
+        scan = found + 1;
+        const before_ok = found == 0 or !isIdentifierByte(source[found - 1]);
+        const end = found + name.len;
+        const after_ok = end == source.len or !isIdentifierByte(source[end]);
+        if (before_ok and after_ok) return true;
+    }
+    return false;
+}
+
+fn isIdentifierByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
 const DeclarationHeader = struct { position: usize, name_start: usize };

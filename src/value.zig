@@ -129,7 +129,9 @@ pub const Symbol = struct {
 /// pushes. Like the rest of the link, the flag is not part of the symbol's
 /// identity, so the occurrence is still the symbol `x` as data. The flag is
 /// declared here, not in `env`, so that the reader can set it without
-/// depending on the environment.
+/// depending on the environment. Cell ids and locals operands are always
+/// smaller than this bit, and `env.local_operand_flag` is a higher bit, so no
+/// other part of a link uses it.
 pub const quote_flag: u32 = 1 << 29;
 
 /// Whether an occurrence's link marks it as quoted. No other part of a link

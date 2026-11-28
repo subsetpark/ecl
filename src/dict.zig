@@ -1,6 +1,15 @@
 //! Dictionaries in the style of K, which keep their entries in insertion
 //! order. Two dictionaries with the same entries are equal, whatever order the
 //! entries were inserted in.
+//!
+//! A dictionary stores three parallel lists: keys, values, and the cached hash
+//! of each key (`value.DictPayload`). Insertion order is a representation
+//! choice. The language promises only that every enumeration of one
+//! dictionary value visits its entries in the same order. Equality and
+//! hashing in `equal.zig` treat a dictionary as an unordered mapping, so the
+//! dictionary hash combines its entry hashes commutatively. A dictionary with
+//! fewer than `index_threshold` entries is searched linearly. A larger one
+//! also has a lookup index, which does not change the order of the lists.
 
 const std = @import("std");
 const value = @import("value.zig");

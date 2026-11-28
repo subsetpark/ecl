@@ -1,5 +1,20 @@
 //! Cursors with fixed storage for resumable traversals that never relocate
 //! their state, together with the work budget that bounds each step.
+//!
+//! A small cursor returns `Progress(T)`, and a stream returns
+//! `StreamProgress(T)`. A traversal whose pending work grows with its input
+//! keeps that work in a `ChunkStack` or a `ChunkList`, whose chunks never
+//! move, so a cancelled traversal never holds user data in a buffer that is
+//! being reallocated.
+//!
+//! A `WorkBudget` belongs to an owner, and only an owner creates one. The
+//! machine creates one for each turn of a fiber. The scheduler and the port
+//! builder each create one for their own steps. A blocking helper calls
+//! `unbounded` for work that no fiber owns, over an input whose size its
+//! caller bounds. Every other cursor charges the budget that its caller
+//! passes, at the time it does the work, and passes the same budget to the
+//! cursors that it drives. The source audit checks which files create a
+//! budget and which call `unbounded`.
 const std = @import("std");
 const heap = @import("heap.zig");
 

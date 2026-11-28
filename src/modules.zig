@@ -810,7 +810,11 @@ pub const OwnedImage = enum(usize) {
     }
     /// Records the module's documentation and takes a reference to it. The
     /// caller keeps its own reference. Each construction documents its image
-    /// at most once, before publication.
+    /// at most once, before publication. A source construction takes the
+    /// documentation from the body's annotation, a native candidate from its
+    /// validated descriptor, and a builtin candidate from its manifest entry.
+    /// Because the documentation belongs to the image, a new generation never
+    /// inherits the documentation of the generation it replaces.
     pub fn document(self: *const OwnedImage, doc: *env.DocumentationString) void {
         const image = self.borrow();
         std.debug.assert(image.doc == null);

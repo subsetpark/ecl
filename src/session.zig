@@ -544,6 +544,31 @@ pub const Session = enum(usize) {
         test_authority = null;
         return @fromBackingInt(@intCast(@intFromPtr(core)));
     }
+    /// Destroys the Session. Teardown destroys every object before it
+    /// destroys the owner that issued the object.
+    ///
+    /// 1. What the Session holds: tasks, ports, cursors, pins, and module
+    ///    images hold references that are released through the release
+    ///    domain. Some of them also hold pins on native instances, or
+    ///    descriptors that the filesystem owner opened.
+    /// 2. Who runs: only the host thread runs `deinit`. The scheduler's
+    ///    workers stop during step 2 below, and after that no other thread
+    ///    creates or releases a lifetime.
+    /// 3. Why no lifetime outlives its issuer:
+    ///    1. `closeCalls` stops new native calls.
+    ///    2. Scheduler shutdown cancels and joins every task in the root task
+    ///       scope, which closes every port that the scope owns, and then it
+    ///       drains the release domain.
+    ///    3. The stack, the arguments, the standard streams, the HTTP owner,
+    ///       the registry, and the source archive are released, and the
+    ///       domain is drained before the Env is destroyed.
+    ///    4. The Env is destroyed, and the domain is drained again while the
+    ///       native owner that issued the released pins is still alive.
+    ///    5. The native owner is settled, the domain is drained, and the
+    ///       native owner is destroyed.
+    ///    6. The filesystem owner is destroyed after every filesystem
+    ///       resource, admitted driver, and queued retirement has finished.
+    ///    7. The host owner, which holds the allocator, is destroyed last.
     pub fn deinit(self: *Session) void {
         const core = self.coreState();
         const allocator = core.allocator();

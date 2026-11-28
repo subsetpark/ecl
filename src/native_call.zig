@@ -1,6 +1,24 @@
 //! The host side of the table of functions that a native call may use. Each
 //! call runs as a transaction: its outputs are published only when the call
 //! completes.
+//!
+//! A `Transaction` is a work driver. The word's declared inputs stay on the
+//! operand stack while the callback runs, and the callback builds its outputs
+//! in storage that the transaction owns. When the callback returns `complete`,
+//! `advance` replaces the inputs with the outputs through
+//! `Fiber.reserveStackReplacement`. When the callback fails, the operand stack
+//! is unchanged and the failure unwinds as any other failure does. External
+//! effects that the callback performed are not reversed.
+//!
+//! The callback receives a `HostTable` reduced to the capabilities that its
+//! descriptor requested (`ModuleInstance.restrictHostTable`). Value views
+//! expose a port only as its kind, and task and address values are refused,
+//! so no callback can reach scheduler state through an input.
+//!
+//! The transaction pins its module instance for its whole life
+//! (`ModuleInstance.retainCall`). Its scratch bytes are charged to that
+//! instance's native memory, and `deinit` frees them before it releases the
+//! pin, so the instance's account outlives every allocation charged to it.
 
 const std = @import("std");
 const abi = @import("native-abi");
@@ -17,6 +35,17 @@ const value = @import("value.zig");
 const Value = value.Value;
 const BuilderKind = enum { list, dict };
 
+/// A list that a native call builds in bulk, owned by the call's output
+/// transaction.
+///
+/// - An append that returns `yield_required` has not consumed its input, so
+///   the callback repeats it in the next turn.
+/// - After an allocation failure, all partial storage stays owned by the
+///   transaction, which releases it with the rest of its outputs.
+/// - A list filled forward exposes only its initialized prefix.
+/// - A generic list filled in reverse first writes placeholders over its
+///   whole length, charged to the work budget (`prepare`), before any write,
+///   so the list never exposes an uninitialized element.
 const BulkList = struct {
     kind: abi.BulkKind,
     expected: usize,

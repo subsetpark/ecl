@@ -1815,6 +1815,16 @@ pub fn requireSingleHostOwner(comptime State: type) void {
 /// atomic decrement and an insertion into an intrusive queue. The scheduler
 /// and the host owner then release the object's children and free its
 /// storage in bounded steps.
+///
+/// At most one thread destroys queued owners at a time: the holder of the
+/// drain claim (`ExecutionClaim`, recorded in `execution`). A claim owns
+/// every queued descendant until its bounded step ends, so no other thread
+/// takes that work. A thread that finds no available claim returns to
+/// execution instead of waiting behind the drainer. The domain changes
+/// `execution` under `queue_mutex` and calls the wake callback after it
+/// releases that mutex. A scheduler worker checks `hasAvailable` under the
+/// scheduler's queue mutex before it waits, so new work either precedes that
+/// check or wakes the worker.
 pub const ReleaseDomain = struct {
     /// An intrusive queue node for the retirement of a runtime object that
     /// is not a `Value`. An owner embeds one node and declares
@@ -2473,7 +2483,9 @@ pub const OwnedValue = struct {
 };
 
 /// The destruction policy of a driver that the scheduler owns. Every driver
-/// declares exactly one policy.
+/// declares exactly one policy, because cancellation must be able to release
+/// any continuation by walking its owned fields, without reconstructing which
+/// phase the continuation had reached.
 ///
 /// - `fields`: the driver has no destructor. Its `Owned` fields declare
 ///   everything it owns.

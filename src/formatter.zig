@@ -8,6 +8,16 @@
 //! charges the caller's work budget one unit per codepoint, per part, or per
 //! document node. Storage whose size grows with the source is allocated at its
 //! full size before it is filled, so no step moves partially built output.
+//!
+//! The formatter keeps its own syntax tree because the reader discards
+//! comments, spacing, and delimiter choice, and the formatter must preserve
+//! them. The tree is lowered to a Wadler/Oppen-style document, which the
+//! renderer lays out iteratively. The parse runs twice: the first pass
+//! measures each sequence and the second fills it at its exact size. Before
+//! layout, each sequence gets an index of its neighbouring parts, so no layout
+//! decision rescans a run of trivia. `format` also reads the source with the
+//! ordinary reader and discards that result without running it, so the
+//! formatter rejects every source that the reader rejects.
 const std = @import("std");
 const heap = @import("heap.zig");
 const lexer = @import("lexer.zig");

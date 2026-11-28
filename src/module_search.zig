@@ -8,6 +8,14 @@
 //! top-level module declarations in a file are the modules that the file may
 //! register. A file that is too large, cannot be read, or does not parse
 //! declares nothing. Nothing in this file loads a module.
+//!
+//! A scan finds declarations with `reader.DeclarationScan`, the same inert
+//! scanner that public source inspection uses. Each step of `ScanCursor`
+//! inspects at most one directory entry and reads and parses at most one
+//! file. A scan that exceeds a bound still completes with a catalog, which
+//! records the reason in `Catalog.failure`. That catalog is published like
+//! any other, so every later lookup in the Session reports the same failure
+//! instead of scanning again.
 const std = @import("std");
 const heap = @import("heap.zig");
 const reader = @import("reader.zig");
