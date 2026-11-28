@@ -491,7 +491,7 @@ test "definitions: top-level setp fails through defp's module-root check" {
 test "definitions: def inside a word body writes the caller's scope" {
     // The invariant licensing prelude placement of set/setp: a word whose
     // body calls def publishes into the *unit's current scope*, never the
-    // executing frame's resolution environment (core is frozen after prelude
+    // executing frame's resolution environment (core is sealed after prelude
     // installation).
 
     // At top level the definition lands in the session environment and

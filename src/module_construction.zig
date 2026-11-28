@@ -16,7 +16,7 @@ const WorkProgress = machine.WorkProgress;
 
 /// Opens a construction boundary for `@defm`. The name has already been
 /// validated; the body evaluates against a fresh image, and completion
-/// publishes that image under the name and `provenance`, what the unit that
+/// publishes that image under the name and `registrant`, what the unit that
 /// ran `@defm` may register. The image retains `doc`; the caller
 /// keeps its own reference. Consumes `body_header` on success and failure.
 pub fn begin(
@@ -24,15 +24,15 @@ pub fn begin(
     name: intern.ModuleName,
     body_header: *Header,
     doc: ?*env.DocumentationString,
-    provenance: modules.RegistrationProvenance,
+    registrant: modules.Registrant,
 ) MachineError!void {
     const fiber = via.fiber();
     var body = heap.Owned(*Header).init(body_header);
     defer body.deinit(fiber.releases, fiber.allocator);
     const registry = fiber.inherited.registry;
     const word = fiber.active_word;
-    const scope = try fiber.environment.moduleScope(name);
-    var candidate = try registry.createImage(scope, provenance);
+    const scope = try fiber.environment.moduleRoot(name);
+    var candidate = try registry.createImage(scope, registrant);
     errdefer candidate.deinit();
     if (doc) |document| candidate.document(document);
     // Every word in the body refers to the module by name. A specialized
@@ -193,7 +193,7 @@ const ModuleSealDriver = struct {
                 .item => |entry| {
                     const owned = self.image.borrowMut();
                     // Shadowing in a shipped module is deliberate.
-                    if (owned.provenance() != .standard_library)
+                    if (owned.registrant() != .standard_library)
                         fiber.warnCoreShadowing(entry.key, owned.moduleName());
                 },
                 .complete => {

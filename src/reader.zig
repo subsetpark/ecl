@@ -41,7 +41,7 @@ pub const DeclarationScan = struct {
         const intern = @import("intern.zig");
         const value_module = @import("value.zig");
         const declared = self.previous_quoted;
-        const quoted = form == .symbol and value_module.isQuotedSlot(form.symbol.slot);
+        const quoted = form == .symbol and value_module.isQuotedLink(form.symbol.link);
         self.previous_quoted = if (quoted) form.symbol.name else null;
         if (form == .symbol and !quoted and isRegistrationWord(intern.get(form.symbol.name))) return declared;
         return null;

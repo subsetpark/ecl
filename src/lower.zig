@@ -156,11 +156,11 @@ pub fn Walker(comptime Mode: type) type {
                     },
                 };
                 // A quoted occurrence pushes its symbol.
-                if (env.isQuoted(word.slot)) {
+                if (env.isQuoted(word.link)) {
                     try self.push(.{ .payload = self.mode.constant(form) orelse return error.Unread });
                     continue;
                 }
-                if (env.localOperand(word.slot)) |count_or_index| {
+                if (env.localOperand(word.link)) |count_or_index| {
                     try self.local(word.name, count_or_index, outer);
                     continue;
                 }

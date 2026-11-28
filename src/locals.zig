@@ -227,7 +227,7 @@ pub const LowerCursor = struct {
                 switch (self.body[body_state.index].value) {
                     // A quoted occurrence pushes its symbol: `` (|x| `x) ``
                     // quotes `x` rather than reading the local.
-                    .symbol => |id| if (env.isQuoted(id.slot)) {
+                    .symbol => |id| if (env.isQuoted(id.link)) {
                         self.local_indices[body_state.index] = null;
                         body_state.index += 1;
                     } else {
@@ -265,7 +265,7 @@ pub const LowerCursor = struct {
             // so nothing between here and the declaration had to see past them.
             switch (output.epilogue_step) {
                 0 => {
-                    self.atom(output, .{ .symbol = .{ .name = output.words[2], .slot = env.localOperandSlot(@intCast(self.names.len)) } });
+                    self.atom(output, .{ .symbol = .{ .name = output.words[2], .link = env.localOperandLink(@intCast(self.names.len)) } });
                     output.epilogue_step = 1;
                     return .pending;
                 },
@@ -277,7 +277,7 @@ pub const LowerCursor = struct {
             return .{ .complete = .{ .forms = forms, .values = values } };
         }
         if (self.local_indices[output.body_index]) |index| {
-            self.atom(output, .{ .symbol = .{ .name = output.words[1], .slot = env.localOperandSlot(@intCast(index)) } });
+            self.atom(output, .{ .symbol = .{ .name = output.words[1], .link = env.localOperandLink(@intCast(index)) } });
             output.body_index += 1;
             return .pending;
         }
@@ -385,7 +385,7 @@ pub const LowerCursor = struct {
             .output => |*output| result: {
                 switch (output.prefix_step) {
                     0 => {
-                        self.atom(output, .{ .symbol = .{ .name = output.words[0], .slot = env.localOperandSlot(@intCast(self.names.len)) } });
+                        self.atom(output, .{ .symbol = .{ .name = output.words[0], .link = env.localOperandLink(@intCast(self.names.len)) } });
                         output.prefix_step = 1;
                         break :result .pending;
                     },

@@ -61,8 +61,8 @@ pub const AfterLoad = struct {
     loading: modules.LoadingLease,
     path: Value,
     request: SourceLoadRequest,
-    registrant: modules.RegistrationProvenance,
-    outer: modules.RegistrationProvenance = .ordinary,
+    registrant: modules.Registrant,
+    outer: modules.Registrant = .ordinary,
 
     pub fn deinit(self: AfterLoad, releases: *heap.ReleaseDomain) void {
         var loading = self.loading;
@@ -320,7 +320,7 @@ const AutoLoadDriver = struct {
     fn sourceCompletion(
         self: *AutoLoadDriver,
         transfer: *@FieldType(State, "transfer"),
-        registrant: modules.RegistrationProvenance,
+        registrant: modules.Registrant,
     ) SourceCompletion {
         return .{ .register = .{
             .loading = transfer.loading.borrowMut().move(),
@@ -531,7 +531,7 @@ const AutoLoadDriver = struct {
         // strand the lease and path this driver had already taken.
         const publication = try modules.Registry.BuiltinCandidateCursor.init(
             fiber.inherited.registry,
-            try fiber.environment.moduleScope(self.request.module.name),
+            try fiber.environment.moduleRoot(self.request.module.name),
             .standard_library,
             module,
         );
@@ -567,7 +567,7 @@ const AutoLoadDriver = struct {
         const next = NativeLoadDriver{
             .name = self.request.module.name,
             .request = self.request.module.operation,
-            .provenance = .standard_library,
+            .registrant = .standard_library,
             .loading = .init(transfer.loading.take()),
             .path = .init(transfer.path.take()),
             .state = .init(.{ .validate = .init(loader) }),
@@ -598,7 +598,7 @@ const AutoLoadDriver = struct {
         const next = NativeLoadDriver{
             .name = self.request.module.name,
             .request = self.request.module.operation,
-            .provenance = .ordinary,
+            .registrant = .ordinary,
             .loading = .init(transfer.loading.take()),
             .path = .init(transfer.path.take()),
             .state = .init(.{ .validate = .init(loader) }),
@@ -672,7 +672,7 @@ const BuiltinLoadDriver = struct {
 const NativeLoadDriver = struct {
     name: intern.ModuleName,
     request: QualifiedLoadRequest,
-    provenance: modules.RegistrationProvenance,
+    registrant: modules.Registrant,
     loading: heap.Owned(modules.LoadingLease),
     path: heap.Owned(Value),
     state: heap.Owned(State),
@@ -736,8 +736,8 @@ const NativeLoadDriver = struct {
             .loaded => |*instance| {
                 const publication = try modules.Registry.NativeCandidateCursor.init(
                     fiber.inherited.registry,
-                    try fiber.environment.moduleScope(self.name),
-                    self.provenance,
+                    try fiber.environment.moduleRoot(self.name),
+                    self.registrant,
                     instance.borrow(),
                 );
                 self.state.borrowMut().* = .{ .definitions = .{
@@ -758,7 +758,7 @@ const NativeLoadDriver = struct {
                         error.Duplicate => return self.failLoad(via, "native module declares an invalid word"),
                     };
                     // Shadowing in a shipped module is deliberate.
-                    if (self.provenance != .standard_library) {
+                    if (self.registrant != .standard_library) {
                         var names = sealed.entries();
                         while (true) switch (names.advance()) {
                             .pending => {},
@@ -823,7 +823,7 @@ const SourceCompletion = union(enum) {
         loading: ?modules.LoadingLease,
         path: ?Value,
         request: SourceLoadRequest,
-        registrant: modules.RegistrationProvenance,
+        registrant: modules.Registrant,
     },
 
     pub fn deinit(self: *SourceCompletion, releases: *heap.ReleaseDomain) void {
@@ -892,10 +892,10 @@ const SourceDriver = struct {
     /// An embedded module's top-level words mean core's, as the prelude's do,
     /// so no session definition can change what it registers. Any other
     /// source links in the root of the fiber that loads it.
-    fn linkScope(self: *SourceDriver, fiber: *machine.Fiber) env.ScopeId {
+    fn linkScope(self: *SourceDriver, fiber: *machine.Fiber) env.RootId {
         switch (self.completion.borrow()) {
             .register => |register| if (register.registrant == .standard_library)
-                return fiber.environment.coreScopeId(),
+                return fiber.environment.coreRootId(),
             .push, .session, .load => {},
         }
         return fiber.lexicalScope();

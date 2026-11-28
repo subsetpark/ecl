@@ -421,7 +421,7 @@ const Transaction = struct {
             .releases = fiber.releases,
             .instance = callable.instance,
             .definition = definition,
-            .host_table = callable.instance.mintHostTable(full_host_table),
+            .host_table = callable.instance.restrictHostTable(full_host_table),
         };
         errdefer {
             call.instance.releasePin();

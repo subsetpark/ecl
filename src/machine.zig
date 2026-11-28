@@ -177,7 +177,7 @@ const FailureSite = union(enum) {
 const RootEntry = union(enum) {
     /// A root by its scope: the session's for a root fiber, core's for the
     /// bootstrap fiber, and a task's spawner's.
-    scope: env.ScopeId,
+    scope: env.RootId,
     /// One registered module's own code, under the provenance of the
     /// registration it was read from.
     module: modules.ModuleRoot,
@@ -638,7 +638,7 @@ const Eval = struct {
     }
 
     /// The root this body runs in: where its own definitions land.
-    fn scope(self: Eval) env.ScopeId {
+    fn scope(self: Eval) env.RootId {
         return self.site;
     }
 };
@@ -662,7 +662,7 @@ const BoundaryMode = union(enum) {
     /// `@load`: the loaded file's stack-isolated unit. Its failure is not
     /// caught here; it propagates to the enclosing unit. It holds what the
     /// unit it interrupted may register, restored as it leaves.
-    load: modules.RegistrationProvenance,
+    load: modules.Registrant,
 };
 const Boundary = struct {
     mode: BoundaryMode,
@@ -797,7 +797,7 @@ const Launch = union(enum) {
 /// both before use; ordinary callers can neither construct nor inspect it.
 pub const ApplicationProvenanceTarget = opaque {};
 
-fn mintApplicationProvenanceNonce() error{OutOfMemory}!ApplicationProvenanceNonce {
+fn nextApplicationNonce() error{OutOfMemory}!ApplicationProvenanceNonce {
     var next = next_application_provenance_nonce.load(.monotonic);
     while (next <= std.math.maxInt(u32)) {
         if (next_application_provenance_nonce.cmpxchgWeak(
@@ -825,16 +825,16 @@ fn encodeApplicationProvenanceTarget(
 }
 
 /// The current root of an activation: where its own definitions land, and,
-/// when it is a module's scope, the module whose code is running. A module
-/// word runs in its module's scope; every other word, and every quotation
+/// when it is a module's root, the module whose code is running. A module
+/// word runs in its module's root; every other word, and every quotation
 /// applied as a value, runs in its caller's. Where a word resolves, what it
 /// may register, and whether its call is checked are carried by the word.
-pub const ExecutionSite = env.ScopeId;
+pub const ExecutionSite = env.RootId;
 
 /// The site of a fiber's root activation, built from nothing.
 fn rootSite(fiber: *const Fiber) ExecutionSite {
     return switch (fiber.root_entry) {
-        .module => |home| home.scope,
+        .module => |root| root.id,
         .scope => |scope| scope,
     };
 }
@@ -1528,7 +1528,7 @@ pub const Fiber = struct {
     /// What the unit running now may register: the file a load is reading,
     /// the standard library while an embedded module loads, and ordinary
     /// otherwise. Set as a load enters its unit and restored as it leaves.
-    registrant: modules.RegistrationProvenance = .ordinary,
+    registrant: modules.Registrant = .ordinary,
     /// Scratch for spelling one qualified trace word in a diagnostic message.
     /// A module-local word's qualified spelling is never interned, so there is
     /// no string to point at. Written before it is read on
@@ -1607,10 +1607,10 @@ pub const Fiber = struct {
     /// definition — resolves against. It is the session root over core, so
     /// session-level redefinition still reaches prelude bodies while a module
     /// body executing further down the stack does not.
-    pub fn lexicalScope(self: *Fiber) env.ScopeId {
+    pub fn lexicalScope(self: *Fiber) env.RootId {
         return switch (self.root_entry) {
             .scope => |scope| scope,
-            .module => |root| root.scope,
+            .module => |root| root.id,
         };
     }
 
@@ -1867,7 +1867,7 @@ pub const Fiber = struct {
     /// root's top-level directory, or the directory of the running module's
     /// current registration.
     pub fn visibleNameRoot(self: *Fiber) reflection.VisibleNameRoot {
-        return switch (self.environment.scopeOf(self.currentScope())) {
+        return switch (self.environment.rootOf(self.currentScope())) {
             .module => |name| {
                 var view = self.inherited.registry.view();
                 const generation = view.moduleFind(name) orelse {
@@ -1883,13 +1883,13 @@ pub const Fiber = struct {
 
     /// The image under construction whose root is `scope`, found through the
     /// open module boundaries: the one place its staged names are written.
-    pub fn stagingImage(self: *Fiber, scope: env.ScopeId) ?*modules.OwnedImage {
+    pub fn stagingImage(self: *Fiber, scope: env.RootId) ?*modules.OwnedImage {
         var index = self.boundary_index;
         while (index) |frame_index| {
             const boundary = &self.frames.items[@backingInt(frame_index)].boundary;
             switch (boundary.mode) {
                 .module => |*module| {
-                    if (module.image.root().scope == scope) return &module.image;
+                    if (module.image.root().id == scope) return &module.image;
                 },
                 .attempt, .load => {},
             }
@@ -2074,25 +2074,25 @@ pub const Fiber = struct {
             settleAdvisoryDiagnostic(console.writeDiagnostics(line, false));
         }
     }
-    pub fn currentScope(self: *const Fiber) env.ScopeId {
+    pub fn currentScope(self: *const Fiber) env.RootId {
         return self.current.?.scope();
     }
     /// Links words written into `scope`, a root. A word written in a
     /// module's root refers to the module by name.
-    pub fn rootLinker(self: *Fiber, scope: env.ScopeId) env.SymbolLinker {
+    pub fn rootLinker(self: *Fiber, scope: env.RootId) env.SymbolLinker {
         return self.environment.linker(scope);
     }
     /// The word `name` as the running activation would have written it: in
     /// that activation's root.
     pub fn linkedWord(self: *Fiber, name: u32) error{OutOfMemory}!value.Symbol {
         const linker = self.rootLinker(self.currentScope());
-        return .{ .name = name, .slot = try linker.link(name) };
+        return .{ .name = name, .link = try linker.link(name) };
     }
     /// The word `name` linked to core, as a word the implementation builds
     /// for itself is: it means core's binding wherever it runs.
     pub fn coreWord(self: *Fiber, name: u32) error{OutOfMemory}!value.Symbol {
-        const linker = self.environment.linker(self.environment.coreScopeId());
-        return .{ .name = name, .slot = try linker.link(name) };
+        const linker = self.environment.linker(self.environment.coreRootId());
+        return .{ .name = name, .link = try linker.link(name) };
     }
     /// The root a definition, removal, or import writes. Refused inside a
     /// task, which runs in its spawner's root without owning it.
@@ -2104,12 +2104,12 @@ pub const Fiber = struct {
             .root, .task => null,
         };
     }
-    pub fn definitionScope(self: *Fiber) MachineError!env.ScopeId {
+    pub fn definitionScope(self: *Fiber) MachineError!env.RootId {
         const scope = self.currentScope();
         // A task runs in its spawner's root without owning it. A module
         // scope admits definitions only while its construction stages them,
         // which the definition word checks.
-        if (self.role == .task and scope == self.environment.sessionScopeId()) return self.fail(
+        if (self.role == .task and scope == self.environment.sessionRootId()) return self.fail(
             .domain,
             "definitions are not legal inside a task; a task runs in its spawner's root without owning it",
         );
@@ -2128,7 +2128,7 @@ pub const Fiber = struct {
     }
     /// The module whose code is running, if the current root is a module's.
     pub fn currentModule(self: *const Fiber) ?intern.ModuleName {
-        return switch (self.environment.scopeOf(self.currentScope())) {
+        return switch (self.environment.rootOf(self.currentScope())) {
             .module => |name| name,
             .core, .session => null,
         };
@@ -2155,7 +2155,7 @@ pub const Fiber = struct {
         const candidate = &frame.boundary.mode.module.image;
         if (self.current.?.code != frame.boundary.mode.module.root_code)
             return self.fail(.domain, "test is legal only at a direct module construction root");
-        if (self.currentScope() != candidate.root().scope)
+        if (self.currentScope() != candidate.root().id)
             return self.fail(.domain, "test is legal only at a direct module construction root");
         if (self.inherited.test_execution == null)
             return .discard();
@@ -2608,7 +2608,7 @@ pub const Fiber = struct {
         var item = try self.popValue();
         defer item.deinit();
         return switch (item.borrow()) {
-            .symbol => |word| .{ .name = word.name, .slot = env.unquoted(word.slot) },
+            .symbol => |word| .{ .name = word.name, .link = env.unquoted(word.link) },
             else => self.typeError("a symbol name"),
         };
     }
@@ -3056,7 +3056,7 @@ pub const Fiber = struct {
         const frame = &self.frames.items[@backingInt(index)];
         std.debug.assert(frame.* == .application);
         if (frame.application.provenance_nonce == null)
-            frame.application.provenance_nonce = try mintApplicationProvenanceNonce();
+            frame.application.provenance_nonce = try nextApplicationNonce();
         return encodeApplicationProvenanceTarget(index, frame.application.provenance_nonce.?);
     }
 
@@ -3090,8 +3090,8 @@ pub const Fiber = struct {
         if (length - current.nextIndex() == 1) {
             const drop = list.atUnchecked(.{ .list = current.code }, current.nextIndex());
             // A quoted copy of the operation pushes itself rather than dropping.
-            if (drop != .symbol or env.isQuoted(drop.symbol.slot) or drop.symbol.name != self.environment.localsWords().drop) return false;
-            const count = env.localOperand(drop.symbol.slot) orelse return false;
+            if (drop != .symbol or env.isQuoted(drop.symbol.link) or drop.symbol.name != self.environment.localsWords().drop) return false;
+            const count = env.localOperand(drop.symbol.link) orelse return false;
             return count <= self.locals.items.len;
         }
         return false;
@@ -3205,9 +3205,9 @@ pub const Fiber = struct {
         name: intern.ModuleName,
         body_header: *Header,
         doc: ?*env.DocumentationString,
-        provenance: modules.RegistrationProvenance,
+        registrant: modules.Registrant,
     ) MachineError!void {
-        return module_construction.begin(.of(self), name, body_header, doc, provenance);
+        return module_construction.begin(.of(self), name, body_header, doc, registrant);
     }
     /// Opens one construction boundary. Consuming: the body is owned by the
     /// boundary on success and released here on every failure, and the image is
@@ -3218,7 +3218,7 @@ pub const Fiber = struct {
         word: intern.TraceWord,
         body_header: *Header,
     ) MachineError!void {
-        const site: ExecutionSite = candidate.root().scope;
+        const site: ExecutionSite = candidate.root().id;
         const dropped = self.suspendCurrent() catch {
             self.releases.releaseHeader(body_header);
             return error.OutOfMemory;
@@ -3259,11 +3259,11 @@ pub const Fiber = struct {
     /// core, which is the place such a word resolves in. So
     /// every word that runs has a cell, and one rule answers for it.
     pub fn cellOf(self: *Fiber, word: value.Symbol) error{OutOfMemory}!env.CellId {
-        return switch (env.wordTarget(word.slot)) {
+        return switch (env.wordTarget(word.link)) {
             .cell => |id| id,
             // A lowered locals operation handed over as a value is a name
             // like any other.
-            .unlinked, .local => @fromBackingInt(try self.environment.linker(self.environment.coreScopeId()).link(word.name)),
+            .unlinked, .local => @fromBackingInt(try self.environment.linker(self.environment.coreRootId()).link(word.name)),
         };
     }
 
@@ -3273,7 +3273,7 @@ pub const Fiber = struct {
     /// asked to keep in the cell. The turn is what keeps the definition: it
     /// is a reader of the directory that owns it.
     pub inline fn denoted(self: *Fiber, word: value.Symbol) error{OutOfMemory}!?*env.Definition {
-        if (env.isCell(word.slot)) if (self.cells.of(word.slot).definition.load(.seq_cst)) |definition| return definition;
+        if (env.isCell(word.link)) if (self.cells.of(word.link).definition.load(.seq_cst)) |definition| return definition;
         return self.resolveDenoted(word);
     }
 
@@ -3310,15 +3310,15 @@ pub const Fiber = struct {
         if (self.inherited.registry.publishing()) return .none;
         // A checked call's failure reports the depth it found: only the call
         // itself can say that.
-        const home = modules.definitionModule(definition);
-        if (crossesChecked(self.environment, home, word)) return .none;
+        const root = modules.definitionModule(definition);
+        if (crossesChecked(self.environment, root, word)) return .none;
         return switch (definition.code()) {
             .native => .none,
             .builtin => |primitive| .{ .builtin = .{ .primitive = primitive, .effect = definition.effect } },
             .source => |executable| .{ .source = .{
                 .definition = definition,
                 .code = executable.code(),
-                .home = home,
+                .root = root,
                 .trace_word = definitionTraceWord(definition, word.name),
                 .attribution = definition.attribution,
             } },
@@ -3400,7 +3400,7 @@ pub const Fiber = struct {
         };
         // An operand is a literal, or a read of a local that holds one.
         for (record.operands[guard.operands_start..][0..guard.operands_len]) |operand| {
-            const read = if (operand == .symbol) env.localOperand(operand.symbol.slot) else null;
+            const read = if (operand == .symbol) env.localOperand(operand.symbol.link) else null;
             if (read) |index| try self.localOperation(operand.symbol.name, index) else try self.pushBorrowed(operand);
         }
         self.current.?.position = .{ .source = after + guard.skip };
@@ -3467,10 +3467,10 @@ pub const Fiber = struct {
     /// steps, that may load a module. `dispatch` pushes a quoted occurrence
     /// instead, and `execute` strips the quote before calling here.
     pub fn executeWord(self: *Fiber, word: value.Symbol) MachineError!void {
-        std.debug.assert(!env.isQuoted(word.slot));
-        if (env.localOperand(word.slot)) |operand| return self.localOperation(word.name, operand);
+        std.debug.assert(!env.isQuoted(word.link));
+        if (env.localOperand(word.link)) |operand| return self.localOperation(word.name, operand);
         self.active_word = .plain(word.name);
-        if (env.isCell(word.slot)) if (self.cells.of(word.slot).definition.load(.seq_cst)) |definition|
+        if (env.isCell(word.link)) if (self.cells.of(word.link).definition.load(.seq_cst)) |definition|
             return invokeDefinition(self, definition, word);
         return self.executeUnfilled(word);
     }
@@ -3478,8 +3478,8 @@ pub const Fiber = struct {
     /// Runs a word whose cell is empty, or that has no link: by its cell if
     /// that is filled by now, and otherwise by a lookup.
     noinline fn executeUnfilled(self: *Fiber, word: value.Symbol) MachineError!void {
-        const linked: value.Symbol = .{ .name = word.name, .slot = @backingInt(try self.cellOf(word)) };
-        if (self.cells.of(linked.slot).definition.load(.seq_cst)) |definition|
+        const linked: value.Symbol = .{ .name = word.name, .link = @backingInt(try self.cellOf(word)) };
+        if (self.cells.of(linked.link).definition.load(.seq_cst)) |definition|
             return invokeDefinition(self, definition, linked);
         const site: ?ErrorSite = if (self.current) |current| .{ .code = current.code, .index = self.active_index } else null;
         try self.startDriver(LookupDispatchDriver{ .word = linked, .site = site, .lookup = .init(try .init(self, linked)) });
@@ -4053,8 +4053,8 @@ fn loop(self: *Fiber) MachineError!RunStatus {
         // keeps the definition read here alive until what runs holds it.
         const dispatched = resolved: {
             const form = formAt(current.code, index);
-            if (form == .symbol and env.isCell(form.symbol.slot)) {
-                const cell = self.cells.of(form.symbol.slot);
+            if (form == .symbol and env.isCell(form.symbol.link)) {
+                const cell = self.cells.of(form.symbol.link);
                 if (cell.primitive.load(.seq_cst)) |primitive|
                     break :resolved invokeBuiltin(self, .plain(form.symbol.name), primitive);
                 if (cell.definition.load(.seq_cst)) |definition|
@@ -4210,8 +4210,8 @@ inline fn dispatch(self: *Fiber, form: Value) MachineError!void {
     };
     // A quoted occurrence pushes its symbol, linked as written and unmarked:
     // the value `(x) first` pushes.
-    if (env.isQuoted(word.slot))
-        return self.pushBorrowed(.{ .symbol = .{ .name = word.name, .slot = env.unquoted(word.slot) } });
+    if (env.isQuoted(word.link))
+        return self.pushBorrowed(.{ .symbol = .{ .name = word.name, .link = env.unquoted(word.link) } });
     try self.executeWord(word);
 }
 
@@ -4369,7 +4369,7 @@ pub const SummaryTarget = union(enum) {
         code: *Header,
         /// The word's module, which its body runs as; null for a word that
         /// runs where its caller does.
-        home: ?modules.ModuleRoot,
+        root: ?modules.ModuleRoot,
         /// What an activation of the word is traced under, and whose
         /// failure a failure in it is.
         trace_word: intern.TraceWord,
@@ -4381,23 +4381,23 @@ pub const SummaryTarget = union(enum) {
 inline fn ofStandardLibrary(definition: *const env.Definition) bool {
     return switch (definition.root) {
         .core, .session => false,
-        .module => |module| module.home.provenance == .standard_library,
+        .module => |module| module.root.registrant == .standard_library,
     };
 }
 
-/// Whether a call by `word` of a definition whose module is `home` crosses
+/// Whether a call by `word` of a definition whose module root is `root` crosses
 /// into that module under a check of the definition's declared effect: when
 /// the word was written anywhere but that module, wherever it runs. A
 /// standard-library word's effects are reflective metadata, and its arity
 /// failures are those of the code it runs.
-inline fn crossesChecked(environment: *const env.Env, home: ?modules.ModuleRoot, word: value.Symbol) bool {
-    const owner = home orelse return false;
-    if (owner.provenance == .standard_library) return false;
-    const written: env.ScopeId = switch (env.wordTarget(word.slot)) {
+inline fn crossesChecked(environment: *const env.Env, root: ?modules.ModuleRoot, word: value.Symbol) bool {
+    const owner = root orelse return false;
+    if (owner.registrant == .standard_library) return false;
+    const written: env.RootId = switch (env.wordTarget(word.link)) {
         .cell => |id| environment.place(id).root,
-        .unlinked, .local => environment.coreScopeId(),
+        .unlinked, .local => environment.coreRootId(),
     };
-    return written != owner.scope;
+    return written != owner.id;
 }
 
 /// How a trace identifies a called definition: a module's by its module's
@@ -4406,7 +4406,7 @@ inline fn crossesChecked(environment: *const env.Env, home: ?modules.ModuleRoot,
 fn definitionTraceWord(definition: *const env.Definition, name: u32) intern.TraceWord {
     return switch (definition.root) {
         .core, .session => .plain(name),
-        .module => |module| .moduleLocal(module.home.name(), module.name),
+        .module => |module| .moduleLocal(module.root.name(), module.name),
     };
 }
 
@@ -4416,7 +4416,7 @@ fn invokeDefinition(self: *Fiber, definition: *env.Definition, word: value.Symbo
     const name = word.name;
     // One read of the root says both where the word runs and what it is
     // traced as; `definitionTraceWord` is the same rule for other readers.
-    var home: ?modules.ModuleRoot = null;
+    var root: ?modules.ModuleRoot = null;
     var trace_word: intern.TraceWord = .plain(name);
     switch (definition.root) {
         // A builtin of no module has no effect boundary: the common case,
@@ -4426,15 +4426,15 @@ fn invokeDefinition(self: *Fiber, definition: *env.Definition, word: value.Symbo
             else => {},
         },
         .module => |module| {
-            home = module.home;
-            trace_word = .moduleLocal(module.home.name(), module.name);
+            root = module.root;
+            trace_word = .moduleLocal(module.root.name(), module.name);
         },
     }
     self.active_word = trace_word;
-    const checked = crossesChecked(self.environment, home, word);
+    const checked = crossesChecked(self.environment, root, word);
     const cross_home_effect = if (checked) definition.effect else null;
     switch (definition.code()) {
-        .source => |executable| try enterBody(self, executable, .{ .word = trace_word, .attribution = definition.attribution }, home, cross_home_effect),
+        .source => |executable| try enterBody(self, executable, .{ .word = trace_word, .attribution = definition.attribution }, root, cross_home_effect),
         .builtin => |primitive| {
             // A declared effect is the called word's contract, so its check
             // reports that word; a failure inside the builtin reports it too.
@@ -4485,12 +4485,12 @@ fn enterBody(
     self: *Fiber,
     executable: *const env.Executable,
     word: EnteredWord,
-    resolved_home: ?modules.ModuleRoot,
+    resolved_root: ?modules.ModuleRoot,
     effect: ?env.Effect,
 ) MachineError!void {
     // A module word runs as its module; any other word runs at its caller's
     // site.
-    const site: ExecutionSite = if (resolved_home) |home| home.scope else self.current.?.site;
+    const site: ExecutionSite = if (resolved_root) |root| root.id else self.current.?.site;
     // Beside `effect` rather than an optional of its own, which is copied
     // whole on every call that has none.
     // SAFETY: read only when `effect` is present, which sets it first.

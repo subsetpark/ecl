@@ -92,37 +92,37 @@ pub const DictPayload = struct {
     hashes: *ListHandle,
 };
 
-/// A symbol: its interned name, and its name's slot in the root it was
+/// A symbol: its interned name, and its name's link in the root it was
 /// written in — by the reader, or by `symbol`, `intern`, or `qualify` on
-/// behalf of the activation that built it. The slot rides here
+/// behalf of the activation that built it. The link rides here
 /// rather than on the enclosing quotation because a symbol occurrence is the
 /// unit that resolves when its list runs — which is what makes splicing work,
-/// since `cat` copies `Value`s and each token keeps the slot it was linked
-/// to. The slot is resolution metadata, never identity: equality, hashing,
-/// and printing ignore it, and a zero slot means core's binding. It
+/// since `cat` copies `Value`s and each token keeps the link it was given.
+/// The link is resolution metadata, never identity: equality, hashing,
+/// and printing ignore it, and a zero link means core's binding. It
 /// costs nothing: `Value` is pinned at 16 bytes and the name uses four of
 /// its eight payload bytes.
 pub const Symbol = struct {
     name: u32,
-    /// `env.SlotId` as a bare integer, kept untyped here so `value.zig` stays
+    /// `env.CellId` as a bare integer, kept untyped here so `value.zig` stays
     /// free of any dependency on the environment. Zero is a symbol the
     /// implementation built for itself (it means core's binding when run) or
     /// one of the locals backend's reserved words.
-    slot: u32 = 0,
+    link: u32 = 0,
 };
 
 /// A quoted occurrence, which the reader writes for `` `x ``, carries this
-/// flag in its slot field beside its ordinary link: run, it pushes its symbol
+/// flag in its link field: run, it pushes its symbol
 /// with the link and without the flag, the value `(x) first` pushes. The flag
 /// is occurrence metadata like the link, so the occurrence is still the
 /// symbol `x` as data. Kept here rather than in `env` so the reader can set
 /// it without depending on the environment.
 pub const quote_flag: u32 = 1 << 29;
 
-/// Whether an occurrence's slot field marks it quoted. No other encoding sets
+/// Whether an occurrence's link field marks it quoted. No other encoding sets
 /// the flag: links and locals operands stay below it.
-pub fn isQuotedSlot(slot: u32) bool {
-    return slot & quote_flag != 0;
+pub fn isQuotedLink(link: u32) bool {
+    return link & quote_flag != 0;
 }
 
 /// A stack value as the list element it becomes when a word stores it at
@@ -137,7 +137,7 @@ pub fn isQuotedSlot(slot: u32) bool {
 /// as written; `execute` runs a symbol a list pushes.
 pub fn datum(item: Value) Value {
     return switch (item) {
-        .symbol => |word| .{ .symbol = .{ .name = word.name, .slot = word.slot | quote_flag } },
+        .symbol => |word| .{ .symbol = .{ .name = word.name, .link = word.link | quote_flag } },
         else => item,
     };
 }

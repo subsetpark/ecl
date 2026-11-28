@@ -620,7 +620,7 @@ pub const Session = enum(usize) {
             core.inherited,
             &root_never_cancelled,
             .{ .root = .{ .scheduler = core.scheduler.worker(), .scope = &core.root_tasks } },
-            .{ .scope = core.environment.sessionScopeId() },
+            .{ .scope = core.environment.sessionRootId() },
         );
         return fiber;
     }
@@ -1283,7 +1283,7 @@ test "invocation effects: completion owns immediate deferred nested and failing 
     // Publish through the production candidate/registration boundary. Only
     // setup uses the owning registry; assertions observe public Session output.
     const registry = &runtime.coreState().registry;
-    var candidate = try modules.Registry.BuiltinCandidateCursor.init(registry, try runtime.coreState().environment.moduleScope(try intern.internModuleName("probe")), .ordinary, .{ .doc = "Scheduler probe words.", .words = &.{
+    var candidate = try modules.Registry.BuiltinCandidateCursor.init(registry, try runtime.coreState().environment.moduleRoot(try intern.internModuleName("probe")), .ordinary, .{ .doc = "Scheduler probe words.", .words = &.{
         .{ .name = "immediate", .primitive = Probe.immediate, .effect = "-- n", .doc = "Return one number." },
         .{ .name = "host-yield", .primitive = Probe.hostYield, .effect = "-- n", .doc = "Yield without parking before returning a number." },
         .{ .name = "empty", .primitive = Probe.empty, .effect = "-- n", .doc = "Violate the output contract immediately." },

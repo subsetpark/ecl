@@ -10,7 +10,7 @@
 //! epoch it read as current. The owner keeps two lists of superseded
 //! snapshots: `pending`, superseded since the last flip, which the owner
 //! holds, and `draining`, superseded before it, which the publisher holds.
-//! `rotate`, called under the owner's writer lock, flips the epoch only when
+//! `flipEpoch`, called under the owner's writer lock, flips the epoch only when
 //! the epoch it flips to has no reader; it then hands back `draining` for
 //! reclamation and takes `pending` as the next `draining`.
 //!
@@ -18,7 +18,7 @@
 //! only by the second flip after it was superseded: away from E, then back.
 //! Proof that no reader still holds it. A reader loads a pointer only after
 //! it has counted itself, so a snapshot it holds was superseded after its
-//! count, under whichever epoch it counted. Publication and rotation are
+//! count, under whichever epoch it counted. Publication and epoch flips are
 //! serialized by the owner's writer lock, so both of those flips test their
 //! counts after the snapshot was superseded, hence after the reader's
 //! count. One of any two consecutive flips is a flip to the reader's epoch,
@@ -29,10 +29,10 @@
 //!
 //! Every atomic here is sequentially consistent, and the proof needs it: a
 //! reader's count increment followed by its pointer load, and a writer's
-//! pointer store followed by a rotation's count load, are two
+//! pointer store followed by an epoch flip's count load, are two
 //! store-then-load pairs on different atomics. One total order is what
 //! makes one party see the other: either the reader loads the successor,
-//! or the rotation observes the reader's count.
+//! or the flip observes the reader's count.
 const std = @import("std");
 
 pub fn Publisher(comptime T: type) type {
@@ -41,11 +41,11 @@ pub fn Publisher(comptime T: type) type {
 
         current: std.atomic.Value(?*T),
         /// The epoch entering readers count themselves under. Written only
-        /// by `rotate`, under the owner's writer lock.
+        /// by `flipEpoch`, under the owner's writer lock.
         epoch: std.atomic.Value(u8) = .init(0),
         readers: [2]std.atomic.Value(u32) = .{ .init(0), .init(0) },
         /// Snapshots superseded before the last flip, while the epoch that
-        /// is now not current was. Read and written only by `rotate`.
+        /// is now not current was. Read and written only by `flipEpoch`.
         draining_list: ?*T = null,
 
         /// One announced reader that holds no snapshot: nothing superseded
@@ -61,8 +61,8 @@ pub fn Publisher(comptime T: type) type {
             active: bool = true,
 
             /// Returns true when this reader emptied its epoch. The caller
-            /// then rotates under its writer lock, and reclaims what the
-            /// rotation hands back after releasing that lock.
+            /// then flips the epoch under its writer lock, and reclaims what
+            /// the flip hands back after releasing that lock.
             pub fn deinit(self: *Lease) bool {
                 std.debug.assert(self.active);
                 self.active = false;
@@ -118,20 +118,20 @@ pub fn Publisher(comptime T: type) type {
             return self.current.load(.seq_cst);
         }
 
-        /// Whether a rotation would flip now. Writer-locked.
-        pub fn mayRotate(self: *const Self) bool {
+        /// Whether `flipEpoch` would flip now. Writer-locked.
+        pub fn mayFlipEpoch(self: *const Self) bool {
             const other = 1 - self.epoch.load(.seq_cst);
             return self.readers[other].load(.seq_cst) == 0;
         }
 
-        /// Writer-locked, and only when `mayRotate` held under the same
+        /// Writer-locked, and only when `mayFlipEpoch` held under the same
         /// lock: flips the epoch, takes `pending` (what the owner has
         /// superseded since the last flip) as the draining list, and returns
         /// the previous draining list, which no reader holds any more. The
         /// count is not read a second time: a reader that read the epoch
         /// before the last flip may count itself under the epoch flipped to
         /// at any instant, which the proof above allows.
-        pub fn rotate(self: *Self, pending: ?*T) ?*T {
+        pub fn flipEpoch(self: *Self, pending: ?*T) ?*T {
             const epoch = self.epoch.load(.seq_cst);
             const reclaimable = self.draining_list;
             self.draining_list = pending;

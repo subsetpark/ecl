@@ -1,4 +1,4 @@
-//! Fixed worker pool, write-once task cells, and structured task scopes.
+//! Fixed worker pool, write-once task records, and structured task scopes.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -224,8 +224,8 @@ const ParentMembership = union(enum) {
     detached: *TaskScope,
     linked: struct {
         scope: *TaskScope,
-        previous: ?*TaskCell = null,
-        next: ?*TaskCell = null,
+        previous: ?*TaskRecord = null,
+        next: ?*TaskRecord = null,
     },
 };
 
@@ -260,13 +260,13 @@ const RootWaiter = struct {
 };
 
 const WaitOwner = union(enum) {
-    task: *TaskCell,
+    task: *TaskRecord,
     root: *RootWaiter,
 };
 
 const QueueItem = union(enum) {
-    task: *TaskCell,
-    cancellation: *TaskCell,
+    task: *TaskRecord,
+    cancellation: *TaskRecord,
     wait: *WaitSet,
     external_group: *ExternalGroupState,
     cooperative: *Cooperative,
@@ -280,7 +280,7 @@ const QueueEntry = struct {
 /// A waiting evaluation owns its FIFO position; a grant reserves one execution
 /// slot until the slice returns. All transitions use the scheduler queue lock.
 const Admission = struct {
-    owner: union(enum) { root, task: *TaskCell },
+    owner: union(enum) { root, task: *TaskRecord },
     state: union(enum) {
         idle,
         waiting: struct { previous: ?*Admission, next: ?*Admission = null },
@@ -321,7 +321,7 @@ const ExecutorArbitration = struct {
 const WaitRegistration = struct {
     wait: *WaitSet,
     refs: std.atomic.Value(usize) = .init(1),
-    cell: ?*TaskCell = null,
+    cell: ?*TaskRecord = null,
     index: u32 = 0,
     previous: ?*WaitRegistration = null,
     next: ?*WaitRegistration = null,
@@ -536,7 +536,7 @@ const WaitSet = struct {
     };
 
     const CanonicalSlot = struct {
-        cell: ?*TaskCell = null,
+        cell: ?*TaskRecord = null,
         index: u32 = 0,
     };
 
@@ -819,7 +819,7 @@ const WaitSet = struct {
                     } };
                     continue;
                 }
-                const cell = requestCell(finding.request, finding.index);
+                const cell = requestRecord(finding.request, finding.index);
                 if (finding.probe == 0) finding.probe = canonicalStart(
                     cell,
                     self.canonical.len,
@@ -846,7 +846,7 @@ const WaitSet = struct {
                 _ = work.spend();
             },
             .registering => |registering| {
-                const cell = requestCell(registering.request, registering.index);
+                const cell = requestRecord(registering.request, registering.index);
                 const terminal = self.registerCell(
                     registering.index,
                     cell,
@@ -944,14 +944,14 @@ const WaitSet = struct {
         return false;
     }
 
-    fn requestCell(request: machine.ParkRequest, index: usize) *TaskCell {
-        return taskCell(request.taskAt(index)).?;
+    fn requestRecord(request: machine.ParkRequest, index: usize) *TaskRecord {
+        return taskRecord(request.taskAt(index)).?;
     }
 
     fn registerCell(
         self: *WaitSet,
         index: usize,
-        cell: *TaskCell,
+        cell: *TaskRecord,
         wake_index: u32,
         link: bool,
     ) bool {
@@ -1144,15 +1144,15 @@ pub const TaskScope = struct {
     scheduler: *const WorkerScheduler,
     mutex: std.Io.Mutex = .init,
     quiescent: std.Io.Condition = .init,
-    first: ?*TaskCell = null,
-    last: ?*TaskCell = null,
+    first: ?*TaskRecord = null,
+    last: ?*TaskRecord = null,
     external_first: ?*ExternalNode = null,
     external_last: ?*ExternalNode = null,
     external_cancel_next: ?*ExternalNode = null,
     policy: core.Scope = .{ .open = 0 },
-    closing_owner: ?union(enum) { task: *TaskCell, external_group: *ExternalGroupState } = null,
+    closing_owner: ?union(enum) { task: *TaskRecord, external_group: *ExternalGroupState } = null,
     cancellation_walk_active: bool = false,
-    owner: ?*TaskCell = null,
+    owner: ?*TaskRecord = null,
 
     pub fn init(scheduler: *const WorkerScheduler) TaskScope {
         return .{ .scheduler = scheduler };
@@ -1368,7 +1368,7 @@ const CancellationWork = union(enum) {
     external: ScopeCancellationCursor,
 };
 
-const TaskCell = struct {
+const TaskRecord = struct {
     allocator: std.mem.Allocator,
     scheduler: *const WorkerScheduler,
     header_state: TaskHeaderState = .unpublished,
@@ -1390,7 +1390,7 @@ const TaskCell = struct {
     /// own, which is why an address can outlive the task it addresses.
     mailbox: *mailbox.Mailbox,
 
-    pub fn destroy(allocator: std.mem.Allocator, self: *TaskCell) ?Value {
+    pub fn destroy(allocator: std.mem.Allocator, self: *TaskRecord) ?Value {
         std.debug.assert(self.parent_membership == .detached);
         std.debug.assert(self.cancellation == .none);
         self.mailbox.release();
@@ -1405,7 +1405,7 @@ const TaskCell = struct {
         return child;
     }
 
-    fn terminalOwned(self: *TaskCell) error{OutOfMemory}!?Value {
+    fn terminalOwned(self: *TaskRecord) error{OutOfMemory}!?Value {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
         return switch (self.publication) {
@@ -1420,7 +1420,7 @@ const TaskCell = struct {
         };
     }
 
-    fn evaluatingFiber(self: *TaskCell) *machine.Fiber {
+    fn evaluatingFiber(self: *TaskRecord) *machine.Fiber {
         const execution = switch (self.publication) {
             .active => |execution| execution,
             .constructing, .published => unreachable,
@@ -1429,7 +1429,7 @@ const TaskCell = struct {
         return &execution.fiber;
     }
 
-    fn handle(self: *const TaskCell) *TaskHandle {
+    fn handle(self: *const TaskRecord) *TaskHandle {
         return switch (self.header_state) {
             .unpublished => unreachable,
             .published => |header| header,
@@ -1446,7 +1446,7 @@ const task_waiter_quantum = 256;
 /// restarts the idempotent cancellation walk from the root.
 const CancellationCursor = struct {
     root: *TaskScope,
-    retained_next: ?*TaskCell = null,
+    retained_next: ?*TaskRecord = null,
     observed_epoch: u64 = 0,
     started: bool = false,
 
@@ -1518,7 +1518,7 @@ const ScopeCancellationCursor = struct {
 
 pub const SpawnSite = union(enum) {
     /// The child applies its quotation in the spawner's current root.
-    inherited: env.ScopeId,
+    inherited: env.RootId,
     /// The child runs one registered module's own code.
     module: modules.ModuleRoot,
 };
@@ -1929,7 +1929,7 @@ pub const WorkerScheduler = enum(usize) {
     pub fn spawn(self: *const WorkerScheduler, parent: *TaskScope, request: SpawnRequest) SpawnTransferError!Value {
         try self.ensureStarted();
         const state_ = self.privateState();
-        const cell = try self.allocator().create(TaskCell);
+        const cell = try self.allocator().create(TaskRecord);
         errdefer self.allocator().destroy(cell);
         const identity = state_.next_identity.fetchAdd(1, .monotonic);
         const cell_mailbox = try mailbox.Mailbox.create(self.allocator(), identity);
@@ -1975,7 +1975,7 @@ pub const WorkerScheduler = enum(usize) {
         // dropping the new memberships and the originals never moved.
         if (request.transfer) |transfer| try transfer.prepareScopeTransfer(&cell.scope, fiber);
         errdefer if (request.transfer) |transfer| transfer.abortScopeTransfer();
-        const header = try heap.createTask(TaskCell, self.allocator(), identity, cell);
+        const header = try heap.createTask(TaskRecord, self.allocator(), identity, cell);
         cell.header_state = .{ .published = header };
         cell.publication = .{ .active = execution };
         // Past this point the spawn cannot fail, so the swap is safe to make
@@ -2228,7 +2228,7 @@ pub const WorkerScheduler = enum(usize) {
         self: *const WorkerScheduler,
         task: Value,
     ) void {
-        const cell = taskCell(task).?;
+        const cell = taskRecord(task).?;
         std.debug.assert(cell.scheduler == self);
         const enqueue_cancellation = beginExternalCancellation(cell);
         self.releaseDomain().releaseValue(task);
@@ -2245,7 +2245,7 @@ pub const WorkerScheduler = enum(usize) {
 
     /// Mints an address for `task`'s mailbox.
     pub fn taskAddress(self: *const WorkerScheduler, task: Value) error{OutOfMemory}!Value {
-        const cell = taskCell(task).?;
+        const cell = taskRecord(task).?;
         return cell.mailbox.createAddress(self.allocator());
     }
 
@@ -2295,11 +2295,11 @@ pub const WorkerScheduler = enum(usize) {
         std.Io.Threaded.mutexUnlock(&scope.mutex);
     }
 
-    fn enqueueTask(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn enqueueTask(self: *const WorkerScheduler, cell: *TaskRecord) void {
         self.enqueue(&cell.queue);
     }
 
-    fn enqueueCancellation(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn enqueueCancellation(self: *const WorkerScheduler, cell: *TaskRecord) void {
         self.enqueue(&cell.cancellation_queue);
     }
 
@@ -2412,7 +2412,7 @@ pub const WorkerScheduler = enum(usize) {
         self.grantAdmissionLocked();
     }
 
-    fn cancelAdmission(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn cancelAdmission(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const state_ = self.privateState();
         std.Io.Threaded.mutexLockUncancelable(&state_.queue_mutex);
         defer std.Io.Threaded.mutexUnlock(&state_.queue_mutex);
@@ -2499,7 +2499,7 @@ pub const WorkerScheduler = enum(usize) {
         }
     }
 
-    fn execute(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn execute(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const fiber = cell.evaluatingFiber();
         const result = machine.runSlice(fiber);
         self.releaseAdmission(&cell.admission);
@@ -2521,7 +2521,7 @@ pub const WorkerScheduler = enum(usize) {
         }
     }
 
-    fn parkTask(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn parkTask(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const fiber = cell.evaluatingFiber();
         const request = fiber.parkRequest().?;
         const wait = WaitSet.create(
@@ -2548,13 +2548,13 @@ pub const WorkerScheduler = enum(usize) {
         if (!wait.advanceSetup(&work)) self.enqueueTask(cell);
     }
 
-    fn advanceParkSetup(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn advanceParkSetup(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const wait = cell.waitset.?;
         var work = poll.WorkBudget.init(machine.kernel_poll_quantum);
         if (!wait.advanceSetup(&work)) self.enqueueTask(cell);
     }
 
-    fn finish(self: *const WorkerScheduler, cell: *TaskCell, completion: core.Completion) void {
+    fn finish(self: *const WorkerScheduler, cell: *TaskRecord, completion: core.Completion) void {
         std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
         const finishing = fiberDecision(cell.policy, .{ .body_finished = completion });
         cell.policy = finishing.next;
@@ -2573,7 +2573,7 @@ pub const WorkerScheduler = enum(usize) {
         self.beginTaskClose(cell);
     }
 
-    fn beginTaskClose(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn beginTaskClose(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const state_ = self.privateState();
         std.Io.Threaded.mutexLockUncancelable(&state_.tree_mutex);
         std.Io.Threaded.mutexLockUncancelable(&cell.scope.mutex);
@@ -2602,7 +2602,7 @@ pub const WorkerScheduler = enum(usize) {
         if (ready) self.publishFinished(cell);
     }
 
-    fn advanceTaskClose(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn advanceTaskClose(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const state_ = self.privateState();
         std.debug.assert(cell.cancellation == .task);
         const cursor = &cell.cancellation.task;
@@ -2625,7 +2625,7 @@ pub const WorkerScheduler = enum(usize) {
         if (closing_owner) |owner| self.publishFinished(owner.task);
     }
 
-    fn publishFinished(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn publishFinished(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const execution = switch (cell.publication) {
             .constructing => unreachable,
             .active => |execution| execution,
@@ -2721,7 +2721,7 @@ pub const WorkerScheduler = enum(usize) {
         };
     }
 
-    fn advancePublication(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn advancePublication(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const state_ = self.privateState();
         var delivered: usize = 0;
         while (delivered != task_waiter_quantum) : (delivered += 1) {
@@ -2764,7 +2764,7 @@ pub const WorkerScheduler = enum(usize) {
         self.releaseDomain().releaseHeader(header);
     }
 
-    fn runQueued(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn runQueued(self: *const WorkerScheduler, cell: *TaskRecord) void {
         std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
         const phase = cell.policy.phase();
         std.Io.Threaded.mutexUnlock(&cell.mutex);
@@ -2795,7 +2795,7 @@ pub const WorkerScheduler = enum(usize) {
         }
     }
 
-    fn runCancellation(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn runCancellation(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const state_ = self.privateState();
         std.debug.assert(cell.cancellation == .external);
         const cursor = &cell.cancellation.external;
@@ -2953,14 +2953,14 @@ fn requestKind(request: machine.ParkRequest) WaitKind {
     };
 }
 
-fn canonicalStart(cell: *TaskCell, capacity: usize) usize {
+fn canonicalStart(cell: *TaskRecord, capacity: usize) usize {
     std.debug.assert(capacity != 0 and std.math.isPowerOfTwo(capacity));
     var address = @intFromPtr(cell);
     const hash = std.hash.Wyhash.hash(0, std.mem.asBytes(&address));
     return (@as(usize, @truncate(hash)) & (capacity - 1)) + 1;
 }
 
-fn taskCell(task: Value) ?*TaskCell {
+fn taskRecord(task: Value) ?*TaskRecord {
     if (task != .task) return null;
     return @ptrCast(@alignCast(heap.taskStorage(task.task).payload));
 }
@@ -2974,7 +2974,7 @@ const TaskSnapshotPass = struct {
     tree_epoch: u64,
     position: union(enum) {
         start,
-        retained: *TaskCell,
+        retained: *TaskRecord,
     } = .start,
 
     fn releaseRetained(self: TaskSnapshotPass, releases: *heap.ReleaseDomain) void {
@@ -3089,7 +3089,7 @@ const TasksDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
 };
 
-fn nextDescendant(root: *const TaskScope, cell: *TaskCell) ?*TaskCell {
+fn nextDescendant(root: *const TaskScope, cell: *TaskRecord) ?*TaskRecord {
     if (cell.scope.first) |child| return child;
     var current = cell;
     while (true) {
@@ -3103,7 +3103,7 @@ fn nextDescendant(root: *const TaskScope, cell: *TaskCell) ?*TaskCell {
     }
 }
 
-fn linkRegistrationLocked(cell: *TaskCell, registration: *WaitRegistration) void {
+fn linkRegistrationLocked(cell: *TaskRecord, registration: *WaitRegistration) void {
     std.debug.assert(registration.phase == .linked);
     std.debug.assert(registration.previous == null and registration.next == null);
     if (cell.waiter_last) |last| {
@@ -3122,7 +3122,7 @@ fn unlinkRegistrationLocked(registration: *WaitRegistration) void {
     registration.next = null;
 }
 
-fn beginExternalCancellation(cell: *TaskCell) bool {
+fn beginExternalCancellation(cell: *TaskRecord) bool {
     const scheduler = cell.scheduler;
     const scheduler_state = scheduler.privateState();
     std.Io.Threaded.mutexLockUncancelable(&scheduler_state.tree_mutex);
@@ -3176,7 +3176,7 @@ fn clearExternalCancellationCursor(scope: *TaskScope) void {
     if (node) |pending| pending.release();
 }
 
-fn cancelOne(cell: *TaskCell) core.ScopeCommand {
+fn cancelOne(cell: *TaskRecord) core.ScopeCommand {
     _ = cell.cancelled.swap(true, .release);
     cell.scheduler.cancelAdmission(cell);
     std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
@@ -3204,7 +3204,7 @@ fn notifyCancellation(scheduler: *const WorkerScheduler) void {
     std.Io.Threaded.mutexUnlock(&scheduler_state.queue_mutex);
 }
 
-fn unlinkParent(cell: *TaskCell) ?*TaskCell {
+fn unlinkParent(cell: *TaskRecord) ?*TaskRecord {
     const membership = switch (cell.parent_membership) {
         .linked => |membership| membership,
         .detached => unreachable,
@@ -3256,7 +3256,7 @@ fn workerMain(scheduler: *const WorkerScheduler) void {
     }
 }
 
-fn dispatch(cell: *TaskCell) core.FiberCommand {
+fn dispatch(cell: *TaskRecord) core.FiberCommand {
     std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
     const decision = fiberDecision(cell.policy, .dispatch);
     cell.policy = decision.next;

@@ -170,7 +170,7 @@ fn importAs(comptime visibility: env.Visibility) env.PrimitiveImpl {
 fn importWord(fiber: *Fiber, visibility: env.Visibility) MachineError!void {
     try fiber.require(2);
     const scope = try fiber.definitionScope();
-    if (visibility == .private and (fiber.environment.scopeOf(scope) != .module or fiber.stagingImage(scope) == null))
+    if (visibility == .private and (fiber.environment.rootOf(scope) != .module or fiber.stagingImage(scope) == null))
         return fiber.fail(.domain, "importp is legal only in a module root under construction");
     var requested = try fiber.popList();
     errdefer requested.deinit();
@@ -194,7 +194,7 @@ const ImportDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     requested: heap.Owned(Value),
     prepared: heap.Owned([]intern.BindingName),
-    scope: env.ScopeId,
+    scope: env.RootId,
     visibility: env.Visibility,
     module_validation: intern.ModuleNameCursor,
     module_name: ?intern.ModuleName = null,
@@ -263,7 +263,7 @@ const ImportDriver = struct {
                 .binding = binding,
                 .visibility = self.visibility,
             };
-            switch (fiber.environment.scopeOf(self.scope)) {
+            switch (fiber.environment.rootOf(self.scope)) {
                 // A module stages its imports with its definitions; a name
                 // introduced twice fails construction.
                 .module => {
@@ -650,7 +650,7 @@ const WordsDriver = struct {
                     continue;
                 }
                 try self.actions.borrowMut().add(.{ .bytes = "\n" });
-                self.actions.borrowMut().seal();
+                self.actions.borrowMut().finish();
                 const owned_names = actions.names.take();
                 self.state.borrowMut().* = .{ .render = .init(owned_names) };
             },

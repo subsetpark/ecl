@@ -43,7 +43,7 @@ pub const EnqueueResult = enum { accepted, full, closed };
 pub const Mailbox = struct {
     allocator: std.mem.Allocator,
     identity: u64,
-    /// One reference for the owning task cell, one per address value, one
+    /// One reference for the owning task record, one per address value, one
     /// per registered readiness wait or source.
     refs: std.atomic.Value(usize) = .init(1),
     mutex: std.Io.Mutex = .init,

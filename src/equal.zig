@@ -78,7 +78,7 @@ pub fn matchWithoutStructure(a: Value, b: Value) ?bool {
         // A lowered locals operation's count or index is part of what it
         // says, unlike resolution metadata.
         .symbol => |reference| reference.name == b.symbol.name and
-            std.meta.eql(env.localOperand(reference.slot), env.localOperand(b.symbol.slot)),
+            std.meta.eql(env.localOperand(reference.link), env.localOperand(b.symbol.link)),
         .task => |header| header == b.task,
         .port => |header| header == b.port,
         .address => |header| heap.addressTarget(header) == heap.addressTarget(b.address),
@@ -137,8 +137,8 @@ pub const MatchCursor = struct {
     fn compareChild(self: *MatchCursor, a: Value, b: Value) error{OutOfMemory}!void {
         // A scalar child completes within its parent's charged transition;
         // only structural descent needs another continuation slot.
-        if (matchWithoutStructure(a, b)) |answer| {
-            self.last = answer;
+        if (matchWithoutStructure(a, b)) |result| {
+            self.last = result;
         } else {
             try self.actions.push(.{ .compare = .{ .a = a, .b = b } });
         }
@@ -188,8 +188,8 @@ pub const MatchCursor = struct {
         const action = self.actions.pop() orelse return self.last;
         switch (action) {
             .compare => |pair| {
-                if (matchWithoutStructure(pair.a, pair.b)) |answer| {
-                    self.last = answer;
+                if (matchWithoutStructure(pair.a, pair.b)) |result| {
+                    self.last = result;
                     return null;
                 }
                 switch (pair.a) {
@@ -766,7 +766,7 @@ pub fn scalarHash(item: Value) ?u64 {
         .int => |number| numericHash(@floatFromInt(number)),
         .float => |number| numericHash(number),
         .char => |codepoint| characterHash(codepoint),
-        .symbol => |id| mix(0x5359_4d42, id.name) ^ (if (env.localOperand(id.slot)) |operand| mix(0x4c4f_4341, operand) else 0),
+        .symbol => |id| mix(0x5359_4d42, id.name) ^ (if (env.localOperand(id.link)) |operand| mix(0x4c4f_4341, operand) else 0),
         .task => |header| mix(0x5441_534b, @intFromPtr(header)),
         .port => |header| mix(0x504f_5254, @intFromPtr(header)),
         .address => |header| mix(0x4144_4452, @intFromPtr(heap.addressTarget(header))),
@@ -814,8 +814,8 @@ fn allocationFailureProbe(allocator: std.mem.Allocator) !void {
 // identically. Break that and this test fails rather than the sharing silently
 // producing a dict whose hashes do not match its keys.
 test "identity: a word's slot changes neither equality nor hash" {
-    const written_at_session: Value = .{ .symbol = .{ .name = 7, .slot = 0 } };
-    const written_in_module: Value = .{ .symbol = .{ .name = 7, .slot = 42 } };
+    const written_at_session: Value = .{ .symbol = .{ .name = 7, .link = 0 } };
+    const written_in_module: Value = .{ .symbol = .{ .name = 7, .link = 42 } };
     try std.testing.expectEqual(
         @as(?bool, true),
         matchWithoutStructure(written_at_session, written_in_module),
@@ -826,7 +826,7 @@ test "identity: a word's slot changes neither equality nor hash" {
     );
     // And a different name still differs, so the invariance is about scope
     // alone rather than about words comparing equal to each other.
-    const other_name: Value = .{ .symbol = .{ .name = 8, .slot = 42 } };
+    const other_name: Value = .{ .symbol = .{ .name = 8, .link = 42 } };
     try std.testing.expectEqual(
         @as(?bool, false),
         matchWithoutStructure(written_at_session, other_name),

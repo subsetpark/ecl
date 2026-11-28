@@ -579,7 +579,7 @@ const AtomBuilder = struct {
                 const link = if (self.symbol_linker) |linker| try linker.link(id) else 0;
                 break :result .{ .complete = .{ .symbol = .{
                     .name = id,
-                    .slot = if (self.quoted) link | value.quote_flag else link,
+                    .link = if (self.quoted) link | value.quote_flag else link,
                 } } };
             },
         };

@@ -48,7 +48,7 @@ pub const words = [_]env.BuiltinWord{
 fn isString(fiber: *Fiber) MachineError!void {
     var item = try fiber.popValue();
     defer item.deinit();
-    const answer = switch (item.borrow()) {
+    const result = switch (item.borrow()) {
         .list => |header| if (header.length() == 0) true else switch (header.kind()) {
             .leaf_char1, .leaf_char2, .leaf_char4 => true,
             .generic_spine => return fiber.startDriver(ScanDriver{ .collection = .init(item.take()) }),
@@ -56,7 +56,7 @@ fn isString(fiber: *Fiber) MachineError!void {
         },
         else => false,
     };
-    try fiber.pushOwned(.{ .int = @intFromBool(answer) });
+    try fiber.pushOwned(.{ .int = @intFromBool(result) });
 }
 
 /// A generic list may hold chars, so its elements are examined one budget

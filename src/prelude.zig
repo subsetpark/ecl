@@ -49,7 +49,7 @@ pub fn installSource(
         source_name,
         source,
         &diag,
-        environment.linker(environment.coreScopeId()),
+        environment.linker(environment.coreRootId()),
     );
     defer {
         while (!ingestion.advanceRetirement())
@@ -78,12 +78,12 @@ pub fn installSource(
         .empty,
         &environment,
         &archive,
-        // Phrases are recognized only once the core is frozen and the session
+        // Phrases are recognized only once the core is sealed and the session
         // runs; the bootstrap fiber evaluates the prelude generically.
         .{ .registry = registry, .idiom_mode = .generic_only, .phase = .bootstrap },
         cancelled,
         .{ .bootstrap = building.corePublisher() },
-        .{ .scope = environment.coreScopeId() },
+        .{ .scope = environment.coreRootId() },
     );
     defer fiber.deinit();
     machine.run(&fiber, root_header) catch |err| switch (err) {

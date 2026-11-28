@@ -1405,7 +1405,7 @@ test "native: the static transport publishes a linked descriptor through the sam
         },
     };
     defer loaded.releasePin();
-    var publication = try modules.Registry.NativeCandidateCursor.init(&registry, try environment.moduleScope(requested), .ordinary, loaded);
+    var publication = try modules.Registry.NativeCandidateCursor.init(&registry, try environment.moduleRoot(requested), .ordinary, loaded);
     defer publication.deinit();
     var candidate = while (true) switch (try publication.advance()) {
         .pending => {},

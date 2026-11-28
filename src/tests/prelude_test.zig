@@ -242,7 +242,7 @@ fn expectInvalidPrelude(source: []const u8) !void {
         "invalid-prelude.ecl",
         source,
     ));
-    // A failed prelude leaves core unfrozen: it still accepts a definition.
+    // A failed prelude leaves core unsealed: it still accepts a definition.
     const definition = try env.Definition.create(allocator, .{ .builtin = stillWritable }, .{ .root = .core });
     try building.corePublisher().publish(try intern.internNamespace("still-writable"), definition);
 }

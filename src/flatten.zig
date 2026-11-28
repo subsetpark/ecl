@@ -93,7 +93,7 @@ pub const Flattened = struct {
     /// The publication it was built in.
     publication: u64,
     /// The root the original ran in when it was flattened.
-    scope: env.ScopeId,
+    scope: env.RootId,
     /// The lowest height of the fiber's evaluations at which one began
     /// running this list: the evaluation and everything it leads to, the
     /// frames it suspends beneath and the call sites recorded from it, stand
@@ -462,7 +462,7 @@ const Rewrite = struct {
     /// Appends a lowered operation the rewrite inserts for the phrase whose
     /// word stands at `at`.
     fn operation(self: *Rewrite, name: u32, operand: u32, at: Origin) bool {
-        return self.emit(.{ .symbol = .{ .name = name, .slot = env.localOperandSlot(operand) } }, at);
+        return self.emit(.{ .symbol = .{ .name = name, .link = env.localOperandLink(operand) } }, at);
     }
 
     /// What a list being appended stands in.
@@ -555,8 +555,8 @@ const Rewrite = struct {
             const pushed: ?*Header = switch (form) {
                 .list => |literal| literal,
                 .symbol => |reference| pushed: {
-                    if (env.isQuoted(reference.slot) or reference.name != words.get) break :pushed null;
-                    const operand = env.localOperand(reference.slot) orelse break :pushed null;
+                    if (env.isQuoted(reference.link) or reference.name != words.get) break :pushed null;
+                    const operand = env.localOperand(reference.link) orelse break :pushed null;
                     break :pushed locals.read(operand);
                 },
                 else => null,
@@ -567,7 +567,7 @@ const Rewrite = struct {
                 pending.count += 1;
                 continue;
             }
-            const called = form == .symbol and !env.isQuoted(form.symbol.slot) and env.localOperand(form.symbol.slot) == null;
+            const called = form == .symbol and !env.isQuoted(form.symbol.link) and env.localOperand(form.symbol.link) == null;
             if (called and pending.count != 0) {
                 if (try self.phrase(&pending, form.symbol, origin, site, depth, within, index + 1 == length)) |neutral| {
                     if (!neutral) locals.forget();
@@ -576,7 +576,7 @@ const Rewrite = struct {
                 }
             }
             if (!self.flush(&pending, &top, &top_count)) return false;
-            if (form == .symbol and !env.isQuoted(form.symbol.slot)) if (env.localOperand(form.symbol.slot)) |operand| {
+            if (form == .symbol and !env.isQuoted(form.symbol.link)) if (env.localOperand(form.symbol.link)) |operand| {
                 if (form.symbol.name == words.load) locals.bind(operand, top[0..top_count]);
                 if (form.symbol.name == words.drop) locals.drop(operand);
             };
@@ -775,7 +775,7 @@ const Rewrite = struct {
         const load = fiber.environment.localsWords().load;
         const whole: Value = .{ .list = code };
         for (0..@intCast(code.length())) |index| switch (list.atUnchecked(whole, index)) {
-            .symbol => |reference| if (reference.name == load and !env.isQuoted(reference.slot) and env.localOperand(reference.slot) != null) return true,
+            .symbol => |reference| if (reference.name == load and !env.isQuoted(reference.link) and env.localOperand(reference.link) != null) return true,
             else => {},
         };
         return false;
@@ -821,7 +821,7 @@ const Rewrite = struct {
         last: bool,
         source: machine.SummaryTarget.Source,
     ) error{OutOfMemory}!?bool {
-        if (source.home) |home| if (home.scope != site) return null;
+        if (source.root) |root| if (root.id != site) return null;
         if (source.attribution != .own) return null;
         // A qualified word may have to be loaded where it is called.
         if (std.mem.indexOfScalar(u8, intern.get(word.name), '.') != null) return null;
@@ -833,8 +833,8 @@ const Rewrite = struct {
         const whole: Value = .{ .list = source.code };
         var opening: usize = 0;
         for (0..length) |index| switch (list.atUnchecked(whole, index)) {
-            .symbol => |reference| if (!env.isQuoted(reference.slot) and reference.name == words.load) {
-                const operand = env.localOperand(reference.slot) orelse continue;
+            .symbol => |reference| if (!env.isQuoted(reference.link) and reference.name == words.load) {
+                const operand = env.localOperand(reference.link) orelse continue;
                 if (index != 0) return null;
                 opening = operand;
             },

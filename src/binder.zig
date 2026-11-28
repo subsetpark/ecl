@@ -101,7 +101,7 @@ pub const Resolver = struct {
         const place = environment.place(id);
         return .{
             .name = place.name,
-            .root = environment.scopeOf(place.root),
+            .root = environment.rootOf(place.root),
             .spelling = environment.spelling(id),
         };
     }
@@ -275,7 +275,7 @@ pub fn executableWord(form: value.Value) ?value.Symbol {
         .symbol => |symbol| symbol,
         else => return null,
     };
-    if (env.isQuoted(word.slot)) return null;
-    if (env.localOperand(word.slot) != null) return null;
+    if (env.isQuoted(word.link)) return null;
+    if (env.localOperand(word.link) != null) return null;
     return word;
 }

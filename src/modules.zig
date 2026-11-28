@@ -297,7 +297,7 @@ pub const TestDeclarationCursor = struct {
 };
 
 /// One module: the directory its definitions live in, and the scope of the
-/// name it was built for with the provenance it registers under. The name is
+/// name it was built for with the registrant it registers under. The name is
 /// fixed before the body runs. While the constructing body runs, definitions
 /// and imports are staged; sealing turns the staged names into an immutable
 /// directory. An image owns one reference to each of its definitions. The
@@ -314,7 +314,7 @@ const ModuleImage = struct {
     names: ?env.NameMap = null,
     /// What code of this generation runs as. The scope is the one of the
     /// module's name, which the `Env` owns and every generation shares.
-    home: ModuleRoot,
+    root: ModuleRoot,
     tests: TestCatalog,
     /// The module's documentation as written, one reference owned by the
     /// image. A generation carries its own: reload replaces the text with the
@@ -333,14 +333,14 @@ const ModuleImage = struct {
         allocator: std.mem.Allocator,
         releases: *heap.ReleaseDomain,
         module: env.ModuleIdentity,
-        provenance: RegistrationProvenance,
+        registrant: Registrant,
     ) error{OutOfMemory}!*ModuleImage {
         const result = try allocator.create(ModuleImage);
         result.* = .{
             .allocator = allocator,
             .releases = releases,
             .staging = .init(allocator),
-            .home = .{ .scope = module.id, .module = module.name, .provenance = provenance },
+            .root = .{ .id = module.id, .module = module.name, .registrant = registrant },
             .tests = .init(allocator),
         };
         return result;
@@ -369,7 +369,7 @@ const ModuleImage = struct {
     }
 
     fn moduleName(self: *const ModuleImage) intern.ModuleName {
-        return self.home.name();
+        return self.root.name();
     }
 
     pub fn advanceRetirement(
@@ -425,7 +425,7 @@ const StagedName = struct {
 /// registered under.
 ///
 /// A found file is its address, which is never zero or one.
-pub const RegistrationProvenance = enum(u64) {
+pub const Registrant = enum(u64) {
     ordinary = 0,
     standard_library = 1,
     _,
@@ -436,11 +436,11 @@ pub const RegistrationProvenance = enum(u64) {
         source: *const module_search.Source,
     };
 
-    pub fn source(found: *const module_search.Source) RegistrationProvenance {
+    pub fn source(found: *const module_search.Source) Registrant {
         return @fromBackingInt(@intFromPtr(found));
     }
 
-    pub fn kind(self: RegistrationProvenance) Kind {
+    pub fn kind(self: Registrant) Kind {
         return switch (self) {
             .ordinary => .ordinary,
             .standard_library => .standard_library,
@@ -448,8 +448,8 @@ pub const RegistrationProvenance = enum(u64) {
         };
     }
 
-    /// The found file this provenance is, if it is one.
-    pub fn foundSource(self: RegistrationProvenance) ?*const module_search.Source {
+    /// The found file this registrant is, if it is one.
+    pub fn foundSource(self: Registrant) ?*const module_search.Source {
         return switch (self.kind()) {
             .source => |found| found,
             .ordinary, .standard_library => null,
@@ -673,7 +673,7 @@ pub const ModuleRoot = env.ModuleRoot;
 pub inline fn definitionModule(definition: *const env.Definition) ?ModuleRoot {
     return switch (definition.root) {
         .core, .session => null,
-        .module => |module| module.home,
+        .module => |module| module.root,
     };
 }
 
@@ -692,8 +692,8 @@ pub const Generation = enum(usize) {
     pub fn name(self: Generation) intern.ModuleName {
         return self.image().moduleName();
     }
-    pub fn provenance(self: Generation) RegistrationProvenance {
-        return self.image().home.provenance;
+    pub fn registrant(self: Generation) Registrant {
+        return self.image().root.registrant;
     }
     /// The generation's documentation as written.
     pub fn documentation(self: Generation) ?*env.DocumentationString {
@@ -771,13 +771,13 @@ pub const OwnedImage = enum(usize) {
     /// What the construction body, and code of the module once registered,
     /// runs as.
     pub fn root(self: *const OwnedImage) ModuleRoot {
-        return self.borrow().home;
+        return self.borrow().root;
     }
     pub fn moduleName(self: *const OwnedImage) intern.ModuleName {
         return self.borrow().moduleName();
     }
-    pub fn provenance(self: *const OwnedImage) RegistrationProvenance {
-        return self.borrow().home.provenance;
+    pub fn registrant(self: *const OwnedImage) Registrant {
+        return self.borrow().root.registrant;
     }
     /// Records the module's documentation, retaining it; the caller keeps its
     /// own reference. Each construction documents its image at most once,
@@ -793,28 +793,28 @@ pub const OwnedImage = enum(usize) {
     pub fn stageDefinition(
         self: *const OwnedImage,
         name: intern.BindingName,
-        publication: env.ModulePublication,
+        publication: env.ModuleDefinitionBody,
     ) error{OutOfMemory}!void {
         const image = self.borrow();
-        const home: env.DefinitionRoot = .{ .module = .{ .home = image.home, .name = name } };
+        const definition_root: env.DefinitionRoot = .{ .module = .{ .root = image.root, .name = name } };
         const created: env.Entry = .{ .definition = switch (publication) {
             .word => |word| try env.Definition.createSource(image.allocator, env.quotationHeader(word.body), .{
                 .visibility = word.visibility,
                 .effect = word.effect,
                 .doc = word.doc,
                 .source = word.source,
-                .root = home,
+                .root = definition_root,
                 .attribution = word.attribution,
             }),
             .native => |native| try env.Definition.create(image.allocator, .{ .native = native.callable }, .{
                 .effect = native.effect,
                 .doc = native.doc,
-                .root = home,
+                .root = definition_root,
             }),
             .builtin => |primitive| try env.Definition.create(image.allocator, .{ .builtin = primitive.primitive }, .{
                 .effect = primitive.effect,
                 .doc = primitive.doc,
-                .root = home,
+                .root = definition_root,
             }),
         } };
         image.stage(name, created) catch |err| {
@@ -1353,7 +1353,7 @@ pub const Registry = enum(usize) {
                 .catalog => |*catalog| switch (catalog.cursor.advance()) {
                     .pending => .pending,
                     .complete => |body| result: {
-                        const root = catalog.generation.image().home;
+                        const root = catalog.generation.image().root;
                         self.state = .complete;
                         break :result .{ .complete = if (body) |quotation|
                             .{ .root = root, .body = quotation }
@@ -1384,16 +1384,16 @@ pub const Registry = enum(usize) {
         return .{ .registry = self, .reader = self.privateState().directories.enter() };
     }
 
-    /// What a reader that emptied its epoch owes: rotate under the writer
-    /// lock and retire what the rotation released after it.
+    /// What a reader that emptied its epoch owes: flip the epoch under the
+    /// writer lock and retire what the flip released after it.
     fn retireSuperseded(self: *Registry) void {
         self.lockBlocking();
-        const released = self.rotateDirectories();
+        const released = self.flipDirectoryEpoch();
         self.unlock();
         released.retire(self.releaseDomain());
     }
 
-    /// The directory chains at most two rotations release.
+    /// The directory chains at most two epoch flips release.
     const Superseded = struct {
         chains: [2]?*Directory = .{ null, null },
 
@@ -1402,18 +1402,18 @@ pub const Registry = enum(usize) {
         }
     };
 
-    /// Under the writer lock, constant work: rotates the publisher's epochs
+    /// Under the writer lock, constant work: flips the publisher's epoch
     /// while one has no reader and something superseded waits. The
     /// directories behind the current one are those superseded since the
-    /// last flip. Two rotations release everything when no reader remains.
-    fn rotateDirectories(self: *Registry) Superseded {
+    /// last flip. Two flips release everything when no reader remains.
+    fn flipDirectoryEpoch(self: *Registry) Superseded {
         const directories = &self.privateState().directories;
         var released: Superseded = .{};
         for (&released.chains) |*chain| {
             const current = directories.currentOwned() orelse break;
             if (current.previous == null and !directories.draining()) break;
-            if (!directories.mayRotate()) break;
-            chain.* = directories.rotate(current.previous);
+            if (!directories.mayFlipEpoch()) break;
+            chain.* = directories.flipEpoch(current.previous);
             current.previous = null;
         }
         return released;
@@ -1425,9 +1425,9 @@ pub const Registry = enum(usize) {
     pub fn createImage(
         self: *Registry,
         module: env.ModuleIdentity,
-        provenance: RegistrationProvenance,
+        registrant: Registrant,
     ) error{OutOfMemory}!OwnedImage {
-        return .init(try ModuleImage.create(self.allocator(), self.releaseDomain(), module, provenance));
+        return .init(try ModuleImage.create(self.allocator(), self.releaseDomain(), module, registrant));
     }
 
     pub const NativeCandidateProgress = poll.Progress(OwnedImage);
@@ -1444,10 +1444,10 @@ pub const Registry = enum(usize) {
         pub fn init(
             registry: *Registry,
             module: env.ModuleIdentity,
-            provenance: RegistrationProvenance,
+            registrant: Registrant,
             instance: *native_module.ModuleInstance,
         ) error{OutOfMemory}!NativeCandidateCursor {
-            const candidate = try registry.createImage(module, provenance);
+            const candidate = try registry.createImage(module, registrant);
             // The descriptor's module documentation was validated with it.
             candidate.document(instance.validated().documentation());
             return .{
@@ -1473,7 +1473,7 @@ pub const Registry = enum(usize) {
             const releases = self.registry.releaseDomain();
             var body: ?value.Value = null;
             defer if (body) |owned| releases.releaseValue(owned);
-            const publication: env.ModulePublication = switch (definition.body) {
+            const publication: env.ModuleDefinitionBody = switch (definition.body) {
                 .call => .{ .native = .{
                     .callable = .{
                         .instance = self.instance,
@@ -1483,7 +1483,7 @@ pub const Registry = enum(usize) {
                     .doc = definition.doc,
                 } },
                 .port => cap: {
-                    const capability = try @import("native_port.zig").sealCapability(self.instance, @intCast(self.definition_index));
+                    const capability = try @import("native_port.zig").registerCapability(self.instance, @intCast(self.definition_index));
                     defer releases.releaseValue(capability);
                     body = try list.fromValues(self.registry.allocator(), &.{capability});
                     break :cap .{ .word = .{
@@ -1516,14 +1516,14 @@ pub const Registry = enum(usize) {
         pub fn init(
             registry: *Registry,
             scope: env.ModuleIdentity,
-            provenance: RegistrationProvenance,
+            registrant: Registrant,
             module: env.BuiltinModule,
         ) error{OutOfMemory}!BuiltinCandidateCursor {
             var result: BuiltinCandidateCursor = .{
                 .allocator = registry.allocator(),
                 .releases = registry.releaseDomain(),
                 .words = module.words,
-                .candidate = try registry.createImage(scope, provenance),
+                .candidate = try registry.createImage(scope, registrant),
             };
             errdefer result.deinit();
             const document = try result.buildDocumentation(module.doc);
@@ -1750,9 +1750,9 @@ pub const Registry = enum(usize) {
                             },
                         }
                         _ = backing.publications.fetchAdd(1, .acq_rel);
-                        // A writer rotates too, so reclamation advances
+                        // A writer flips the epoch too, so reclamation advances
                         // while readers overlap without end.
-                        const released = self.registry.rotateDirectories();
+                        const released = self.registry.flipDirectoryEpoch();
                         self.registry.unlock();
                         released.retire(self.registry.releaseDomain());
                         var published = build.*;

@@ -238,9 +238,9 @@ fn Handle(comptime Object: type) type {
         }
     };
 }
-const DirectoryCell = Handle(std.Io.Dir);
-const StageCell = Handle(*Stage);
-const StreamCell = Handle(*Stream);
+const DirectoryRecord = Handle(std.Io.Dir);
+const StageRecord = Handle(*Stage);
+const StreamRecord = Handle(*Stream);
 const Enumeration = struct {
     dir: std.Io.Dir,
     iterator: std.Io.Dir.Iterator,
@@ -248,12 +248,12 @@ const Enumeration = struct {
         self.dir.close(io);
     }
 };
-const EnumerationCell = Handle(Enumeration);
+const EnumerationRecord = Handle(Enumeration);
 pub const Entry = struct { name: [std.Io.Dir.max_name_bytes]u8, length: usize, kind: fs.EntryKind };
 pub const Next = union(enum) { pending, end, entry: Entry, failed: fs.Reason, closed };
 
 pub fn isEnumeration(item: Value) bool {
-    return resource.Resource.project(EnumerationCell, item) != null;
+    return resource.Resource.project(EnumerationRecord, item) != null;
 }
 
 /// Consumes dir on either outcome. A staging owner's closure also joins any
@@ -270,7 +270,7 @@ pub fn adoptEnumeration(access: *external.FilesystemAccess, scope: *scheduler.Ta
 /// Advances at most one directory entry. Names are copied before unlocking;
 /// callers own their result independently of later reads or resource closure.
 pub fn next(item: Value) Next {
-    const cell = resource.Resource.project(EnumerationCell, item) orelse return .closed;
+    const cell = resource.Resource.project(EnumerationRecord, item) orelse return .closed;
     std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
     defer std.Io.Threaded.mutexUnlock(&cell.mutex);
     if (cell.phase != .open) return .closed;
@@ -299,7 +299,7 @@ pub fn adoptLock(access: *external.FilesystemAccess, scope: *scheduler.TaskScope
     return adoptHandle(std.Io.File, access, scope, file, null);
 }
 
-const FileCell = Handle(std.Io.File);
+const FileRecord = Handle(std.Io.File);
 
 /// A file opened for reading, as `fs.open-reader` returns it: the scope owns
 /// the file through a handle cell exactly as it owns a lock, and the value
@@ -308,7 +308,7 @@ const FileCell = Handle(std.Io.File);
 /// scope closing closes it too; a read after that is `'io`.
 pub const FileReader = struct {
     memory: std.mem.Allocator,
-    cell: *FileCell,
+    cell: *FileRecord,
     io: std.Io,
     busy: std.atomic.Value(bool) = .init(false),
     eof: std.atomic.Value(bool) = .init(false),
@@ -386,9 +386,9 @@ pub fn adoptReader(access: *external.FilesystemAccess, scope: *scheduler.TaskSco
 
 // Consumes the object on either outcome.
 fn adoptHandle(comptime Object: type, access: *external.FilesystemAccess, scope: *scheduler.TaskScope, dir: Object, dependent: ?*scheduler.ExternalGroup) error{ OutOfMemory, ScopeClosing }!Value {
-    const ResourceCell = Handle(Object);
+    const ResourceRecord = Handle(Object);
     const cell = try adoptCell(Object, access, scope, dir, dependent);
-    return resource.Resource.create(ResourceCell, .direct, cell.issuer.next(), cell) catch |err| {
+    return resource.Resource.create(ResourceRecord, .direct, cell.issuer.next(), cell) catch |err| {
         cell.resourceClose();
         cell.releasePort();
         return err;
@@ -402,14 +402,14 @@ fn adoptHandle(comptime Object: type, access: *external.FilesystemAccess, scope:
 fn adoptCell(comptime Object: type, access: *external.FilesystemAccess, scope: *scheduler.TaskScope, dir: Object, dependent: ?*scheduler.ExternalGroup) error{ OutOfMemory, ScopeClosing }!*Handle(Object) {
     const issuer = @import("filesystem_port.zig").resourceIssuer(access);
     const io = @import("filesystem_port.zig").hostIo(access);
-    const ResourceCell = Handle(Object);
-    const cell = issuer.allocator().create(ResourceCell) catch |err| {
+    const ResourceRecord = Handle(Object);
+    const cell = issuer.allocator().create(ResourceRecord) catch |err| {
         if (Object == *Stage or Object == *Stream) dir.retire() else dir.close(io);
         return err;
     };
     issuer.retain();
     cell.* = .{ .issuer = issuer, .allocator = issuer.allocator(), .io = io, .phase = .{ .open = .{ .object = dir, .access = access } }, .writes = if (Object == *Stream) .init(&cell.mutex) else {} };
-    transfers.publishScope(ResourceCell, cell, scope, ResourceCell.owner) catch |err| {
+    transfers.publishScope(ResourceRecord, cell, scope, ResourceRecord.owner) catch |err| {
         cell.resourceClose();
         cell.releasePort();
         return err;
@@ -423,11 +423,11 @@ fn adoptCell(comptime Object: type, access: *external.FilesystemAccess, scope: *
 }
 
 pub fn isDirectory(item: Value) bool {
-    return resource.Resource.project(DirectoryCell, item) != null or isStage(item);
+    return resource.Resource.project(DirectoryRecord, item) != null or isStage(item);
 }
 
 pub fn isStage(item: Value) bool {
-    return resource.Resource.project(StageCell, item) != null;
+    return resource.Resource.project(StageRecord, item) != null;
 }
 
 /// Consumes the private stage on either outcome.
@@ -463,33 +463,33 @@ pub fn adoptStream(access: *external.FilesystemAccess, scope: *scheduler.TaskSco
 }
 
 pub fn isStream(item: Value) bool {
-    return resource.Resource.project(StreamCell, item) != null;
+    return resource.Resource.project(StreamRecord, item) != null;
 }
 
 const WriteResult = union(enum) { written, pending, failed: fs.Reason };
 const WritePreparation = union(enum) { ready, pending, failed: fs.Reason };
-const WriterLane = @import("port_controller.zig").Lane(StreamCell, .writer, .{
+const WriterLane = @import("port_controller.zig").Lane(StreamRecord, .writer, .{
     .retain = retainWriter,
     .release = releaseWriter,
     .write = writeStreamLocked,
     .notify = notifyStreamLocked,
     .source = writerSource,
 });
-fn retainWriter(cell: *StreamCell) void {
+fn retainWriter(cell: *StreamRecord) void {
     cell.phase.open.leases += 1;
     cell.retainReadiness();
 }
-fn releaseWriter(cell: *StreamCell) void {
+fn releaseWriter(cell: *StreamRecord) void {
     cell.releaseLease();
     cell.releaseReadiness();
 }
-fn notifyStreamLocked(cell: *StreamCell) void {
+fn notifyStreamLocked(cell: *StreamRecord) void {
     cell.waits.notifyLocked(cell);
 }
-fn writerSource(cell: *StreamCell, key: u64) external.ReadinessSource {
-    return external.readinessSource(StreamCell, cell, key);
+fn writerSource(cell: *StreamRecord, key: u64) external.ReadinessSource {
+    return external.readinessSource(StreamRecord, cell, key);
 }
-fn writeStreamLocked(cell: *StreamCell, active: bool, bytes: []const u8) WritePreparation {
+fn writeStreamLocked(cell: *StreamRecord, active: bool, bytes: []const u8) WritePreparation {
     const stream = switch (cell.phase) {
         .open, .sealing => |current| current.object,
         .closing, .retiring, .closed => return .{ .failed = .io },
@@ -500,7 +500,7 @@ fn writeStreamLocked(cell: *StreamCell, active: bool, bytes: []const u8) WritePr
 }
 
 pub const WriteClaim = opaque {
-    const State = struct { cell: *StreamCell, stream: *Stream, permit: *WriterLane.Writer, complete: bool = false };
+    const State = struct { cell: *StreamRecord, stream: *Stream, permit: *WriterLane.Writer, complete: bool = false };
     fn state(self: *WriteClaim) *State {
         return @ptrCast(@alignCast(self));
     }
@@ -553,7 +553,7 @@ pub const WriteClaim = opaque {
 
 pub const WriteAdmission = union(enum) { claimed: *WriteClaim, pending: external.ReadinessSource, failed: fs.Reason, closed };
 pub fn acquireWrite(item: Value) error{OutOfMemory}!WriteAdmission {
-    const cell = resource.Resource.project(StreamCell, item) orelse return .closed;
+    const cell = resource.Resource.project(StreamRecord, item) orelse return .closed;
     var candidate: ?*WriteClaim.State = try cell.resourceAllocator().create(WriteClaim.State);
     defer if (candidate) |owned| cell.resourceAllocator().destroy(owned);
     var prepared: ?*WriterLane.Prepared = try cell.writes.prepare(cell.resourceAllocator());
@@ -563,7 +563,7 @@ pub fn acquireWrite(item: Value) error{OutOfMemory}!WriteAdmission {
     if (cell.phase != .open) return .closed;
     const stream = cell.phase.open.object;
     if (stream.failure()) |reason| return .{ .failed = reason };
-    const permit = prepared.?.admitWriter(cell, 16) orelse return .{ .pending = external.readinessSource(StreamCell, cell, 2) };
+    const permit = prepared.?.admitWriter(cell, 16) orelse return .{ .pending = external.readinessSource(StreamRecord, cell, 2) };
     prepared = null;
     const owned = candidate.?;
     owned.* = .{ .cell = cell, .stream = stream, .permit = permit };
@@ -572,8 +572,8 @@ pub fn acquireWrite(item: Value) error{OutOfMemory}!WriteAdmission {
 }
 
 fn dependentGroup(parent: Value, scope: *scheduler.TaskScope) error{ OutOfMemory, ScopeClosing }!?*scheduler.ExternalGroup {
-    if (resource.Resource.project(StageCell, parent)) |stage| return try stage.childGroup(scope);
-    const cell = resource.Resource.project(DirectoryCell, parent) orelse return null;
+    if (resource.Resource.project(StageRecord, parent)) |stage| return try stage.childGroup(scope);
+    const cell = resource.Resource.project(DirectoryRecord, parent) orelse return null;
     std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
     defer std.Io.Threaded.mutexUnlock(&cell.mutex);
     if (cell.phase != .open) return error.ScopeClosing;
@@ -588,12 +588,12 @@ pub const Commit = union(enum) { pending: external.ReadinessSource, failed: fs.R
 /// Seals admission before waiting. Failure retains a sealed private stage;
 /// closing that value joins rollback. Success cannot subsequently roll back.
 pub fn commit(item: Value) Commit {
-    const cell = resource.Resource.project(StageCell, item) orelse return .closed;
-    return commitCell(StageCell, cell);
+    const cell = resource.Resource.project(StageRecord, item) orelse return .closed;
+    return commitCell(StageRecord, cell);
 }
 pub fn commitFile(item: Value) Commit {
-    const cell = resource.Resource.project(StreamCell, item) orelse return .closed;
-    return commitCell(StreamCell, cell);
+    const cell = resource.Resource.project(StreamRecord, item) orelse return .closed;
+    return commitCell(StreamRecord, cell);
 }
 fn commitCell(comptime Cell: type, cell: *Cell) Commit {
     std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
@@ -622,7 +622,7 @@ fn commitCell(comptime Cell: type, cell: *Cell) Commit {
     return .committed;
 }
 
-const Origin = union(enum) { directory: *DirectoryCell, stage: *StageCell };
+const Origin = union(enum) { directory: *DirectoryRecord, stage: *StageRecord };
 const LeaseState = struct { origin: Origin, io: std.Io, dir: std.Io.Dir };
 pub const Lease = opaque {
     fn state(self: *Lease) *LeaseState {
@@ -644,8 +644,8 @@ pub const Lease = opaque {
     }
 };
 pub fn acquire(item: Value) error{ OutOfMemory, Closed, Io }!*Lease {
-    if (resource.Resource.project(DirectoryCell, item)) |cell| return acquireCell(DirectoryCell, cell, .{ .directory = cell });
-    if (resource.Resource.project(StageCell, item)) |cell| return acquireCell(StageCell, cell, .{ .stage = cell });
+    if (resource.Resource.project(DirectoryRecord, item)) |cell| return acquireCell(DirectoryRecord, cell, .{ .directory = cell });
+    if (resource.Resource.project(StageRecord, item)) |cell| return acquireCell(StageRecord, cell, .{ .stage = cell });
     return error.Closed;
 }
 fn acquireCell(comptime Cell: type, cell: *Cell, origin: Origin) error{ OutOfMemory, Closed, Io }!*Lease {
@@ -654,7 +654,7 @@ fn acquireCell(comptime Cell: type, cell: *Cell, origin: Origin) error{ OutOfMem
     std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
     defer std.Io.Threaded.mutexUnlock(&cell.mutex);
     if (cell.phase != .open) return error.Closed;
-    const root = if (Cell == StageCell) cell.phase.open.object.directory() else cell.phase.open.object;
+    const root = if (Cell == StageRecord) cell.phase.open.object.directory() else cell.phase.open.object;
     const dir = root.openDir(cell.io, ".", .{ .iterate = true }) catch return error.Io;
     cell.retainReadiness();
     cell.phase.open.leases += 1;

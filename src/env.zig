@@ -1,5 +1,5 @@
 //! The environment that words resolve in: definitions and their code, name
-//! directories, scope ids, and the cell table that caches what each written
+//! directories, root ids, and the cell table that caches what each written
 //! word resolves to.
 const std = @import("std");
 const value = @import("value.zig");
@@ -384,7 +384,7 @@ fn validateBuiltinEffect(comptime name: []const u8, comptime effect: []const u8)
 
 /// A definition that a module publishes. It is one of three forms: a word
 /// written in ECL source, a native callable, or a builtin primitive.
-pub const ModulePublication = union(enum) {
+pub const ModuleDefinitionBody = union(enum) {
     word: struct {
         body: *Quotation,
         source: ?reader_types.SourceSlice = null,
@@ -406,15 +406,15 @@ pub const ModulePublication = union(enum) {
     },
 };
 
-/// Identifies a module for code that runs as that module. `scope` is the scope
+/// Identifies a module for code that runs as that module. `id` is the root
 /// id of the module's name. It determines which definitions a call within the
 /// module dispatches to, and how diagnostics spell the module's words.
-/// `provenance` describes the registration of the module that this root
+/// `registrant` describes the registration of the module that this root
 /// belongs to. A `ModuleRoot` does not refer to a module image.
 pub const ModuleRoot = struct {
-    scope: ScopeId,
+    id: RootId,
     module: intern.ModuleName,
-    provenance: @import("modules.zig").RegistrationProvenance,
+    registrant: @import("modules.zig").Registrant,
 
     pub fn name(self: ModuleRoot) intern.ModuleName {
         return self.module;
@@ -435,7 +435,7 @@ pub const ModuleRoot = struct {
 pub const DefinitionRoot = union(enum) {
     core,
     session,
-    module: struct { home: ModuleRoot, name: intern.BindingName },
+    module: struct { root: ModuleRoot, name: intern.BindingName },
 };
 
 /// Where a failure inside a word is reported. An `own` word reports a failure
@@ -751,17 +751,17 @@ pub const NameMap = poll.FixedMap(intern.BindingName, Entry);
 /// imports or aliases names, so its entries are always definitions.
 pub const CoreMap = poll.FixedMap(intern.BindingName, *Definition);
 
-/// A module name and its scope id. Words written in the module record this id
+/// A module name and its root id. Words written in the module record this id
 /// as their root. The `Env` issues one id per module name, and the name keeps
 /// that id for the `Env`'s whole lifetime.
 pub const ModuleIdentity = struct {
     name: intern.ModuleName,
-    id: ScopeId,
+    id: RootId,
 };
 
 /// The capability to publish definitions into core while core is being
-/// built. Only `BuildingEnv.corePublisher` creates one. After core is frozen,
-/// `publish` fails with `error.Frozen`.
+/// built. Only `BuildingEnv.corePublisher` creates one. After core is sealed,
+/// `publish` fails with `error.Sealed`.
 pub const CorePublisher = enum(usize) {
     invalid = 0,
     _,
@@ -775,7 +775,7 @@ pub const CorePublisher = enum(usize) {
         return @ptrFromInt(@backingInt(self));
     }
 
-    pub const Error = error{ OutOfMemory, Frozen, Duplicate };
+    pub const Error = error{ OutOfMemory, Sealed, Duplicate };
 
     /// Publishes a core definition under `name`. Each core name can be
     /// published only once, for two reasons. First, a core definition is not
@@ -784,7 +784,7 @@ pub const CorePublisher = enum(usize) {
     /// definition.
     pub fn publish(self: CorePublisher, name: intern.BindingName, definition: *Definition) Error!void {
         const state = self.target();
-        if (state.core_frozen) return error.Frozen;
+        if (state.core_sealed) return error.Sealed;
         return state.publishCore(name, definition);
     }
 
@@ -823,7 +823,7 @@ pub const CellPublisher = enum(usize) {
     /// at the session's top level, if that cell exists.
     pub fn define(self: CellPublisher, name: intern.BindingName, definition: ?*Definition) void {
         const state = self.target();
-        state.word_cells.storeNamed(state.session_cell.id, name, definition);
+        state.word_cells.storeNamed(state.session_record.id, name, definition);
     }
 
     /// Sets up to `count` cells to null, starting at id `from`, and skips the
@@ -832,28 +832,28 @@ pub const CellPublisher = enum(usize) {
     /// registry calls this repeatedly so that each step does bounded work.
     pub fn emptyRegistered(self: CellPublisher, from: u32, count: u32) ?u32 {
         const state = self.target();
-        return state.word_cells.emptyRegistered(state.core_cell.id, from, count);
+        return state.word_cells.emptyRegistered(state.core_record.id, from, count);
     }
 };
 
 /// A stable number that identifies a root. A word's cell records the root the
-/// word was written in as a `ScopeId`, not as a pointer. The value zero
-/// (`none`) means that the word was not written in any scope, and such a word
+/// word was written in as a `RootId`, not as a pointer. The value zero
+/// (`none`) means that the word was not written in any root, and such a word
 /// resolves in core.
 ///
 /// The `Env` issues ids in increasing order and never reuses one. It issues
 /// one id for core, one for the session, and one for each module name. A
 /// module name keeps the same id no matter how many times the module is
 /// registered.
-pub const ScopeId = enum(u32) { none = 0, _ };
+pub const RootId = enum(u32) { none = 0, _ };
 
-/// The number of low bits of a `ScopeId` that the scope directory uses as its
+/// The number of low bits of a `RootId` that the root index uses as its
 /// index.
 pub const id_bits: u5 = 24;
 
-/// The root that a `ScopeId` refers to.
+/// The root that a `RootId` refers to.
 pub const Root = union(enum) {
-    /// Core only. Id zero, for a word written in no scope, also refers to
+    /// Core only. Id zero, for a word written in no root, also refers to
     /// core.
     core,
     /// The session's top-level directory.
@@ -871,7 +871,7 @@ pub const CellId = enum(u32) { _ };
 /// Where a linked word was written: the root the word resolves in, and the
 /// word's interned name.
 pub const Place = struct {
-    root: ScopeId,
+    root: RootId,
     name: u32,
 };
 
@@ -899,7 +899,7 @@ pub const Place = struct {
 /// consistent. The proof relies on two pairs of operations:
 ///
 /// 1. In one critical section, the registry replaces a directory and stores
-///    into a cell. Later, a rotation loads the reader counts to decide
+///    into a cell. Later, an epoch flip loads the reader counts to decide
 ///    whether superseded directories can be reclaimed.
 /// 2. A turn increments its epoch's reader count. Later, the turn loads a
 ///    definition from a cell.
@@ -907,8 +907,8 @@ pub const Place = struct {
 /// Each pair is a store followed by a load of a different atomic.
 /// Sequential consistency places all four operations in one total order. In
 /// that order, either the turn's load comes after the registry's store, so
-/// the turn loads the new value, or the rotation's load comes after the
-/// turn's increment, so the rotation loads a nonzero reader count for the
+/// the turn loads the new value, or the flip's load comes after the
+/// turn's increment, so the flip loads a nonzero reader count for the
 /// turn's epoch and does not reclaim anything the turn may hold. In both cases, a turn never holds a
 /// definition after its last owner has been reclaimed.
 ///
@@ -1042,14 +1042,14 @@ const CellTable = struct {
         return @constCast(self.reader().of(raw));
     }
 
-    fn hash(root: ScopeId, name: u32) u64 {
+    fn hash(root: RootId, name: u32) u64 {
         return std.hash.Wyhash.hash(0, std.mem.asBytes(&[2]u32{ @backingInt(root), name }));
     }
 
     /// Returns a pointer to the trie link where the cell for `root` and
     /// `name` is, or where it would be inserted. The link holds zero if there
     /// is no such cell yet. The caller must hold `mutex`.
-    fn named(self: *CellTable, root: ScopeId, name: u32) *u32 {
+    fn named(self: *CellTable, root: RootId, name: u32) *u32 {
         var link: *u32 = &self.head;
         var digits = hash(root, name);
         while (link.* != 0) : (digits <<= 2) {
@@ -1063,7 +1063,7 @@ const CellTable = struct {
     /// Returns the id of the cell for `place`, and creates the cell if it does
     /// not exist. Fails with `OutOfMemory` if allocation fails or if every id
     /// below the flag bits has been issued.
-    fn findOrMint(self: *CellTable, allocator: std.mem.Allocator, place: Place) error{OutOfMemory}!CellId {
+    fn findOrCreate(self: *CellTable, allocator: std.mem.Allocator, place: Place) error{OutOfMemory}!CellId {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
         const link = self.named(place.root, place.name);
@@ -1095,7 +1095,7 @@ const CellTable = struct {
 
     /// Stores `definition`, or null, in the cell for `root` and `name`, if
     /// that cell exists.
-    fn storeNamed(self: *CellTable, root: ScopeId, name: intern.BindingName, definition: ?*Definition) void {
+    fn storeNamed(self: *CellTable, root: RootId, name: intern.BindingName, definition: ?*Definition) void {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
         const raw = self.named(root, intern.bindingId(name)).*;
@@ -1108,7 +1108,7 @@ const CellTable = struct {
     /// it was written, or a cell whose word is a plain name written in core.
     /// A registration can change what any other cell resolves to. Returns the
     /// id to continue from, or null once every issued cell has been visited.
-    fn emptyRegistered(self: *CellTable, core: ScopeId, from: u32, count: u32) ?u32 {
+    fn emptyRegistered(self: *CellTable, core: RootId, from: u32, count: u32) ?u32 {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
         const end = @min(self.next, from +| count);
@@ -1141,13 +1141,13 @@ const CellTable = struct {
 /// every symbol it produces resolves in core.
 pub const SymbolLinker = struct {
     state: *EnvState,
-    root: ScopeId,
+    root: RootId,
 
     /// Returns the link for the word `name` written in this linker's root.
     /// The link is the id of the place's cell. The cell is created the first
     /// time the place is linked.
     pub fn link(self: SymbolLinker, name: u32) error{OutOfMemory}!u32 {
-        const id = try self.state.word_cells.findOrMint(
+        const id = try self.state.word_cells.findOrCreate(
             self.state.host.allocator(),
             .{ .root = self.root, .name = name },
         );
@@ -1155,33 +1155,33 @@ pub const SymbolLinker = struct {
     }
 };
 
-/// One issued scope id and the root it refers to. A scope cell is fully
+/// One issued root id and the root it refers to. A root record is fully
 /// written before its id is registered, and it never changes afterward. The
-/// `Env` owns every scope cell until teardown.
-const ScopeCell = struct {
-    id: ScopeId,
+/// `Env` owns every root record until teardown.
+const RootRecord = struct {
+    id: RootId,
     root: Root,
 };
 
-/// The scope cell for one module name. It is created the first time the name
+/// The root record for one module name. It is created the first time the name
 /// is used, and it stays at the same address until the `Env` is torn down.
-const ModuleCell = struct {
-    cell: ScopeCell,
-    /// The module cells at the roots of the four subtrees below this one, in
-    /// the trie that finds a module's cell by name. They are read and written
+const ModuleRootRecord = struct {
+    record: RootRecord,
+    /// The module records at the tops of the four subtrees below this one, in
+    /// the trie that finds a module's record by name. They are read and written
     /// only while `EnvState.modules_mutex` is held. A search descends by
     /// successive two-bit digits of the name's hash, so nothing is rehashed
     /// or moved.
-    children: [4]?*ModuleCell = @splat(null),
-    /// The module cell created before this one. Teardown follows this chain
-    /// to free every module cell.
-    previous: ?*ModuleCell = null,
+    children: [4]?*ModuleRootRecord = @splat(null),
+    /// The module record created before this one. Teardown follows this chain
+    /// to free every module record.
+    previous: ?*ModuleRootRecord = null,
 };
 
 /// A three-level radix table indexed by the low 24 bits of an id. Each page is
-/// installed once and kept until the directory is torn down, so a reader
+/// installed once and kept until the table is torn down, so a reader
 /// needs no lock, and a lookup is three atomic loads. Ids are never reused.
-fn Directory(comptime Id: type, comptime Item: type) type {
+fn RadixTable(comptime Id: type, comptime Item: type) type {
     return struct {
         const Self = @This();
         const radix = 256;
@@ -1288,7 +1288,7 @@ fn Directory(comptime Id: type, comptime Item: type) type {
         }
     };
 }
-const ScopeIndex = Directory(ScopeId, ScopeCell);
+const RootIndex = RadixTable(RootId, RootRecord);
 
 /// When the reader lowers `|...|` locals syntax into operations, each
 /// operation stores its count or index in the link field with this flag set.
@@ -1304,7 +1304,7 @@ pub const local_operand_flag: u32 = 1 << 30;
 pub const quote_flag: u32 = value.quote_flag;
 
 /// Whether an occurrence is quoted.
-pub const isQuoted = value.isQuotedSlot;
+pub const isQuoted = value.isQuotedLink;
 
 /// Returns the link of an occurrence with the quote flag cleared.
 pub fn unquoted(raw: u32) u32 {
@@ -1313,7 +1313,7 @@ pub fn unquoted(raw: u32) u32 {
 
 /// Returns the link field for a locals operation whose count or index is
 /// `operand`.
-pub fn localOperandSlot(operand: u32) u32 {
+pub fn localOperandLink(operand: u32) u32 {
     std.debug.assert(operand < quote_flag);
     return local_operand_flag | operand;
 }
@@ -1359,19 +1359,19 @@ const core_capacity_hint: usize = 2048;
 const EnvState = struct {
     host: *const heap.HostCleanup,
     /// Core's directory. It is filled while core is built, and it is never
-    /// modified after core is frozen.
+    /// modified after core is sealed.
     core: CoreMap,
-    core_frozen: bool = false,
-    core_cell: ScopeCell,
-    session_cell: ScopeCell,
-    /// The module cell at the root of the module trie, or null if no module
+    core_sealed: bool = false,
+    core_record: RootRecord,
+    session_record: RootRecord,
+    /// The module record at the top of the module trie, or null if no module
     /// name has been used yet.
-    modules_head: ?*ModuleCell = null,
-    /// The module cell created most recently. Following `previous` from it
-    /// reaches every module cell.
-    modules_last: ?*ModuleCell = null,
+    modules_head: ?*ModuleRootRecord = null,
+    /// The module record created most recently. Following `previous` from it
+    /// reaches every module record.
+    modules_last: ?*ModuleRootRecord = null,
     modules_mutex: std.Io.Mutex = .init,
-    scopes: ScopeIndex = .{},
+    roots: RootIndex = .{},
     word_cells: CellTable = .{},
     cells_claimed: bool = false,
     locals_words: intern.LocalsWords,
@@ -1391,11 +1391,11 @@ const EnvState = struct {
         // cannot race with any reader or any other writer. A private
         // definition is not stored in the cell, because a word with that
         // name does not resolve to a private definition.
-        if (definition.visibility == .public) self.word_cells.storeNamed(self.core_cell.id, name, definition);
+        if (definition.visibility == .public) self.word_cells.storeNamed(self.core_record.id, name, definition);
     }
 };
 
-/// The environment of one session: core, the scope ids, and the cell table.
+/// The environment of one session: core, the root ids, and the cell table.
 /// `Env` is an opaque handle to an `EnvState`. `deinit` sets the handle to
 /// `consumed`.
 pub const Env = enum(usize) {
@@ -1410,8 +1410,8 @@ pub const Env = enum(usize) {
     pub fn init(host_owner: *heap.HostOwner) error{OutOfMemory}!Env {
         const host = host_owner.cleanup();
         const allocator = host.allocator();
-        const locals_words = try intern.LocalsWords.mint();
-        const idiom_names = try idioms.Names.mint();
+        const locals_words = try intern.LocalsWords.create();
+        const idiom_names = try idioms.Names.create();
         var core_init = CoreMap.initCursor(allocator, core_capacity_hint);
         errdefer core_init.deinit();
         const core = while (true) switch (try core_init.advance()) {
@@ -1428,18 +1428,18 @@ pub const Env = enum(usize) {
             .core = core,
             .locals_words = locals_words,
             .idiom_names = idiom_names,
-            .core_cell = .{ .id = .none, .root = .core },
-            .session_cell = .{ .id = .none, .root = .session },
+            .core_record = .{ .id = .none, .root = .core },
+            .session_record = .{ .id = .none, .root = .session },
         };
         errdefer {
-            backing.scopes.deinit(allocator);
+            backing.roots.deinit(allocator);
             backing.core.deinit();
             allocator.destroy(backing);
         }
         // Core and the session each need a nonzero id. A word linked to
-        // either one records that id, and id zero means "no scope".
-        backing.core_cell.id = try backing.scopes.register(allocator, &backing.core_cell);
-        backing.session_cell.id = try backing.scopes.register(allocator, &backing.session_cell);
+        // either one records that id, and id zero means "no root".
+        backing.core_record.id = try backing.roots.register(allocator, &backing.core_record);
+        backing.session_record.id = try backing.roots.register(allocator, &backing.session_record);
         return @fromBackingInt(@intCast(@intFromPtr(backing)));
     }
 
@@ -1459,52 +1459,52 @@ pub const Env = enum(usize) {
         backing.host.drain();
         backing.core.deinit();
         var issued = backing.modules_last;
-        while (issued) |cell| {
-            issued = cell.previous;
-            allocator.destroy(cell);
+        while (issued) |record| {
+            issued = record.previous;
+            allocator.destroy(record);
         }
-        backing.scopes.deinit(allocator);
+        backing.roots.deinit(allocator);
         backing.word_cells.deinit(allocator);
         allocator.destroy(backing);
         self.* = .consumed;
     }
 
-    pub fn coreScopeId(self: *const Env) ScopeId {
-        return self.privateState().core_cell.id;
+    pub fn coreRootId(self: *const Env) RootId {
+        return self.privateState().core_record.id;
     }
 
-    pub fn sessionScopeId(self: *const Env) ScopeId {
-        return self.privateState().session_cell.id;
+    pub fn sessionRootId(self: *const Env) RootId {
+        return self.privateState().session_record.id;
     }
 
-    /// Returns the scope of module `name`, and creates it on first use. The
-    /// scope is kept until teardown. Every registration of the name, and all
-    /// code that runs as that module, uses the same scope.
-    pub fn moduleScope(self: *Env, name: intern.ModuleName) error{OutOfMemory}!ModuleIdentity {
+    /// Returns the root of module `name`, and creates it on first use. The
+    /// root is kept until teardown. Every registration of the name, and all
+    /// code that runs as that module, uses the same root.
+    pub fn moduleRoot(self: *Env, name: intern.ModuleName) error{OutOfMemory}!ModuleIdentity {
         const backing = self.privateState();
         const allocator = backing.host.allocator();
         std.Io.Threaded.mutexLockUncancelable(&backing.modules_mutex);
         defer std.Io.Threaded.mutexUnlock(&backing.modules_mutex);
-        var link: *?*ModuleCell = &backing.modules_head;
+        var link: *?*ModuleRootRecord = &backing.modules_head;
         var digits = std.hash.Wyhash.hash(0, std.mem.asBytes(&name));
         while (link.*) |module| : (digits <<= 2) {
-            if (module.cell.root.module == name) return .{ .name = name, .id = module.cell.id };
+            if (module.record.root.module == name) return .{ .name = name, .id = module.record.id };
             link = &module.children[@intCast(digits >> 62)];
         }
-        const module = try allocator.create(ModuleCell);
+        const module = try allocator.create(ModuleRootRecord);
         errdefer allocator.destroy(module);
         module.* = .{
-            .cell = .{ .id = .none, .root = .{ .module = name } },
+            .record = .{ .id = .none, .root = .{ .module = name } },
             .previous = backing.modules_last,
         };
-        // The cell is fully written before it has an id. `register` is the
+        // The record is fully written before it has an id. `register` is the
         // only place where an id becomes visible to lock-free readers of the
-        // scope directory. Other code finds the scope only through the trie,
-        // and the trie records the cell only after `register` returns.
-        module.cell.id = try backing.scopes.register(allocator, &module.cell);
+        // root index. Other code finds the root only through the trie,
+        // and the trie holds the record only after `register` returns.
+        module.record.id = try backing.roots.register(allocator, &module.record);
         backing.modules_last = module;
         link.* = module;
-        return .{ .name = name, .id = module.cell.id };
+        return .{ .name = name, .id = module.record.id };
     }
 
     /// The release domain that definitions retire into.
@@ -1513,7 +1513,7 @@ pub const Env = enum(usize) {
     }
 
     /// Returns a linker for words written in the root that `root` identifies.
-    pub fn linker(self: *const Env, root: ScopeId) SymbolLinker {
+    pub fn linker(self: *const Env, root: RootId) SymbolLinker {
         return .{ .state = self.privateState(), .root = root };
     }
 
@@ -1542,14 +1542,14 @@ pub const Env = enum(usize) {
         return self.privateState().word_cells.at(@backingInt(id)).spelling;
     }
 
-    /// Returns the root that a scope id refers to.
-    pub fn scopeOf(self: *const Env, id: ScopeId) Root {
+    /// Returns the root that a root id refers to.
+    pub fn rootOf(self: *const Env, id: RootId) Root {
         if (id == .none) return .core;
-        return self.privateState().scopes.get(id).?.root;
+        return self.privateState().roots.get(id).?.root;
     }
 
     /// Starts one lookup in core's directory. No lock is needed: core is never
-    /// modified after it is frozen, and before that only the bootstrap fiber
+    /// modified after it is sealed, and before that only the bootstrap fiber
     /// writes it.
     pub fn coreLookup(self: *const Env, name: intern.BindingName) CoreMap.RawLookupCursor {
         return self.privateState().core.rawLookup(name);
@@ -1557,7 +1557,7 @@ pub const Env = enum(usize) {
 
     /// Whether `name` is a public core word. A definition of the same name in
     /// another root shadows the core word for code written in that root. This
-    /// is one probe of core's frozen directory.
+    /// is one probe of core's sealed directory.
     pub fn isPublicCoreName(self: *const Env, name: intern.BindingName) bool {
         var cursor = self.coreLookup(name);
         while (true) switch (cursor.advance()) {
@@ -1572,7 +1572,7 @@ pub const Env = enum(usize) {
     }
 
     /// The reserved words that implement locals. They can be bound without a
-    /// lookup in any scope.
+    /// lookup in any root.
     pub fn localsWords(self: *const Env) intern.LocalsWords {
         return self.privateState().locals_words;
     }
@@ -1597,7 +1597,7 @@ comptime {
 }
 
 /// A typestate capability that exists only while publishing into core is
-/// allowed. `finish` consumes the capability and freezes core.
+/// allowed. `finish` consumes the capability and seals core.
 pub const BuildingEnv = enum(usize) {
     invalid = 0,
     _,
@@ -1657,7 +1657,7 @@ pub const BuildingEnv = enum(usize) {
                 created.retireStatic(releases);
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
-                    error.Frozen, error.Duplicate => unreachable,
+                    error.Sealed, error.Duplicate => unreachable,
                 };
             };
         }
@@ -1698,16 +1698,16 @@ pub const BuildingEnv = enum(usize) {
 
     /// Returns the capability that the bootstrap fiber uses to publish the
     /// prelude's definitions into core while it evaluates them. The
-    /// capability fails once core is frozen.
+    /// capability fails once core is sealed.
     pub fn corePublisher(self: *BuildingEnv) CorePublisher {
         var environment = self.target();
         return .init(environment.privateState());
     }
 
-    /// Freezes core and invalidates this capability.
+    /// Seals core and invalidates this capability.
     pub fn finish(self: *BuildingEnv) void {
         var environment = self.target();
-        environment.privateState().core_frozen = true;
+        environment.privateState().core_sealed = true;
         self.* = .invalid;
     }
 };
@@ -1751,20 +1751,20 @@ test "env: a module name keeps one scope id, issued monotonically" {
     var container = try Env.init(&host);
     defer container.deinit();
 
-    const issued = ScopeIndex.radix + 3;
-    var previous: u32 = @backingInt(container.sessionScopeId());
+    const issued = RootIndex.radix + 3;
+    var previous: u32 = @backingInt(container.sessionRootId());
     for (0..issued) |index| {
         var spelling: [24]u8 = undefined;
         const name = try intern.internModuleName(try std.fmt.bufPrint(&spelling, "scope-probe-{d}", .{index}));
-        const scope = try container.moduleScope(name);
+        const identity = try container.moduleRoot(name);
         // Asking again for the same name returns the id it received first.
-        try std.testing.expectEqual(scope, try container.moduleScope(name));
-        try std.testing.expectEqual(name, scope.name);
-        const id = scope.id;
-        try std.testing.expectEqual(Root{ .module = name }, container.scopeOf(id));
+        try std.testing.expectEqual(identity, try container.moduleRoot(name));
+        try std.testing.expectEqual(name, identity.name);
+        const id = identity.id;
+        try std.testing.expectEqual(Root{ .module = name }, container.rootOf(id));
         const raw = @backingInt(id);
         try std.testing.expect(raw != 0);
-        try std.testing.expect(raw <= ScopeIndex.max_id);
+        try std.testing.expect(raw <= RootIndex.max_id);
         try std.testing.expect(raw > previous);
         previous = raw;
     }
@@ -1776,7 +1776,7 @@ test "env: a root and name link to one cell below the flag bits" {
     var container = try Env.init(&host);
     defer container.deinit();
 
-    const session = container.linker(container.sessionScopeId());
+    const session = container.linker(container.sessionRootId());
     // Use enough names to fill the first shelves of the table and start
     // later ones.
     var names: [1000]u32 = undefined;
@@ -1796,11 +1796,11 @@ test "env: a root and name link to one cell below the flag bits" {
         const link = try session.link(name);
         try std.testing.expect(link <= previous);
         const written = container.place(@fromBackingInt(link));
-        try std.testing.expectEqual(container.sessionScopeId(), written.root);
+        try std.testing.expectEqual(container.sessionRootId(), written.root);
         try std.testing.expectEqual(name, written.name);
     }
     // The same name written in a different root gets a different cell.
-    const other_root = try container.linker(container.coreScopeId()).link(names[0]);
+    const other_root = try container.linker(container.coreRootId()).link(names[0]);
     try std.testing.expect(other_root > previous);
-    try std.testing.expectEqual(container.coreScopeId(), container.place(@fromBackingInt(other_root)).root);
+    try std.testing.expectEqual(container.coreRootId(), container.place(@fromBackingInt(other_root)).root);
 }

@@ -263,7 +263,7 @@ fn entriesShaped(context: Context, length: usize) []const u16 {
 /// Whether `word`, where the phrase runs, is the core binding expected: a
 /// builtin, and the given primitive when one is given.
 fn wordMatches(fiber: *Fiber, word: value.Symbol, primitive: ?env.PrimitiveImpl) error{OutOfMemory}!bool {
-    if (!plainWord(word.slot)) return false;
+    if (!plainWord(word.link)) return false;
     return try fiber.trustedBuiltin(word, primitive) != null;
 }
 
@@ -271,7 +271,7 @@ fn wordMatches(fiber: *Fiber, word: value.Symbol, primitive: ?env.PrimitiveImpl)
 /// must be the core builtin expected; its trace word is what a fault inside
 /// the phrase reports.
 fn followingWord(fiber: *Fiber, word: value.Symbol) error{OutOfMemory}!?intern.TraceWord {
-    if (!plainWord(word.slot)) return null;
+    if (!plainWord(word.link)) return null;
     return fiber.trustedBuiltin(word, null);
 }
 
@@ -291,14 +291,14 @@ fn matchPhrase(fiber: *Fiber, phrase: Value, index: u16) error{OutOfMemory}!?Cap
             },
             .operation => {
                 // A quoted occurrence pushes its symbol; it is never the operation.
-                if (actual != .symbol or env.isQuoted(actual.symbol.slot) or
+                if (actual != .symbol or env.isQuoted(actual.symbol.link) or
                     actual.symbol.name != names.operation) return null;
                 if (!try wordMatches(fiber, actual.symbol, operationPrimitive(entry.operation))) return null;
                 capture.active_word = actual.symbol.name;
                 capture.active_index = @intCast(atom_index);
             },
             .word => {
-                if (actual != .symbol or env.isQuoted(actual.symbol.slot) or
+                if (actual != .symbol or env.isQuoted(actual.symbol.link) or
                     actual.symbol.name != names.pattern[atom_index]) return null;
                 if (!try wordMatches(fiber, actual.symbol, null)) return null;
             },
@@ -321,14 +321,14 @@ pub fn tryApply(
     // Within one publication the phrase's words denote what they did, so the
     // phrase a finite iteration offered before matches the same way again.
     const planned = try fiber.planEntry();
-    if (planned) |entry| if (entry.*) |offered| if (offered.request == request and offered.phrase == candidate.phrase.list and
-        offered.publication == fiber.currentPublication())
-        return applyMatched(fiber, candidate.phrase, offered.entry, .{
-            .constant = offered.constant,
-            .active_word = offered.active_word,
-            .active_index = offered.active_index,
+    if (planned) |entry| if (entry.*) |matched| if (matched.request == request and matched.phrase == candidate.phrase.list and
+        matched.publication == fiber.currentPublication())
+        return applyMatched(fiber, candidate.phrase, matched.entry, .{
+            .constant = matched.constant,
+            .active_word = matched.active_word,
+            .active_index = matched.active_index,
         }, fallback);
-    return matchOffered(fiber, candidate, entries, fallback, request, planned);
+    return matchCandidate(fiber, candidate, entries, fallback, request, planned);
 }
 
 /// A quotation offered to a combinator.
@@ -425,7 +425,7 @@ fn applyPhrase(fiber: *Fiber, first: u16) MachineError!bool {
         var last: ?intern.TraceWord = null;
         const matched = for (0..entry.following.len) |offset| {
             const form = forms.at(@intCast(offset));
-            if (form != .symbol or env.isQuoted(form.symbol.slot) or form.symbol.name != names[index].following[offset]) break false;
+            if (form != .symbol or env.isQuoted(form.symbol.link) or form.symbol.name != names[index].following[offset]) break false;
             last = try followingWord(fiber, form.symbol) orelse break false;
         } else true;
         if (!matched) continue;
@@ -485,7 +485,7 @@ fn consShape(fiber: *Fiber, depth: usize) bool {
     const stack = fiber.stack.items;
     if (stack[stack.len - 1] != .list) return false;
     const head = &stack[stack.len - 2];
-    if (head.* == .symbol) head.symbol.slot = env.unquoted(head.symbol.slot);
+    if (head.* == .symbol) head.symbol.link = env.unquoted(head.symbol.link);
     return true;
 }
 
@@ -558,7 +558,7 @@ fn columnFoldShape(fiber: *Fiber, operation: PhraseOp) ?struct { rows: usize, co
 /// compiled to a scalar program.
 const Recognized = union(enum) {
     entry: RegistryEntry,
-    program: *const OfferedProgram,
+    program: *const CandidateProgram,
 };
 
 /// Every recognized application starts here: it counts the hit and reports
@@ -593,7 +593,7 @@ const Attribution = struct {
 /// applies the matched entry or declines. The work is bounded
 /// by the registry's shape and each pattern word is one slot read, so the
 /// whole match runs where the combinator applies.
-fn matchOffered(
+fn matchCandidate(
     fiber: *Fiber,
     candidate: Candidate,
     entries: []const u16,
@@ -667,7 +667,7 @@ pub const Names = struct {
     program: [slot_count]?Slot,
     entries: [registry.len]Entry,
 
-    pub fn mint() error{OutOfMemory}!Names {
+    pub fn create() error{OutOfMemory}!Names {
         // SAFETY: every entry is written below; a pattern or following slot
         // past its entry's own length is never read.
         var names: Names = .{ .program = @splat(null), .entries = undefined };
@@ -816,7 +816,7 @@ const ProgramCompiler = struct {
     }
 };
 
-const OfferedProgram = struct {
+const CandidateProgram = struct {
     context: Context,
     compiled: numeric.ScalarProgram,
 };
@@ -825,7 +825,7 @@ const OfferedProgram = struct {
 /// quotation as a scalar program over the operands it will see. It is
 /// compiled afresh on every call rather than planned: the plan holds a
 /// registry entry, and a program is not one.
-fn recognizeProgram(fiber: *Fiber, candidate: Candidate) error{OutOfMemory}!?OfferedProgram {
+fn recognizeProgram(fiber: *Fiber, candidate: Candidate) error{OutOfMemory}!?CandidateProgram {
     const stack = fiber.stack.items;
     const inputs: u8 = switch (candidate.context) {
         .each => 1,
@@ -844,7 +844,7 @@ fn recognizeProgram(fiber: *Fiber, candidate: Candidate) error{OutOfMemory}!?Off
     return .{ .context = candidate.context, .compiled = compiled };
 }
 
-fn startProgram(fiber: *Fiber, program: *const OfferedProgram) MachineError!void {
+fn startProgram(fiber: *Fiber, program: *const CandidateProgram) MachineError!void {
     var quotation = try fiber.popValue();
     defer quotation.deinit();
     switch (program.context) {

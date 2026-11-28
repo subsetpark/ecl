@@ -134,7 +134,7 @@ const PlanTree = struct {
 
     fn retirePage(self: *PlanTree, releases: *heap.ReleaseDomain, held: *Page) void {
         for (held) |*planned| {
-            if (planned.*) |offered| releases.releaseHeader(offered.phrase);
+            if (planned.*) |candidate| releases.releaseHeader(candidate.phrase);
         }
         self.allocator.destroy(held);
     }

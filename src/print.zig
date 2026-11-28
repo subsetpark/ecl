@@ -105,9 +105,9 @@ pub const RenderCursor = struct {
                 .symbol => |id| {
                     // A lowered locals operation shows its count or index
                     // before its name; the reader does not read this back.
-                    if (env.localOperand(id.slot)) |operand| try self.writeFmt(writer, "{d} ", .{operand});
+                    if (env.localOperand(id.link)) |operand| try self.writeFmt(writer, "{d} ", .{operand});
                     // A quoted list element prints as the quote that reads it back.
-                    if (render.element and env.isQuoted(id.slot)) try self.writeByte(writer, '`');
+                    if (render.element and env.isQuoted(id.link)) try self.writeByte(writer, '`');
                     const spelling = intern.get(id.name);
                     if (lexer.spellingReadsBare(spelling)) {
                         try self.pushBytes(spelling);

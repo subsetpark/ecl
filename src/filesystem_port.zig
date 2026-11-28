@@ -941,7 +941,7 @@ pub const StagedFile = struct {
     /// a crash after publication cannot leave an empty file under the final
     /// name. Directory-entry durability is not promised: `std.Io.Dir` has no
     /// sync, and the words guarantee atomic visibility, not persistence.
-    fn seal(self: *StagedFile) ?Reason {
+    fn syncAndClose(self: *StagedFile) ?Reason {
         if (self.file) |file| file.sync(self.io) catch |err| return reasonForError(err);
         self.closeHandle();
         return null;
@@ -950,7 +950,7 @@ pub const StagedFile = struct {
     /// Publishes without replacing an existing destination. On success the
     /// staging name is consumed and nothing remains to dispose.
     pub fn commitNoReplace(self: *StagedFile, final_name: []const u8) ?Reason {
-        if (self.seal()) |reason| return reason;
+        if (self.syncAndClose()) |reason| return reason;
         renameNoReplace(self.io, self.parent, &self.name, self.parent, final_name) catch |err|
             return reasonForError(err);
         return null;
@@ -959,7 +959,7 @@ pub const StagedFile = struct {
     /// Atomically publish complete derived metadata, whether or not it existed.
     /// Failure leaves the old entry intact and this staging file owned by the caller.
     pub fn commitReplace(self: *StagedFile, final_name: []const u8) ?Reason {
-        if (self.seal()) |reason| return reason;
+        if (self.syncAndClose()) |reason| return reason;
         self.parent.rename(&self.name, self.parent, final_name, self.io) catch |err|
             return reasonForError(err);
         return null;
@@ -969,7 +969,7 @@ pub const StagedFile = struct {
     /// The displaced entry now sits under the staging name and must be
     /// disposed by the caller.
     pub fn commitExchange(self: *StagedFile, final_name: []const u8) ?Reason {
-        if (self.seal()) |reason| return reason;
+        if (self.syncAndClose()) |reason| return reason;
         renameExchange(self.io, self.parent, &self.name, self.parent, final_name) catch |err|
             return reasonForError(err);
         self.displaced = true;

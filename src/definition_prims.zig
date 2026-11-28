@@ -62,7 +62,7 @@ fn define(fiber: *Fiber, mode: Mode) MachineError!void {
     try fiber.require(2);
     const private = mode == .defp;
     const scope = try fiber.definitionScope();
-    if (private and fiber.environment.scopeOf(scope) != .module)
+    if (private and fiber.environment.rootOf(scope) != .module)
         return fiber.fail(.domain, "defp/setp are legal only in a module root");
     const name = try fiber.popSymbol();
     var item = try fiber.popValue();
@@ -93,7 +93,7 @@ fn define(fiber: *Fiber, mode: Mode) MachineError!void {
 
 const DefineDriver = struct {
     mode: Mode,
-    scope: env.ScopeId,
+    scope: env.RootId,
     name: u32,
     item: heap.Owned(Value),
     separator: u32,
@@ -376,7 +376,7 @@ const DefineDriver = struct {
                 var owned_source: ?reader_types.SourceSlice = if (publication.source) |*owned| owned.take() else null;
                 defer if (owned_source) |*owned| owned.deinit();
                 const source = owned_source;
-                const root_kind = fiber.environment.scopeOf(self.scope);
+                const root_kind = fiber.environment.rootOf(self.scope);
                 switch (root_kind) {
                     // A module stages its definitions until it is sealed.
                     .module => {
@@ -426,7 +426,7 @@ const DefineDriver = struct {
                             definition.retireStatic(fiber.releases);
                             return switch (err) {
                                 error.OutOfMemory => error.OutOfMemory,
-                                error.Frozen => fiber.fail(.domain, "core is sealed"),
+                                error.Sealed => fiber.fail(.domain, "core is sealed"),
                                 error.Duplicate => fiber.fail(.domain, "a core name is defined once"),
                             };
                         };
@@ -741,7 +741,7 @@ const SeeDriver = struct {
                 }
             },
             7 => {
-                self.actions.borrowMut().seal();
+                self.actions.borrowMut().finish();
                 const context = plan.context;
                 self.state.borrowMut().* = .{ .render = context };
                 return;

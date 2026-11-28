@@ -84,7 +84,7 @@ pub const RegisteredCapability = opaque {
 
 /// Module publication owns the returned reference on success. Failure retains
 /// the caller's module pin and publishes no partially initialized capability.
-pub fn sealCapability(instance: *native.ModuleInstance, index: u32) error{OutOfMemory}!Value {
+pub fn registerCapability(instance: *native.ModuleInstance, index: u32) error{OutOfMemory}!Value {
     const owner = instance.portAccess().state();
     const owned = try owner.allocator().create(RegisteredState);
     errdefer owner.allocator().destroy(owned);

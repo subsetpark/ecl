@@ -348,7 +348,7 @@ pub const ActionPlan = struct {
         return self.pending.count;
     }
 
-    pub fn seal(self: *ActionPlan) void {
+    pub fn finish(self: *ActionPlan) void {
         std.debug.assert(self.state == .building);
         self.state = .sealed;
     }

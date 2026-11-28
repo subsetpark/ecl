@@ -40,7 +40,7 @@ pub const ListProfile = struct {
             .int => |integer| .{ .kind = if (integer >= 0 and integer <= std.math.maxInt(u8)) .all_byte else .all_int },
             .float => .{ .kind = .all_float },
             .char => |codepoint| .{ .kind = .all_char, .max_codepoint = codepoint },
-            // A symbol keeps its slot, which no leaf holds, so a symbol list
+            // A symbol keeps its link, which no leaf holds, so a symbol list
             // is always a generic spine.
             .symbol, .list, .dict, .task, .port, .address => .{ .kind = .mixed },
         };

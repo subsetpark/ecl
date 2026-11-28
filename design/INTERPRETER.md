@@ -114,7 +114,7 @@ That state owns:
   state belongs to the native-module owner.
 
 Grouping these objects under one owner correlates every dependent lifetime.
-Values, module views, source cursors, task cells, and deferred destruction all
+Values, module views, source cursors, task records, and deferred destruction all
 lead back to the same allocation and reclamation root. Callers receive that
 pairing as one fact, while worker code receives a narrower authority that can
 advance bounded reclamation and cannot drain or destroy the root.
@@ -649,7 +649,7 @@ current definitions.
 
 Definitions live in roots: the session, each module, and core. A word's
 link is the id of a cell in a table the Session's `Env` owns. A cell records
-where the word was written: the `ScopeId` of the root and its spelling. One
+where the word was written: the `RootId` of the root and its spelling. One
 root and spelling always yield the same cell, so a link stands for a place
 rather than for one occurrence. `Env` is the only minter of cells, and every
 producer of words obtains links through a linker built for one root. The
@@ -684,7 +684,7 @@ before the spelling's id exists, along with each dotted prefix and segment,
 which share the spelling's stored bytes. A cell copies the answer when it is
 minted, and a word with no cell reads it from its name.
 
-Scope ids are issued monotonically and never reused, because a cell holds a
+Root ids are issued monotonically and never reused, because a cell holds a
 bare id and no reference. Core, the session, and each module name have one id
 for the life of the `Env`. A module's root is its name, never an image: every
 registration of the name shares the id and the cells written under it, and a
@@ -786,7 +786,7 @@ The registry's directory snapshot is the Session's publication view. It maps
 module names to images and the session's top-level names to definitions
 and name aliases. A resolution captures one snapshot and resolves its session and qualified names against it across scheduler
 turns, so it never answers from two publication states. Core's directory is
-fixed when core freezes and an image's when the image is sealed, so neither
+fixed when core is sealed and an image's when the image is sealed, so neither
 needs capturing.
 
 Every mutation — a top-level definition, an import, a registration,
@@ -844,21 +844,21 @@ id, the same id the words written there carry. The scope is
 where the activation's own definitions land. Core, the session, and each
 module name have one id for the life of the `Env`; an id is a label, not
 counted and never retired, and the `Env` answers which root it denotes. When
-an activation's scope is a module's, that module is the one whose code is
-running, and the site derives it from the scope instead of carrying it: an
-activation cannot run in one module's scope as another module, or as none.
-Core's scope is the bootstrap fiber's, which alone holds the authority to
+an activation's root is a module's, that module is the one whose code is
+running, and the site derives it from the root instead of carrying it: an
+activation cannot run in one module's root as another module, or as none.
+Core's root is the bootstrap fiber's, which alone holds the authority to
 publish into core while it is built.
 
 No site and no definition refers to an image; the one frame that holds one is
 a construction boundary, which owns the image its body stages until the body
 completes and sealing takes it. The few readers that
 need an image find it. A definition word finds the image being staged through
-the open construction boundary whose image has the current scope, and
+the open construction boundary whose image has the current root, and
 reflection finds the module's current registration by name, in a view it
 holds.
 
-A module word runs in its module's scope. Every other word runs at its
+A module word runs in its module's root. Every other word runs at its
 caller's site unchanged, and so does a quotation applied as a value, by
 `apply`, a combinator, `@attempt`, or a resumed load. A task runs in its
 spawner's root; a protected test invocation runs as its module. A fiber
@@ -866,10 +866,10 @@ records which of these its root activation is as one tagged value.
 
 Whether definitions may land follows from the fiber and the root alone. A
 task may not define in the session, because it runs in its spawner's root
-without owning it; a module's scope admits definitions only while its
+without owning it; a module's root admits definitions only while its
 construction stages them, whichever fiber runs it. No combinator application
 or `@attempt` changes either, so whether a word may define never depends on
-which combinator reached it, and a site is nothing but the root's scope id.
+which combinator reached it, and a site is nothing but the root id.
 
 A site carries no authority. What `@defm` may register is the fiber's
 registrant: the unit it is running. Entering a registering load sets it to
@@ -1659,7 +1659,7 @@ borrow.
 
 Scopes, fibers, and units are different granularities. A `TaskScope` exists
 in exactly two places: the session root, shared by every root fiber and closed
-only at exit, and each `TaskCell`. `@attempt` and module construction are
+only at exit, and each `TaskRecord`. `@attempt` and module construction are
 boundary frames inside the fiber that runs them: a stack floor that failure
 truncates to, taking no checkpoint and owning no task scope. `@load` opens the same
 kind of boundary over a source file once it is read. Combinator applications
@@ -1669,13 +1669,13 @@ registers under the nearest enclosing scope, so a task started inside an
 module-construction boundary is open anywhere in the frame stack, so an image
 never owns a task and modules stay pure code.
 
-Task handles refer to write-once task cells. Construction, active execution,
+Task handles refer to write-once task records. Construction, active execution,
 and published terminal results are distinct tagged states. The task becomes
 reachable after its execution and parent membership are stable. A cancelled
 ready task is prevented from dispatching, and cancellation itself performs no
 allocation.
 
-Every `TaskCell` owns a `Mailbox`: a separately counted object created with
+Every `TaskRecord` owns a `Mailbox`: a separately counted object created with
 the cell and closed in the terminal transition, before the fiber's stack is
 released. The mailbox never points back at the cell or its result, and an
 `` `address `` value holds a mailbox reference and nothing else, so addresses
@@ -1914,7 +1914,7 @@ check and, should the clock cross the boundary in between, selects the
 
 `clock.sleep` is the same wait with nothing to wait for but the clock. It is
 its own `ParkRequest` variant and `WaitKind`, owns no task value, registers no
-task cell, and reaches the timer arm of `WaitSet.advanceSetup` through the
+task record, and reaches the timer arm of `WaitSet.advanceSetup` through the
 ordinary states. Park results are typed by operation: `ParkResume` has one
 family per request kind — `task_wait`, `sleep`, `external`, plus the root-only
 `scope_closed` — and `WaitSet.materializeResume` switches first on the wait
@@ -2039,7 +2039,7 @@ as ordinary ecl definitions and modules.
 
 `prelude.ecl` is embedded and evaluated during Session construction to populate
 core. It runs through the ordinary frame machine in a root whose
-storage is the core-building authority; core is then frozen before any
+storage is the core-building authority; core is then sealed before any
 ordinary unit starts. `stdlib.zig` is a compile-time manifest of embedded
 source and host-backed modules. Embedded modules win before filesystem search,
 so a stray file cannot silently replace shipped code, and their names are

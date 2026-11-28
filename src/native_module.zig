@@ -437,7 +437,7 @@ pub const ModuleInstance = opaque {
     /// Derives the only host surface passed to this instance. Optional wire
     /// operations stay null unless descriptor validation granted the matching
     /// capability.
-    pub fn mintHostTable(self: *const ModuleInstance, full: abi.HostTable) abi.HostTable {
+    pub fn restrictHostTable(self: *const ModuleInstance, full: abi.HostTable) abi.HostTable {
         var result = full;
         if (!self.hasCapability(.build_values)) {
             result.build_list_append = null;

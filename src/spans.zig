@@ -641,7 +641,7 @@ pub const SpanArchive = enum(usize) {
 
         archive: SpanArchive,
         source: heap.Owned(*value.ListHandle),
-        /// Links each symbol to its slot in the image the body is becoming.
+        /// Links each symbol to its cell in the image the body is becoming.
         linker: env.SymbolLinker,
         frames: std.ArrayList(Frame) = .empty,
 
@@ -799,10 +799,10 @@ pub const SpanArchive = enum(usize) {
                 // the image the body is becoming. A lowered locals
                 // operation refers to no slot and keeps its operand; a quoted
                 // occurrence stays quoted under its new link.
-                .symbol => |reference| return if (env.localOperand(reference.slot) != null) item else .{
+                .symbol => |reference| return if (env.localOperand(reference.link) != null) item else .{
                     .symbol = .{
                         .name = reference.name,
-                        .slot = (try self.linker.link(reference.name)) | (reference.slot & if (env.isQuoted(reference.slot)) env.quote_flag else 0),
+                        .link = (try self.linker.link(reference.name)) | (reference.link & if (env.isQuoted(reference.link)) env.quote_flag else 0),
                     },
                 },
                 .list => |nested| {
@@ -1477,7 +1477,7 @@ const ArchiveFixture = struct {
     }
 
     fn linker(self: *ArchiveFixture) env.SymbolLinker {
-        return self.environment.linker(self.environment.coreScopeId());
+        return self.environment.linker(self.environment.coreRootId());
     }
 
     /// Reads one source and absorbs it, returning the archive-owned root.
@@ -1678,12 +1678,12 @@ test "spans: re-scoping carries spans onto a copy that links every word" {
         const item = list.atUnchecked(.{ .list = copy }, index);
         if (item != .symbol) continue;
         words += 1;
-        const source = list.atUnchecked(.{ .list = root }, index).symbol.slot;
-        try std.testing.expectEqual(env.isQuoted(source), env.isQuoted(item.symbol.slot));
-        if (env.isQuoted(item.symbol.slot)) quoted += 1;
+        const source = list.atUnchecked(.{ .list = root }, index).symbol.link;
+        try std.testing.expectEqual(env.isQuoted(source), env.isQuoted(item.symbol.link));
+        if (env.isQuoted(item.symbol.link)) quoted += 1;
         const linked = try fixture.linker().link(item.symbol.name);
         try std.testing.expect(linked != 0);
-        try std.testing.expectEqual(linked, env.unquoted(item.symbol.slot));
+        try std.testing.expectEqual(linked, env.unquoted(item.symbol.link));
         try std.testing.expectEqual(@as(u32, 0), env.unquoted(source));
     }
     try std.testing.expect(words != 0);

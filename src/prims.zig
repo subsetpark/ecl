@@ -339,7 +339,7 @@ fn execute(fiber: *Fiber) MachineError!void {
     defer item.deinit();
     const word = switch (item.borrow()) {
         // `execute` runs the word a symbol denotes, quoted occurrence or not.
-        .symbol => |word| value.Symbol{ .name = word.name, .slot = env.unquoted(word.slot) },
+        .symbol => |word| value.Symbol{ .name = word.name, .link = env.unquoted(word.link) },
         else => return fiber.typeError("a symbol"),
     };
     try fiber.executeWord(word);

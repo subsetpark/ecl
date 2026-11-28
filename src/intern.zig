@@ -877,7 +877,7 @@ pub const LocalsWords = struct {
     guard: u32,
     recheck: u32,
 
-    pub fn mint() error{OutOfMemory}!LocalsWords {
+    pub fn create() error{OutOfMemory}!LocalsWords {
         return .{
             .load = try intern(locals_load),
             .get = try intern(locals_get),
