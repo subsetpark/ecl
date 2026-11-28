@@ -17,6 +17,167 @@ answer, and publications keep it true. There is no bytecode, native-code, or JIT
 architecture makes that model safe under replacement, array specialization,
 concurrency, cancellation, and live module reload.
 
+## Terms
+
+This section defines the terms that are specific to this interpreter. Code
+comments and design documents use each term only with the meaning given
+here. When a conventional technical term exists for a concept, the
+documents use that term instead, and it is not listed here.
+
+### Sessions, units, and fibers
+
+- **Session**: The object that owns every runtime lifetime: the allocator,
+  the release domain, the environment, the registry, the persistent operand
+  stack, the scheduler, and the host services (`session.Session`).
+- **Unit**: One evaluation that `Session.runUnit` runs. A unit is either one
+  host submission or the body of a task.
+- **Root unit**: The unit for one host submission, such as a REPL line or a
+  script. `RootTransaction` checkpoints the persistent operand stack before
+  the root unit runs, and restores it if the unit fails.
+- **Fiber**: A green thread with its own operand stack, frame stack, fuel,
+  and role (`machine.Fiber`). The role is one of root fiber, task fiber, or
+  bootstrap fiber. Only a root fiber may define words in the session.
+- **Bootstrap fiber**: The fiber that evaluates the prelude while core is
+  being built. While it runs, it is the only fiber.
+- **Turn**: One period during which the scheduler runs a fiber. A turn
+  starts when the scheduler resumes the fiber, and it ends when the fiber
+  exhausts its work budget, waits, or finishes.
+- **Task**: A fiber that a task constructor created, together with the task
+  record that tracks it (`scheduler.TaskRecord`).
+- **Task scope**: The set of live tasks that must finish before their parent
+  finishes (`scheduler.TaskScope`). The session has one root task scope, and
+  each task record has its own task scope. In this repository, "scope"
+  without a qualifier means a task scope.
+- **Mailbox**: The bounded message queue that a task record owns
+  (`mailbox.Mailbox`). An `address` value refers to a mailbox.
+
+### Names and resolution
+
+- **Root**: A namespace that holds definitions: core, the session, or one
+  module name (`env.Root`). Each root has one `env.RootId` for the lifetime
+  of the `Env`. Other uses of the word take a qualifier: root unit, root
+  fiber, root task scope, filesystem root.
+- **Core**: The root that holds the builtin words and the prelude. Core is
+  sealed after bootstrap, and its directory never changes afterward.
+- **Word occurrence**: One symbol value inside a code list. It holds an
+  interned name and a link (`value.Symbol`).
+- **Link**: The 32-bit field of a word occurrence. It holds a cell id or a
+  locals operand, and it may also have the quote flag set
+  (`value.Symbol.link`).
+- **Place**: A pair of a root and an interned name (`env.Place`). The place
+  of a word occurrence is the root it was written in and its name. Each
+  place has exactly one cell.
+- **Cell**: The record for one place (`env.CellContent`, stored in
+  `env.CellTable` and identified by `env.CellId`). A cell caches the
+  definition that its place currently resolves to, or holds null when the
+  cache is empty. "Cell" refers only to this record.
+- **Linker**: The object that converts the names a reader produces into
+  links for one root (`env.SymbolLinker`).
+- **Definition**: An immutable record that holds one body (ECL source, a
+  builtin primitive, or a native callable) together with its effect, its
+  documentation, its visibility, and its root (`env.Definition`).
+- **Entry**: The value that a directory stores for one name: a definition or
+  an alias (`env.Entry`).
+- **Alias**: A directory entry that refers to `module.binding`. Each lookup
+  of an alias looks up `module.binding` again (`env.Alias`). `import`
+  creates aliases.
+- **Directory**: An immutable map from names to entries, for the session or
+  for one module image (`env.NameMap`). A change publishes a new directory;
+  it never modifies a directory that readers can reach.
+- **Relink**: To rewrite the links of a body's word occurrences so that
+  they refer to the places of a module root instead of the root the body
+  was read in (`spans.SpanArchive.RelinkCursor`).
+- **Execution site**: The root that an activation runs in. Definitions that
+  the activation creates are stored in that root
+  (`machine.ExecutionSite`).
+
+### Modules
+
+- **Module image**: One module's sealed directory, together with the
+  module's name and documentation (`modules.ModuleImage`). While a
+  construction body is filling it, it is an `OwnedImage`.
+- **Seal**: To finish a directory so that it can never change. Sealing an
+  image turns its staged names into its immutable directory. Core is sealed
+  when bootstrap finishes.
+- **Registration**: The publication of a sealed image under its module
+  name.
+- **Generation**: One registered image of a module (`modules.Generation`).
+  Each registration of a module name creates a new generation.
+- **Registrant**: The set of module names that the running unit may
+  register (`modules.Registrant`).
+- **Registry**: The object that owns the session's published snapshots, and
+  the only writer of cells (`modules.Registry`).
+
+### Publication and reclamation
+
+- **Snapshot**: One published state of the registry: the map from module
+  names to images, and the session's directory.
+- **Publication**: The act of making a new snapshot current. Publication
+  happens while the registry holds its writer lock.
+- **View**: A snapshot that a reader holds (`modules.View`). While a view is
+  held, the registry does not reclaim the snapshot or anything it refers to.
+- **Turn lease**: A reader registration that holds no snapshot
+  (`modules.TurnLease`). A turn takes one for its whole length, and it keeps
+  every directory that is superseded during the turn alive until the turn
+  ends.
+- **Epoch**: Reclamation of superseded snapshots uses two epochs, and each
+  epoch has a reader count (`snapshot.Publisher`). A reader increments the
+  count of the epoch that is current when it starts.
+- **Epoch flip**: The act of making the other epoch current
+  (`snapshot.Publisher.flipEpoch`). The registry flips the epoch only when
+  the epoch it flips to has no readers. A snapshot superseded during one
+  epoch is reclaimed only after two flips.
+- **Release domain**: The queue of objects whose last reference has been
+  released and which are waiting to be destroyed in bounded steps
+  (`heap.ReleaseDomain`).
+- **Retirement**: The destruction of an unreachable object in bounded steps,
+  through a release domain.
+- **Drain**: To run retirement until the release domain's queue is empty.
+  Only a host owner may drain with blocking (`heap.HostCleanup.drain`).
+- **Borrowed**: Describes access to a value without holding a reference to
+  it. Each borrowed access is valid only for a stated extent, such as a turn
+  or the life of a view.
+
+### Execution
+
+- **Quotation**: A list value used as code (`env.Quotation`).
+- **Activation**: One running invocation of a body. An activation records
+  its trace information (`machine.Activation`) and holds the owner that
+  keeps its definition alive (`env.Owner`).
+- **Frame**: One entry on a fiber's control stack: an evaluation, an effect
+  check, an application, an after-load step, or a boundary
+  (`machine.Frame`).
+- **Boundary**: A frame that marks a stack floor for `@attempt`, `@load`, or
+  module construction. When a failure unwinds to a boundary, the operand
+  stack is truncated to that floor.
+- **Continuation**: The frames and the driver state that a fiber needs in
+  order to resume after it yields.
+- **Cursor**: A resumable state machine that does one bounded step per call
+  and returns `poll.Progress(T)`.
+- **Work driver**: A cursor installed on a fiber's machine
+  (`machine.WorkDriver`). A work driver owns its temporary values and its
+  cleanup across yields.
+- **Work budget**: The amount of work a fiber may do in one turn
+  (`poll.WorkBudget`). Every nested cursor charges the same work budget.
+- **Fuel**: A per-fiber count of dispatched forms. When the fuel runs out,
+  the machine checks for cancellation and yields.
+- **Pervasion**: Applying a scalar operation to each element of a nested
+  list, through every level of nesting.
+- **Kernel**: A typed loop over flat, specialized list storage
+  (`kernel_*.zig`).
+- **Idiom**: A source phrase that a guard recognizes and that the
+  interpreter runs as one fused operation (`idioms.zig`). The source
+  definition remains the reference behaviour.
+- **Provenance**: The source span that a code list came from
+  (`spans.SpanArchive`).
+
+### External resources
+
+- **Port**: A value that refers to an external resource, such as a process,
+  a socket, or a file. A task scope owns each port.
+- **Controller**: The thread that runs a port's blocking jobs
+  (`port_controller.zig`).
+
 ## The system at a glance
 
 A host creates a `Session`, then hands it source one submission at a time: a
