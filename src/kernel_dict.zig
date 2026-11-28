@@ -106,7 +106,7 @@ pub fn hasForModule(fiber: *Fiber) MachineError!void {
 
 const HasDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
-    /// The driver uses the fiber's inline driver slot. Searching a
+    /// The driver uses the fiber's inline driver storage. Searching a
     /// dictionary is work that grows with the number of entries, so the
     /// search needs a driver, but allocating that driver is avoidable.
     /// `dict.FindCursor` allocates nothing for a key without structure, so an
@@ -486,7 +486,7 @@ fn VectorPutKernel(
                 },
                 .copy => if (widens) {
                     const source = heap.leafElements(source_kind, operands[0].list)[range.start..range.end];
-                    for (output.result.range(range.start, range.len()), source) |*slot, item| slot.* = item;
+                    for (output.result.range(range.start, range.len()), source) |*target, item| target.* = item;
                 } else output.result.store(range.start, heap.leafElements(kind, operands[0].list)[range.start..range.end]),
                 .scatter => {
                     const out = output.result.range(0, output.count);
@@ -570,7 +570,7 @@ fn startTypedVectorPut(
 }
 
 const ListPutDriver = struct {
-    /// The driver may use the fiber's inline driver slot, because it is
+    /// The driver may use the fiber's inline driver storage, because it is
     /// short-lived: it rebuilds one list around a replaced element and then
     /// returns it.
     pub const inline_driver = true;
@@ -638,9 +638,9 @@ const RebuildPhase = union(enum) {
 
 const DictPutDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
-    /// The driver may use the fiber's inline driver slot, because it is
+    /// The driver may use the fiber's inline driver storage, because it is
     /// short-lived: it performs one dictionary rebuild and then returns its
-    /// result, so it never holds the slot across other work.
+    /// result, so it never holds the storage across other work.
     pub const inline_driver = true;
     dictionary: heap.Owned(Value),
     key: heap.Owned(Value),
@@ -718,7 +718,7 @@ pub fn zipForModule(fiber: *Fiber) MachineError!void {
 }
 
 const FromListsDriver = struct {
-    /// The driver may use the fiber's inline driver slot, because it is
+    /// The driver may use the fiber's inline driver storage, because it is
     /// short-lived: it builds one dictionary from two lists and then returns
     /// it.
     pub const inline_driver = true;
@@ -984,9 +984,9 @@ fn DelManyKernel(comptime kind: value.HeapKind, comptime index_kind: value.HeapK
                         .out_of_bounds => fiber.fail(.domain, "del index is out of bounds"),
                     };
                     for (run) |index| {
-                        const slot = &output.removed[@intCast(index)];
-                        output.removed_count += @intFromBool(!slot.*);
-                        slot.* = true;
+                        const removed = &output.removed[@intCast(index)];
+                        output.removed_count += @intFromBool(!removed.*);
+                        removed.* = true;
                     }
                 },
                 .copy => {
@@ -1052,7 +1052,7 @@ fn startTypedDel(fiber: *Fiber, collection: *heap.OwnedValue, selection: *heap.O
 }
 
 const ListDelDriver = struct {
-    /// The driver may use the fiber's inline driver slot, because it is
+    /// The driver may use the fiber's inline driver storage, because it is
     /// short-lived: it rebuilds one list without the element at one index and
     /// then returns it.
     pub const inline_driver = true;
@@ -1097,9 +1097,9 @@ const ListDelDriver = struct {
 
 const DictDelDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
-    /// The driver may use the fiber's inline driver slot, because it is
+    /// The driver may use the fiber's inline driver storage, because it is
     /// short-lived: it performs one dictionary rebuild and then returns its
-    /// result, so it never holds the slot across other work.
+    /// result, so it never holds the storage across other work.
     pub const inline_driver = true;
     dictionary: heap.Owned(Value),
     key: heap.Owned(Value),
@@ -1176,9 +1176,9 @@ pub fn mergeForModule(fiber: *Fiber) MachineError!void {
 
 const MergeDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
-    /// The driver may use the fiber's inline driver slot, because it is
+    /// The driver may use the fiber's inline driver storage, because it is
     /// short-lived: it performs one dictionary rebuild and then returns its
-    /// result, so it never holds the slot across other work.
+    /// result, so it never holds the storage across other work.
     pub const inline_driver = true;
     left: heap.Owned(Value),
     right: heap.Owned(Value),

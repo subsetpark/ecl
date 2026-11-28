@@ -3007,7 +3007,7 @@ fn blockUnaryResult(operation: UnaryOp, operand: Number) Number {
     };
 }
 
-/// Where one instruction's run is written: the destination register's slot
+/// Where one instruction's run is written: the destination register's run
 /// for each class. The instruction's result class selects one of them.
 const BlockRuns = struct {
     bytes: []u8,
@@ -3081,7 +3081,7 @@ const BlockPlan = struct {
     classes: [ScalarProgram.max_registers]Number,
     scalar: [ScalarProgram.max_registers]bool,
     /// Storage for each register's run: register `r` uses the slice that
-    /// starts at `r * block`. A byte register's integer slot holds its run
+    /// starts at `r * block`. A byte register's integer run holds its values
     /// widened, for an instruction whose result is not a byte.
     bytes: []u8,
     ints: []i64,
@@ -3129,20 +3129,20 @@ const BlockPlan = struct {
 
     fn widenedInput(self: *const BlockPlan, input: usize, items: anytype) BlockValue {
         const run = self.runInts(input, items.len);
-        for (run, items) |*slot, item| slot.* = item;
+        for (run, items) |*target, item| target.* = item;
         return .{ .ints = run };
     }
 
     /// Returns register `register` as an instruction with result class
     /// `result` reads it. For a byte result, a byte run is read as it is. For
     /// any other result, the byte run is widened into the register's integer
-    /// slot, once per block.
+    /// run, once per block.
     fn reading(self: *const BlockPlan, views: []const BlockValue, wide: []bool, register: usize, result: Number) BlockValue {
         const view = views[register];
         if (view != .bytes or result == .byte) return view;
         const run = self.runInts(register, view.bytes.len);
         if (!wide[register]) {
-            for (run, view.bytes) |*slot, item| slot.* = item;
+            for (run, view.bytes) |*target, item| target.* = item;
             wide[register] = true;
         }
         return .{ .ints = run };
@@ -3164,7 +3164,7 @@ const BlockPlan = struct {
                 .leaf_f64 => .{ .reals = heap.leafElements(.leaf_f64, operand.list)[start..][0..length] },
                 .leaf_u8 => .{ .bytes = heap.leafElements(.leaf_u8, operand.list)[start..][0..length] },
                 // A char run is read as its codepoints, which are widened
-                // once per block into the input's integer slot.
+                // once per block into the input's integer run.
                 .leaf_char1 => self.widenedInput(input, heap.chars8(operand.list)[start..][0..length]),
                 .leaf_char2 => self.widenedInput(input, heap.chars16(operand.list)[start..][0..length]),
                 .leaf_char4 => self.widenedInput(input, heap.chars32(operand.list)[start..][0..length]),
@@ -3307,9 +3307,9 @@ fn ProgramLeafKernel(comptime inputs: usize, comptime kind: value.HeapKind) type
                     // are written before they are read.
                     var registers: [ScalarProgram.max_registers]Value = undefined;
                     program.load(&registers);
-                    for (out, start..) |*slot, index| {
+                    for (out, start..) |*target, index| {
                         const item = try programAt(inputs, program, &registers, operands, index, fiber);
-                        slot.* = switch (Element) {
+                        target.* = switch (Element) {
                             u8 => @intCast(item.int),
                             i64 => item.int,
                             f64 => item.float,
@@ -3380,9 +3380,9 @@ fn ProgramValuesKernel(comptime inputs: usize) type {
             program.load(&registers);
             var profile = output.profile;
             defer output.profile = profile;
-            for (output.results[range.start..range.end], range.start..) |*slot, index| {
-                slot.* = try programAt(inputs, program, &registers, operands, index, fiber);
-                profile = profile.add(slot.*);
+            for (output.results[range.start..range.end], range.start..) |*target, index| {
+                target.* = try programAt(inputs, program, &registers, operands, index, fiber);
+                profile = profile.add(target.*);
             }
         }
 
@@ -3824,10 +3824,10 @@ fn reduceKernel(
                 std.mem.writeInt(u64, out[index..][0..8], word, .little);
                 parity = word >> 56;
             }
-            for (items[index..], out[index..]) |item, *slot| {
+            for (items[index..], out[index..]) |item, *target| {
                 if (item > 1) return null;
                 parity ^= item;
-                slot.* = @intCast(parity);
+                target.* = @intCast(parity);
             }
             return @intCast(parity);
         }
@@ -4335,7 +4335,7 @@ fn columnFold(comptime operation: BinaryOp, comptime element: Number) type {
                     const target = columns[column..][0..count];
                     const items = elements[position..][0..count];
                     if (row == 0) {
-                        for (target, items) |*slot, item| slot.* = switch (accumulator) {
+                        for (target, items) |*element_out, item| element_out.* = switch (accumulator) {
                             .byte, .char1, .char2, .char4 => unreachable,
                             .integer => if (element == .real) unreachable else @intCast(item),
                             .real => if (element == .real) item else @floatFromInt(item),
@@ -4377,7 +4377,7 @@ fn columnFold(comptime operation: BinaryOp, comptime element: Number) type {
                         continue;
                     }
                 }
-                for (start..end, 0..) |index, slot| {
+                for (start..end, 0..) |index, offset| {
                     const next = @call(.always_inline, scalarBinary, .{
                         operation,
                         left_class.boxed(left[index]),
@@ -4386,7 +4386,7 @@ fn columnFold(comptime operation: BinaryOp, comptime element: Number) type {
                         const diagnostic = scalarDiagnostic(fault);
                         return fiber.failAtIndex(diagnostic.kind, diagnostic.message, base + index);
                     };
-                    block[slot] = accumulator.unboxed(next);
+                    block[offset] = accumulator.unboxed(next);
                 }
                 @memcpy(out[start..end], block[0 .. end - start]);
                 start = end;
@@ -4422,7 +4422,7 @@ inline fn uncheckedFloatBlock(comptime operation: BinaryOp, left: []const f64, r
         }
     }
     var clean = @reduce(.Or, nan) == 0;
-    for (left[at..block.len], right[at..block.len], block[at..]) |a, b, *slot| {
+    for (left[at..block.len], right[at..block.len], block[at..]) |a, b, *target| {
         const next = switch (operation) {
             .add => a + b,
             .sub => a - b,
@@ -4430,7 +4430,7 @@ inline fn uncheckedFloatBlock(comptime operation: BinaryOp, left: []const f64, r
             else => unreachable,
         };
         clean = clean and !std.math.isNan(next);
-        slot.* = next;
+        target.* = next;
     }
     return clean;
 }
@@ -4485,7 +4485,7 @@ fn rowFoldStep(comptime operation: BinaryOp, comptime accumulator_class: Number,
                         continue;
                     }
                 }
-                for (start..end, 0..) |index, slot| {
+                for (start..end, 0..) |index, offset| {
                     const next = @call(.always_inline, scalarBinary, .{
                         operation,
                         accumulator_class.boxed(left[index]),
@@ -4494,7 +4494,7 @@ fn rowFoldStep(comptime operation: BinaryOp, comptime accumulator_class: Number,
                         const diagnostic = scalarDiagnostic(fault);
                         return fiber.failAtIndex(diagnostic.kind, diagnostic.message, index);
                     };
-                    block.items[slot] = out.unboxed(next);
+                    block.items[offset] = out.unboxed(next);
                 }
                 @memcpy(out_items[start..end], block.items[0 .. end - start]);
                 start = end;
@@ -4562,9 +4562,9 @@ pub fn startReduction(
 }
 
 const ReductionDriver = struct {
-    /// The driver may use the fiber's inline driver slot. Like a typed
-    /// kernel's driver, it lives for one reduction and releases the slot when
-    /// it returns its output, so its lifetime qualifies it for the slot.
+    /// The driver may use the fiber's inline driver storage. Like a typed
+    /// kernel's driver, it lives for one reduction and releases the storage when
+    /// it returns its output, so its lifetime qualifies it for the storage.
     /// Otherwise, a fold whose rows apply directly would spend its largest
     /// fixed cost on allocating this driver.
     pub const inline_driver = true;

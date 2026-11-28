@@ -60,7 +60,7 @@ pub const Mailbox = struct {
 
     pub fn create(allocator: std.mem.Allocator, identity: u64) error{OutOfMemory}!*Mailbox {
         const self = try allocator.create(Mailbox);
-        // SAFETY: `length` is zero, so no slot is read before `enqueue` writes it.
+        // SAFETY: `length` is zero, so no ring element is read before `enqueue` writes it.
         self.* = .{ .allocator = allocator, .identity = identity, .ring = undefined };
         return self;
     }

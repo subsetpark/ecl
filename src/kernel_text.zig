@@ -500,7 +500,7 @@ pub fn joinPrimitive(fiber: *Fiber) MachineError!void {
 }
 
 const JoinDriver = struct {
-    /// The driver may use the fiber's inline driver slot, because it is
+    /// The driver may use the fiber's inline driver storage, because it is
     /// short-lived: it builds one string from a list and then returns it.
     pub const inline_driver = true;
     pub const ownership: heap.DriverOwnership = .fields;
@@ -644,7 +644,7 @@ pub fn formatPrimitive(fiber: *Fiber) MachineError!void {
 const RenderedReplacement = struct { text: Value };
 
 const FormatDriver = struct {
-    /// The driver may use the fiber's inline driver slot, because it is
+    /// The driver may use the fiber's inline driver storage, because it is
     /// short-lived: it renders one template and then returns the result.
     pub const inline_driver = true;
     values: heap.Owned(Value),

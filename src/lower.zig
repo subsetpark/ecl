@@ -56,7 +56,7 @@ pub const max_locals = 16;
 /// The walk's record of one value on the stack: the quotation literal that
 /// the code pushed, when the value is one, and whatever the reader records
 /// for the value.
-pub fn Slot(comptime Payload: type) type {
+pub fn StackValue(comptime Payload: type) type {
     return struct {
         literal: ?*Header = null,
         payload: ?Payload = null,
@@ -78,7 +78,7 @@ pub fn Walker(comptime Mode: type) type {
     return struct {
         const Self = @This();
         const policy: Policy = Mode.policy;
-        pub const Item = Slot(Mode.Payload);
+        pub const Item = StackValue(Mode.Payload);
         const Items = [policy.capacity]Item;
 
         fiber: *Fiber,
@@ -87,7 +87,7 @@ pub fn Walker(comptime Mode: type) type {
         /// walks that this walk starts for word bodies.
         visited: *usize,
         // SAFETY: only the first `height` entries are read.
-        slots: Items = undefined,
+        stack: Items = undefined,
         height: usize = 0,
         /// The lowest height that any form has needed since a combinator last
         /// set this field. The values that the quotation being read consumes
@@ -103,18 +103,18 @@ pub fn Walker(comptime Mode: type) type {
             std.debug.assert(count <= policy.capacity);
             self.height = count;
             self.low = count;
-            return self.slots[0..count];
+            return self.stack[0..count];
         }
 
         fn push(self: *Self, item: Item) Stop!void {
             if (self.height == policy.capacity) return error.Unread;
-            self.slots[self.height] = item;
+            self.stack[self.height] = item;
             self.height += 1;
         }
 
         fn pushAll(self: *Self, items: []const Item) Stop!void {
             if (items.len > policy.capacity - self.height) return error.Unread;
-            @memcpy(self.slots[self.height..][0..items.len], items);
+            @memcpy(self.stack[self.height..][0..items.len], items);
             self.height += items.len;
         }
 
@@ -122,7 +122,7 @@ pub fn Walker(comptime Mode: type) type {
             if (self.height == 0) return error.Unread;
             self.height -= 1;
             self.low = @min(self.low, self.height);
-            return self.slots[self.height];
+            return self.stack[self.height];
         }
 
         /// Records that the top `count` values were needed.
@@ -224,7 +224,7 @@ pub fn Walker(comptime Mode: type) type {
                     // the reader writes each of them.
                     var outputs: Items = undefined;
                     if (declared.produced > outputs.len) return error.Unread;
-                    const inputs = self.slots[self.height - declared.consumed .. self.height];
+                    const inputs = self.stack[self.height - declared.consumed .. self.height];
                     if (!self.mode.builtin(builtin.primitive, word, at, inputs, outputs[0..declared.produced])) return error.Unread;
                     self.height -= declared.consumed;
                     try self.pushAll(outputs[0..declared.produced]);
@@ -238,15 +238,15 @@ pub fn Walker(comptime Mode: type) type {
             switch (moved) {
                 .dup => {
                     try self.need(1);
-                    try self.push(self.slots[self.height - 1]);
+                    try self.push(self.stack[self.height - 1]);
                 },
                 .swap => {
                     try self.need(2);
-                    std.mem.swap(Item, &self.slots[self.height - 1], &self.slots[self.height - 2]);
+                    std.mem.swap(Item, &self.stack[self.height - 1], &self.stack[self.height - 2]);
                 },
                 .over => {
                     try self.need(2);
-                    try self.push(self.slots[self.height - 2]);
+                    try self.push(self.stack[self.height - 2]);
                 },
                 .pop => _ = try self.pop(),
             }
@@ -289,13 +289,13 @@ pub fn Walker(comptime Mode: type) type {
                     const otherwise = try self.operand();
                     const then = try self.operand();
                     _ = try self.pop();
-                    const before = self.slots;
+                    const before = self.stack;
                     const start = self.height;
                     const beneath = self.low;
                     self.low = start;
                     try self.run(otherwise, depth + 1);
                     const left = self.counts(start);
-                    self.slots = before;
+                    self.stack = before;
                     self.height = start;
                     self.low = start;
                     try self.run(then, depth + 1);
@@ -303,14 +303,14 @@ pub fn Walker(comptime Mode: type) type {
                     // counts are known only when the branches agree, and
                     // the values are not known at all.
                     if (!std.meta.eql(left, self.counts(start))) return error.Unread;
-                    @memset(self.slots[self.low..self.height], .{});
+                    @memset(self.stack[self.low..self.height], .{});
                     self.low = @min(beneath, self.low);
                 },
                 // A measured word leaves its quotation's results and the
                 // inputs that the quotation consumed.
                 .measured => |placement| {
                     const applied = try self.operand();
-                    const before = self.slots;
+                    const before = self.stack;
                     const start = self.height;
                     const beneath = self.low;
                     self.low = start;
@@ -319,7 +319,7 @@ pub fn Walker(comptime Mode: type) type {
                     // SAFETY: only the first `count` are read.
                     var results: Items = undefined;
                     const count = self.height - reached;
-                    @memcpy(results[0..count], self.slots[reached..self.height]);
+                    @memcpy(results[0..count], self.stack[reached..self.height]);
                     self.height = reached;
                     self.low = @min(beneath, reached);
                     const consumed = before[reached..start];
@@ -350,7 +350,7 @@ pub fn Walker(comptime Mode: type) type {
         /// Reads a cleave. Every quotation runs on the same inputs, and their
         /// results follow one another in the quotations' order.
         fn cleave(self: *Self, quotations: []const *Header, depth: usize) (Stop || error{OutOfMemory})!void {
-            const before = self.slots;
+            const before = self.stack;
             const start = self.height;
             const beneath = self.low;
             // SAFETY: only the first `count` are read.
@@ -358,17 +358,17 @@ pub fn Walker(comptime Mode: type) type {
             var count: usize = 0;
             var reached = start;
             for (quotations) |each| {
-                self.slots = before;
+                self.stack = before;
                 self.height = start;
                 self.low = start;
                 try self.run(each, depth + 1);
                 const left = self.height - self.low;
                 if (left > results.len - count) return error.Unread;
-                @memcpy(results[count..][0..left], self.slots[self.low..self.height]);
+                @memcpy(results[count..][0..left], self.stack[self.low..self.height]);
                 count += left;
                 reached = @min(reached, self.low);
             }
-            self.slots = before;
+            self.stack = before;
             self.height = reached;
             self.low = @min(beneath, reached);
             return self.pushAll(results[0..count]);
@@ -390,7 +390,7 @@ pub fn Walker(comptime Mode: type) type {
                 const left = self.height - self.low;
                 if (left > first) return error.Unread;
                 first -= left;
-                @memcpy(results[first..][0..left], self.slots[self.low..self.height]);
+                @memcpy(results[first..][0..left], self.stack[self.low..self.height]);
                 // The previous quotation takes from the values that this
                 // quotation left beneath.
                 self.height = self.low;

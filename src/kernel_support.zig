@@ -637,8 +637,8 @@ pub fn Kernel(comptime Spec: type) type {
         /// budgeted range per step.
         pub const Driver = struct {
             pub const ownership: heap.DriverOwnership = .fields;
-            /// The driver may use the fiber's inline driver slot, because it
-            /// lives for one operation and releases the slot when it returns
+            /// The driver may use the fiber's inline driver storage, because it
+            /// lives for one operation and releases the storage when it returns
             /// its output.
             pub const inline_driver = true;
 

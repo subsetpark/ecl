@@ -141,15 +141,15 @@ pub const Flattened = struct {
 /// The fiber's cache of flattened lists for the code lists it ran, all made
 /// in one publication.
 ///
-/// What the cache holds: a table with a fixed number of slots and one record
-/// per slot, and a chain of records that wait to be destroyed.
+/// What the cache holds: a table with a fixed number of buckets and one record
+/// per bucket, and a chain of records that wait to be destroyed.
 ///
 /// Who writes and reads it: only the owning fiber.
 ///
 /// Why the number of records is bounded:
 ///
-/// 1. Within a publication, a slot keeps the first list that took it. A
-///    second list whose probe finds no free slot runs as written. Therefore
+/// 1. Within a publication, a bucket keeps the first list that took it. A
+///    second list whose probe finds no free bucket runs as written. Therefore
 ///    records leave the table only when the publication changes.
 /// 2. When the publication changes, a record that may still be running moves
 ///    to the waiting chain. It waits there until the fiber's evaluations
@@ -177,9 +177,9 @@ pub const Cache = struct {
     /// The publication that every present entry was made in.
     publication: u64 = 0,
     /// The records, keyed by the flattened code that each owns, with one
-    /// record per slot. An evaluation looks up the record at each guard, so
-    /// the lookup must not require a search. A record that lost its slot to
-    /// another record is found by `search`, which puts it back in the slot.
+    /// record per bucket. An evaluation looks up the record at each guard, so
+    /// the lookup must not require a search. A record that lost its bucket to
+    /// another record is found by `search`, which puts it back in the bucket.
     by_code: [capacity]?*Flattened = @splat(null),
     /// The record that was looked up last. One evaluation's guards look up
     /// the same record, so most lookups end here.
@@ -212,9 +212,9 @@ pub const Cache = struct {
         self.plain[place(code, plain_capacity)] = code;
     }
 
-    /// Returns the slot that holds the record made from `code`, or the first
-    /// empty slot on its probe sequence. Returns null only when the table is
-    /// full of other lists. The starting slot depends on the list's address,
+    /// Returns the bucket that holds the record made from `code`, or the first
+    /// empty bucket on its probe sequence. Returns null only when the table is
+    /// full of other lists. The starting bucket depends on the list's address,
     /// so a collision moves the list along rather than refusing it, and
     /// whether the table accepts a list depends only on the number of lists.
     fn entryFor(entries: []?*Flattened, code: *const Header) ?*?*Flattened {
@@ -239,7 +239,7 @@ pub const Cache = struct {
     }
 
     /// Returns the record that owns the flattened list `code`, or null when
-    /// `code` is not a flattened list. The search covers the table's slots
+    /// `code` is not a flattened list. The search covers the table's buckets
     /// and the waiting chain, which are both bounded.
     pub inline fn record(self: *Cache, code: *const Header) ?*Flattened {
         if (self.last) |flattened| if (flattened.code == code) return flattened;
@@ -249,22 +249,22 @@ pub const Cache = struct {
     }
 
     fn search(self: *Cache, code: *const Header) ?*Flattened {
-        const slot = &self.by_code[place(code, capacity)];
-        if (slot.*) |flattened| if (flattened.code == code) return flattened;
+        const bucket = &self.by_code[place(code, capacity)];
+        if (bucket.*) |flattened| if (flattened.code == code) return flattened;
         for (self.entries) |entry| if (entry) |flattened| if (flattened.code == code) {
-            slot.* = flattened;
+            bucket.* = flattened;
             return flattened;
         };
         var waiting = self.waiting;
         while (waiting) |flattened| : (waiting = flattened.retired) if (flattened.code == code) {
-            slot.* = flattened;
+            bucket.* = flattened;
             return flattened;
         };
         return null;
     }
 
     /// Performs the same lookup as `record` for a caller that may not write.
-    /// This function reads the same slots and updates nothing.
+    /// This function reads the same buckets and updates nothing.
     pub fn recordOf(self: *const Cache, code: *const Header) ?*const Flattened {
         if (self.by_code[place(code, capacity)]) |flattened| if (flattened.code == code) return flattened;
         for (self.entries) |entry| if (entry) |flattened| if (flattened.code == code) return flattened;
@@ -275,7 +275,7 @@ pub const Cache = struct {
 
     /// Whether the table can accept a record for `code` in `publication`,
     /// with the fiber's evaluations at `height`. The table cannot accept it
-    /// when the probe finds no free slot, or when moving to a new publication
+    /// when the probe finds no free bucket, or when moving to a new publication
     /// would put more records on the waiting chain than it may hold.
     pub fn admits(
         self: *Cache,
@@ -311,7 +311,7 @@ pub const Cache = struct {
         entry.* = made;
     }
 
-    /// Empties a slot and puts its record on the waiting chain.
+    /// Empties a bucket and puts its record on the waiting chain.
     fn vacate(self: *Cache, entry: *?*Flattened) void {
         const flattened = entry.* orelse return;
         flattened.retired = self.waiting;
@@ -331,8 +331,8 @@ pub const Cache = struct {
             }
             link.* = flattened.retired;
             self.waiting_count -= 1;
-            const slot = &self.by_code[place(flattened.code, capacity)];
-            if (slot.* == flattened) slot.* = null;
+            const bucket = &self.by_code[place(flattened.code, capacity)];
+            if (bucket.* == flattened) bucket.* = null;
             if (self.last == flattened) self.last = null;
             flattened.destroy(allocator, releases);
         }
@@ -536,16 +536,16 @@ const Rewrite = struct {
 
         fn bind(self: *Locals, count: usize, top: []const ?*Header) void {
             for (0..count) |taken| {
-                const slot = self.bound + taken;
-                if (slot < capacity) self.held[slot] = if (taken < top.len) top[top.len - 1 - taken] else null;
+                const position = self.bound + taken;
+                if (position < capacity) self.held[position] = if (taken < top.len) top[top.len - 1 - taken] else null;
             }
             self.bound += count;
         }
 
         fn read(self: *const Locals, index: usize) ?*Header {
             if (index >= self.bound) return null;
-            const slot = self.bound - 1 - index;
-            return if (slot < capacity) self.held[slot] else null;
+            const position = self.bound - 1 - index;
+            return if (position < capacity) self.held[position] else null;
         }
 
         fn drop(self: *Locals, count: usize) void {
@@ -1008,9 +1008,9 @@ const Rewrite = struct {
         const record = try allocator.create(Flattened);
         errdefer allocator.destroy(record);
         var builder = try heap.ListBuilder(.generic_spine).initCode(allocator, self.count, self.count, .none);
-        for (self.forms[0..self.count], builder.items()) |form, *slot| {
+        for (self.forms[0..self.count], builder.items()) |form, *target| {
             heap.retainValue(form);
-            slot.* = form;
+            target.* = form;
         }
         heap.incRef(original);
         // The record takes over the references to the inlined bodies.

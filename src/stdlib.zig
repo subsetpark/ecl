@@ -198,6 +198,6 @@ pub fn find(name: []const u8) ?Entry {
 /// repeating the list.
 pub fn names() [modules.len][]const u8 {
     var result: [modules.len][]const u8 = undefined;
-    for (modules, &result) |module, *slot| slot.* = module.name;
+    for (modules, &result) |module, *target| target.* = module.name;
     return result;
 }

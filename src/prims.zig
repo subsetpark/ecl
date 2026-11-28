@@ -846,14 +846,14 @@ const CodepointsDriver = struct {
                 const filled = block[0 .. end - self.index];
                 switch (kind) {
                     // The profile pass validated every element.
-                    .leaf_i64 => for (heap.i64s(source.list)[self.index..end], filled) |number, *slot| {
-                        slot.* = @truncate(@as(u64, @bitCast(number)));
+                    .leaf_i64 => for (heap.i64s(source.list)[self.index..end], filled) |number, *target| {
+                        target.* = @truncate(@as(u64, @bitCast(number)));
                     },
-                    .leaf_u8 => for (heap.u8s(source.list)[self.index..end], filled) |byte, *slot| {
-                        slot.* = byte;
+                    .leaf_u8 => for (heap.u8s(source.list)[self.index..end], filled) |byte, *target| {
+                        target.* = byte;
                     },
-                    else => for (self.index..end, filled) |position, *slot| {
-                        slot.* = try codepoint(fiber, list.atUnchecked(source, position));
+                    else => for (self.index..end, filled) |position, *target| {
+                        target.* = try codepoint(fiber, list.atUnchecked(source, position));
                     },
                 }
                 self.writer.?.borrowMut().writeCodepoints(self.index, filled);

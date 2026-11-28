@@ -565,12 +565,12 @@ const RequestDriver = struct {
                 const status_key = try intern.intern("status");
                 const headers_key = try intern.intern("headers");
                 const body_key = try intern.intern("body");
-                const slots = [_]dict.Pair{
+                const pairs = [_]dict.Pair{
                     .{ .{ .symbol = .{ .name = status_key } }, .{ .int = @intCast(results.exchange.status) } },
                     .{ .{ .symbol = .{ .name = headers_key } }, results.headers },
                     .{ .{ .symbol = .{ .name = body_key } }, results.body },
                 };
-                const dictionary = try dict.Materializer.init(self.allocator, &slots, true);
+                const dictionary = try dict.Materializer.init(self.allocator, &pairs, true);
                 const moved = results.*;
                 self.state = .{ .finish_dictionary = .{
                     .results = moved,

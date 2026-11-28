@@ -837,7 +837,7 @@ const CountedCleave = struct {
 
     pub const ownership: heap.DriverOwnership = .fields;
     /// The state lives for one word's quotations and is small, so the fiber
-    /// stores it in a free application slot when one is available.
+    /// stores it in a free inline application storage area when one is available.
     pub const housed_application = true;
 };
 fn startCleave(

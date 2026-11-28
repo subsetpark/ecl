@@ -1,7 +1,7 @@
 //! Private storage for a file that is written as a stream. A stream publishes
 //! its file with the same confined primitives that a whole-file write uses.
 //! The stream's resource owns the root selection until the resource is joined.
-//! The stream does not hold a live-operation slot, so an open writer never
+//! The stream does not hold an admission permit, so an open writer never
 //! prevents another operation from being admitted.
 const std = @import("std");
 const fs = @import("filesystem_port.zig");

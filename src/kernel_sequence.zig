@@ -1121,41 +1121,41 @@ fn ScalarMembershipKernel(comptime haystack_kind: value.HeapKind) type {
 /// The distinct needles of a membership test, in an open-addressing table.
 /// Each needle is marked once the scan of the haystack finds it.
 const NeedleTable = struct {
-    const Slot = struct { key: equal.LeafMatchKey, found: bool };
-    slots: []Slot,
+    const Bucket = struct { key: equal.LeafMatchKey, found: bool };
+    buckets: []Bucket,
     unfound: usize = 0,
 
     fn init(allocator: std.mem.Allocator, needles: usize) error{OutOfMemory}!NeedleTable {
         const capacity = std.math.ceilPowerOfTwo(usize, @max(8, needles * 2)) catch return error.OutOfMemory;
-        const slots = try allocator.alloc(Slot, capacity);
-        for (slots) |*slot| slot.* = .{ .key = .{ .class = .empty, .bits = 0 }, .found = false };
-        return .{ .slots = slots };
+        const buckets = try allocator.alloc(Bucket, capacity);
+        for (buckets) |*bucket| bucket.* = .{ .key = .{ .class = .empty, .bits = 0 }, .found = false };
+        return .{ .buckets = buckets };
     }
 
     pub fn retire(self: *NeedleTable, _: *heap.ReleaseDomain, allocator: std.mem.Allocator) void {
-        allocator.free(self.slots);
+        allocator.free(self.buckets);
     }
 
-    /// Returns the slot that holds `key`, or the empty slot where `key`
+    /// Returns the bucket that holds `key`, or the empty bucket where `key`
     /// belongs.
-    fn find(self: *const NeedleTable, key: equal.LeafMatchKey) *Slot {
-        const mask = self.slots.len - 1;
+    fn find(self: *const NeedleTable, key: equal.LeafMatchKey) *Bucket {
+        const mask = self.buckets.len - 1;
         var index: usize = @intCast(key.hash() >> 32 & mask);
-        while (self.slots[index].key.class != .empty and !self.slots[index].key.eql(key)) index = (index + 1) & mask;
-        return &self.slots[index];
+        while (self.buckets[index].key.class != .empty and !self.buckets[index].key.eql(key)) index = (index + 1) & mask;
+        return &self.buckets[index];
     }
 
     fn insert(self: *NeedleTable, key: equal.LeafMatchKey) void {
-        const slot = self.find(key);
-        if (slot.key.class != .empty) return;
-        slot.key = key;
+        const bucket = self.find(key);
+        if (bucket.key.class != .empty) return;
+        bucket.key = key;
         self.unfound += 1;
     }
 
     fn mark(self: *NeedleTable, key: equal.LeafMatchKey) void {
-        const slot = self.find(key);
-        if (slot.key.class == .empty or slot.found) return;
-        slot.found = true;
+        const bucket = self.find(key);
+        if (bucket.key.class == .empty or bucket.found) return;
+        bucket.found = true;
         self.unfound -= 1;
     }
 };
@@ -1224,8 +1224,8 @@ fn LeafMembershipKernel(
                 .write => {
                     const out = output.writer.unpublishedRange(range.start, range.len());
                     if (!output.searching) return @memset(out, 0);
-                    for (out, needles[range.start..range.end]) |*slot, needle| {
-                        slot.* = @intFromBool(output.table.find(equal.LeafMatchKey.of(needle_kind, needle)).found);
+                    for (out, needles[range.start..range.end]) |*bucket, needle| {
+                        bucket.* = @intFromBool(output.table.find(equal.LeafMatchKey.of(needle_kind, needle)).found);
                     }
                 },
             }
@@ -1250,7 +1250,7 @@ fn LeafMembershipKernel(
         }
 
         pub fn finish(output: *Output) Value {
-            output.allocator.free(output.table.slots);
+            output.allocator.free(output.table.buckets);
             return output.writer.finish();
         }
     };
@@ -1296,7 +1296,7 @@ fn startTypedMembership(fiber: *Fiber, needle: *heap.OwnedValue, haystack: *heap
 
 const MembershipDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
-    /// The driver uses the fiber's inline driver slot, for the same reason as
+    /// The driver uses the fiber's inline driver storage, for the same reason as
     /// `kernel_dict`'s `HasDriver`: the walk is bounded work, but creating its
     /// driver need not allocate. The cursor's frame stack holds its first
     /// frame inline, so a walk that needs only one frame allocates nothing.
@@ -1979,7 +1979,7 @@ const RangeKernel = struct {
     pub const result: ?support.ResultShape = .{ .kind = .leaf_i64, .overwritable = &.{} };
 
     pub fn chunk(_: void, _: [0]Value, output: *Output, range: kernel_flat.Chunk, _: *Fiber) MachineError!void {
-        for (output.range(range.start, range.len()), range.start..) |*slot, index| slot.* = @intCast(index);
+        for (output.range(range.start, range.len()), range.start..) |*target, index| target.* = @intCast(index);
     }
 
     pub const finish = Output.finish;
@@ -2335,7 +2335,7 @@ const FlipDriver = struct {
                 defer for (readers[0..children.len]) |*reader| reader.release(releases);
                 for (from..from + count) |column| {
                     const line = out[column * rows + first ..][0..children.len];
-                    for (line, sources[0..children.len]) |*slot, source| slot.* = source[column];
+                    for (line, sources[0..children.len]) |*target, source| target.* = source[column];
                 }
             },
             .generic_spine, .dict, .task, .port, .address => unreachable,
@@ -2857,25 +2857,25 @@ fn WindowMatchKernel(comptime form: WindowMatchForm) type {
         pub fn chunk(width: usize, operands: [2]Value, output: *Output, range: kernel_flat.Chunk, _: *Fiber) MachineError!void {
             const source = operands[0].list;
             const constant = operands[1].list;
-            const slots = output.range(range.start, range.len());
+            const targets = output.range(range.start, range.len());
             switch (form) {
                 .typed => |kinds| {
                     const items = heap.leafElements(kinds[0], source);
                     const needle = heap.leafElements(kinds[1], constant);
-                    for (slots, range.start..) |*slot, start|
-                        slot.* = @intFromBool(equal.leafElementsMatch(kinds[0], kinds[1], items[start..][0..width], needle));
+                    for (targets, range.start..) |*target, start|
+                        target.* = @intFromBool(equal.leafElementsMatch(kinds[0], kinds[1], items[start..][0..width], needle));
                 },
                 .boxed_source => |kind| {
                     const items = heap.valuesConst(source);
                     const needle = heap.leafElements(kind, constant);
-                    for (slots, range.start..) |*slot, start|
-                        slot.* = @intFromBool(equal.valuesMatchLeafElements(kind, items[start..][0..width], needle));
+                    for (targets, range.start..) |*target, start|
+                        target.* = @intFromBool(equal.valuesMatchLeafElements(kind, items[start..][0..width], needle));
                 },
                 .boxed_constant => |kind| {
                     const items = heap.leafElements(kind, source);
                     const needle = heap.valuesConst(constant)[0..width];
-                    for (slots, range.start..) |*slot, start|
-                        slot.* = @intFromBool(equal.valuesMatchLeafElements(kind, needle, items[start..][0..width]));
+                    for (targets, range.start..) |*target, start|
+                        target.* = @intFromBool(equal.valuesMatchLeafElements(kind, needle, items[start..][0..width]));
                 },
             }
         }
@@ -3086,7 +3086,7 @@ fn copyWidened(comptime Out: type, out: []Out, items: anytype) void {
     // A result may move within its own source, and `@memcpy` does not allow
     // overlap.
     if (comptime std.meta.Elem(@TypeOf(items)) != Out) {
-        for (out, items) |*slot, item| slot.* = item;
+        for (out, items) |*target, item| target.* = item;
         return;
     }
     if (comptime @sizeOf(Out) == 1) if (copyShortBytes(std.mem.sliceAsBytes(out), std.mem.sliceAsBytes(items))) return;
@@ -3258,8 +3258,8 @@ fn CopyKernels(comptime kind: value.HeapKind, comptime other_kind: value.HeapKin
         ) MachineError!void {
             switch (shape) {
                 .contiguous => |contiguous| copyWidened(Out, out, source[contiguous.start + range.start ..][0..out.len]),
-                .reversed => |reversed| for (out, range.start..) |*slot, index| {
-                    slot.* = source[reversed.end - index - 1];
+                .reversed => |reversed| for (out, range.start..) |*target, index| {
+                    target.* = source[reversed.end - index - 1];
                 },
                 .cyclic => |cyclic| {
                     // First, one period is copied from the source. Then the
@@ -3299,7 +3299,7 @@ fn CopyKernels(comptime kind: value.HeapKind, comptime other_kind: value.HeapKin
                     while (at + 8 <= out.len) : (at += 8) {
                         inline for (0..8) |lane| out[at + lane] = source[@intCast(indices[at + lane])];
                     }
-                    for (out[at..], indices[at..]) |*slot, position| slot.* = source[@intCast(position)];
+                    for (out[at..], indices[at..]) |*target, position| target.* = source[@intCast(position)];
                 },
                 .cons => |cons| {
                     var from = range.start;
@@ -3426,12 +3426,12 @@ fn consSmallSpine(fiber: *Fiber, item: *heap.OwnedValue, collection: *heap.Owned
     const count: usize = @intCast(tail.list.length());
     if (count > small_spine_cons) return false;
     var builder = try heap.ListBuilder(.generic_spine).initCode(fiber.allocator, count + 1, count + 1, .none);
-    const slots = builder.items()[0 .. count + 1];
-    slots[0] = item.take();
-    for (slots[1..], 0..) |*slot, index| {
+    const filled = builder.items()[0 .. count + 1];
+    filled[0] = item.take();
+    for (filled[1..], 0..) |*target, index| {
         const element = list.atUnchecked(tail, index);
         heap.retainValue(element);
-        slot.* = element;
+        target.* = element;
     }
     const header = builder.finish();
     fiber.pushOwned(.{ .list = header }) catch |err| {

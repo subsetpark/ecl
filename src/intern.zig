@@ -275,11 +275,11 @@ pub const Table = struct {
     }
 
     pub fn deinit(self: *Table) void {
-        for (&self.entry_segments) |*slot| {
-            if (slot.load(.monotonic)) |segment| self.allocator.destroy(segment);
+        for (&self.entry_segments) |*pointer| {
+            if (pointer.load(.monotonic)) |segment| self.allocator.destroy(segment);
         }
-        for (&self.byte_segments) |*slot| {
-            if (slot.load(.monotonic)) |segment| {
+        for (&self.byte_segments) |*pointer| {
+            if (pointer.load(.monotonic)) |segment| {
                 self.allocator.free(segment.bytes);
                 self.allocator.destroy(segment);
             }

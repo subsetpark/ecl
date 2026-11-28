@@ -288,7 +288,7 @@ const QueueEntry = struct {
 };
 
 /// The admission state of one evaluation. A waiting evaluation holds its FIFO
-/// position, and a grant reserves one execution slot until the slice returns.
+/// position, and a grant reserves one admission permit until the slice returns.
 /// Every transition happens under the scheduler queue lock.
 const Admission = struct {
     owner: union(enum) { root, task: *TaskRecord },
@@ -512,7 +512,7 @@ const WaitSet = struct {
     policy: core.Wait = .registering,
     queue: QueueEntry,
     registrations: []WaitRegistration,
-    canonical: []CanonicalSlot,
+    canonical: []CanonicalEntry,
     wake_handles: usize = 0,
     external_registration: ?external.ReadinessRegistration = null,
     state: State,
@@ -549,7 +549,7 @@ const WaitSet = struct {
         complete,
     };
 
-    const CanonicalSlot = struct {
+    const CanonicalEntry = struct {
         cell: ?*TaskRecord = null,
         index: u32 = 0,
     };
@@ -572,7 +572,7 @@ const WaitSet = struct {
             break :capacity std.math.ceilPowerOfTwo(usize, @max(doubled, 2)) catch
                 return error.OutOfMemory;
         } else 0;
-        const canonical = try scheduler.allocator().alloc(CanonicalSlot, canonical_capacity);
+        const canonical = try scheduler.allocator().alloc(CanonicalEntry, canonical_capacity);
         errdefer scheduler.allocator().free(canonical);
         self.* = .{
             .allocator = scheduler.allocator(),
@@ -842,22 +842,22 @@ const WaitSet = struct {
                     cell,
                     self.canonical.len,
                 );
-                const slot = &self.canonical[finding.probe - 1];
-                if (slot.cell == null) {
-                    slot.* = .{ .cell = cell, .index = @intCast(finding.index) };
+                const entry = &self.canonical[finding.probe - 1];
+                if (entry.cell == null) {
+                    entry.* = .{ .cell = cell, .index = @intCast(finding.index) };
                     const registering = finding.*;
                     self.state = .{ .registering = .{
                         .request = registering.request,
                         .index = registering.index,
                     } };
-                } else if (slot.cell == cell) {
+                } else if (entry.cell == cell) {
                     const terminal = self.registerCell(
                         finding.index,
                         cell,
-                        slot.index,
+                        entry.index,
                         false,
                     );
-                    if (terminal) self.select(.{ .task = slot.index });
+                    if (terminal) self.select(.{ .task = entry.index });
                     finding.index += 1;
                     finding.probe = 0;
                 } else finding.probe = finding.probe % self.canonical.len + 1;
@@ -2089,7 +2089,7 @@ pub const WorkerScheduler = enum(usize) {
         guard: anytype,
     ) ExternalAttachError!bool {
         var members = incoming;
-        defer for (&members) |*slot| if (slot.*) |*member| member.deinit();
+        defer for (&members) |*maybe_member| if (maybe_member.*) |*member| member.deinit();
         var nodes: [16]?*ExternalNode = @splat(null);
         var published = false;
         defer if (!published) {
@@ -2098,7 +2098,7 @@ pub const WorkerScheduler = enum(usize) {
                 self.allocator().destroy(node);
             };
         };
-        for (&members, &nodes) |*slot, *entry| if (slot.*) |*member| {
+        for (&members, &nodes) |*maybe_member, *entry| if (maybe_member.*) |*member| {
             const node = try self.allocator().create(ExternalNode);
             node.* = .{ .allocator = self.allocator(), .scope = scope, .member = member.take(), .linked = false };
             entry.* = node;
@@ -2415,10 +2415,10 @@ pub const WorkerScheduler = enum(usize) {
         };
     }
 
-    /// Grants a slot to the head of the admission queue, if one is free. Each
+    /// Grants a permit to the head of the admission queue, if one is free. Each
     /// call issues at most one grant, and the grant happens before any new
     /// evaluation can take capacity. Waking the granted evaluation hands it
-    /// the reserved slot; it does not have to compete for one.
+    /// the reserved permit; it does not have to compete for one.
     fn grantAdmissionLocked(self: *const WorkerScheduler) void {
         const state_ = self.privateState();
         if (!core.decideGrant(self.admissionPoolLocked())) return;
@@ -2472,9 +2472,9 @@ pub const WorkerScheduler = enum(usize) {
         std.Io.Threaded.mutexLockUncancelable(&state_.queue_mutex);
         defer std.Io.Threaded.mutexUnlock(&state_.queue_mutex);
         // Cancellation bypasses ordinary admission, so an idle node holds no
-        // slot, and a waiting node never runs a slice that it would release.
+        // permit, and a waiting node never runs a slice that it would release.
         const decision = core.decideRelease(self.admissionPoolLocked(), node.coreState()) catch
-            @panic("a waiting evaluation released a slot it never held");
+            @panic("a waiting evaluation released a permit it never held");
         node.state = .idle;
         state_.admitted = decision.admitted;
         self.grantAdmissionLocked();
@@ -3414,7 +3414,7 @@ test "native: external publication batches preserve ownership on rejection and a
                 self.published = true;
             }
             fn detach(self: *@This()) void {
-                for (&self.tokens) |*slot| if (slot.*) |*token| token.detach();
+                for (&self.tokens) |*maybe_token| if (maybe_token.*) |*token| token.detach();
             }
         };
         fn incoming(members: *[3]Member) [16]?external.ScopeMember {
@@ -3652,7 +3652,7 @@ test "native: scope cancellation observes an entire external publication batch" 
             closer.join();
         }
         var incoming: [16]?external.ScopeMember = @splat(null);
-        for (&incoming, &publication.members) |*slot, *member| slot.* = external.scopeMember(Publication.Member, member);
+        for (&incoming, &publication.members) |*target, *member| target.* = external.scopeMember(Publication.Member, member);
         try std.testing.expect(try runtime.worker().publishExternalBatch(&scope, incoming, &publication));
     }
     try std.testing.expect(!publication.partial.load(.acquire));

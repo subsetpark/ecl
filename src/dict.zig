@@ -47,7 +47,7 @@ pub const Materializer = struct {
         },
         duplicate_index: struct {
             index: usize,
-            slot: usize,
+            bucket: usize,
             cursor: ?equal.MatchCursor = null,
         },
         keys: list.ValueMaterializer,
@@ -232,7 +232,7 @@ pub const Materializer = struct {
                         if (self.table) |table| {
                             self.state = .{ .duplicate_index = .{
                                 .index = state.index,
-                                .slot = @intCast(computed & (table.len - 1)),
+                                .bucket = @intCast(computed & (table.len - 1)),
                             } };
                         } else if (self.check_duplicates and state.index != 0) {
                             self.state = .{ .duplicate_linear = .{ .index = state.index } };
@@ -269,16 +269,16 @@ pub const Materializer = struct {
             .duplicate_index => |*state| {
                 const table = self.table.?;
                 while (true) {
-                    const encoded = table[state.slot];
+                    const encoded = table[state.bucket];
                     if (encoded == empty_index) {
-                        table[state.slot] = @intCast(state.index + 1);
+                        table[state.bucket] = @intCast(state.index + 1);
                         self.state = .{ .hash = .{ .index = state.index + 1 } };
                         break;
                     }
                     const candidate = encoded - 1;
                     if (!self.check_duplicates or self.hashes[candidate] != self.hashes[state.index]) {
                         if (!work.spend()) return .pending;
-                        state.slot = (state.slot + 1) & (table.len - 1);
+                        state.bucket = (state.bucket + 1) & (table.len - 1);
                         continue;
                     }
                     if (state.cursor == null) state.cursor = try .init(
@@ -292,7 +292,7 @@ pub const Materializer = struct {
                             state.cursor.?.deinit();
                             state.cursor = null;
                             if (matches) return .duplicate_key;
-                            state.slot = (state.slot + 1) & (table.len - 1);
+                            state.bucket = (state.bucket + 1) & (table.len - 1);
                         },
                     }
                 }
@@ -364,8 +364,8 @@ pub const FindCursor = struct {
     hash_cursor: ?equal.HashCursor = null,
     match_cursor: ?equal.MatchCursor = null,
     candidate: usize = 0,
-    slot: ?usize = null,
-    slots_checked: usize = 0,
+    bucket: ?usize = null,
+    buckets_checked: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, dictionary: Value, key: Value) error{NotADict}!FindCursor {
         return initHeader(allocator, try dictHeader(dictionary), key);
@@ -400,9 +400,9 @@ pub const FindCursor = struct {
         const count: usize = @intCast(self.header.length());
         const table = heap.dictStorageConst(self.header).index();
         if (table == null) return self.advanceLinear(count, work);
-        if (self.slot == null) self.slot = @intCast(self.key_hash.? & (table.?.len - 1));
-        while (self.slots_checked != table.?.len) {
-            const encoded = table.?[self.slot.?];
+        if (self.bucket == null) self.bucket = @intCast(self.key_hash.? & (table.?.len - 1));
+        while (self.buckets_checked != table.?.len) {
+            const encoded = table.?[self.bucket.?];
             if (encoded == empty_index) return self.notFound(count);
             self.candidate = encoded - 1;
             if (self.match_cursor == null and !work.spend()) return .pending;
@@ -410,8 +410,8 @@ pub const FindCursor = struct {
                 const matches = try self.matchCandidate(work) orelse return .pending;
                 if (matches) return .{ .complete = valueAt(self.header, self.candidate) };
             }
-            self.slot = (self.slot.? + 1) & (table.?.len - 1);
-            self.slots_checked += 1;
+            self.bucket = (self.bucket.? + 1) & (table.?.len - 1);
+            self.buckets_checked += 1;
         }
         return self.notFound(count);
     }

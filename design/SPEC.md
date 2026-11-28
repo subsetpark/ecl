@@ -1157,7 +1157,7 @@ omitted module effect means there is no such check.
 
 The token `...` stands for a variable row: zero or more values whose count
 the effect does not fix. Each portion of an effect may hold one `...`, at any
-position among its named slots: 
+position among its named elements: 
 
 ```ecl
 (result on-ok on-err -- ...) (body) `case def
@@ -1173,9 +1173,9 @@ These can be combined with ordinary stack effect variables: for instance, `(
 ... x --- )` denotes that the word expects at least one value on the stack, but
 may consume more below it.
 
-#### Quotation slots
+#### Quotation elements
 
-An annotation slot is a word or a nested effect. A nested effect describes the
+An annotation element is a word or a nested effect. A nested effect describes the
 quotation that occupies that position, including an optional label as the
 first element:
 

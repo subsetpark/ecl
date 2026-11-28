@@ -240,7 +240,7 @@ documents use that term instead, and it is not listed here.
 - **Resolution plan**: The record that a finite-iteration combinator keeps
   for the word positions of its quotation. For each position it holds the
   idiom match for the current publication (`resolution_plan.zig`).
-- **Inline driver slot**: Fixed storage inside a fiber in which a
+- **Inline driver storage**: Fixed storage inside a fiber in which a
   short-lived work driver can be built instead of being allocated.
   Correctness never depends on the storage being free.
 - **Leaf**: A list stored as one flat, typed array of unboxed elements
@@ -510,11 +510,11 @@ includes failed construction before resource publication.
 
 Admission is a FIFO counting semaphore that waits rather than fails. When the
 limit is reached, a path operation joins the queue and holds no lease while it
-waits. A released slot passes directly to the oldest queued request, so a new
+waits. A released admission permit passes directly to the oldest queued request, so a new
 request never moves ahead of the queue. Only host work that runs to completion
-without waiting on another operation holds a slot. Open writers, cursors, and
-stages hold none, and a lock acquisition gives its slot back before it polls
-for contention. Therefore no slot holder can wait on a queued request, and the
+without waiting on another operation holds a permit. Open writers, cursors, and
+stages hold none, and a lock acquisition gives its permit back before it polls
+for contention. Therefore no permit holder can wait on a queued request, and the
 queue cannot deadlock. A queued request is its own readiness source, and the
 scheduler ends that registration before the request resumes or retires.
 
@@ -1756,7 +1756,7 @@ A driver replacement prepares its successor, with independent ownership of its
 inputs, before it retires the installed continuation. Installation therefore
 cannot fail. The driver's declared storage policy selects the retirement path
 at compile time. Only a driver that can be stored inline and is owned through
-a field can release an inline slot. A self-owned driver with a stable address
+a field can release the inline driver storage. A self-owned driver with a stable address
 retires its complete allocated state.
 
 ### Boundedness includes retirement
@@ -2132,7 +2132,7 @@ input whose size its caller bounds.
 
 A driver distinguishes progress from waiting. An unfinished step keeps the
 turn while the budget lasts. A driver that must wait for another fiber, for
-the host, or for its turn at a slot ends the turn. A bounded host I/O
+the host, or for its turn at an admission permit ends the turn. A bounded host I/O
 transfer explicitly ends the turn even without parking, because compute
 progress and a host yield are distinct driver results. A cursor of many small
 steps therefore costs one turn rather than one turn per step, and a wait never
@@ -2383,13 +2383,13 @@ failure before group attachment still closes and joins the private backend.
 
 An accept exchange occupies its FIFO lane through cancellation acknowledgement
 and controller return. Address operations progress on a separate lane. The
-acceptor consumes the kernel backlog only for an outstanding slot with
-connection capacity available. Prepared slot storage is allocated outside the
-listener lock; linking and admission under the lock do not allocate. A slot's
-exhaustive state owns candidate storage through waiting, failure, or closure,
-an accepted socket and its reservation, or no payload after consumption. Slot
+acceptor consumes the kernel backlog only for an outstanding accept permit
+with connection capacity available. Prepared permit storage is allocated
+outside the listener lock; linking and admission under the lock do not
+allocate. A permit's exhaustive state owns candidate storage through waiting, failure, or closure,
+an accepted socket and its reservation, or no payload after consumption. Permit
 removal moves that payload out under the lock and reclaims it after unlocking. A waiting
-slot consumes no connection capacity. Failed and cancelled handoffs dispose
+permit consumes no connection capacity. Failed and cancelled handoffs dispose
 of their own payload exactly once.
 
 An accepted socket holds its close authority, its quota reservation, and its
@@ -2621,7 +2621,7 @@ completeness and effect syntax are compile-time requirements, both for a
 builtin module's own documentation and for each of its words. Validated
 static descriptors pass those declarations to a shared runtime installation
 path, which keeps the declaration order and the same contract for ownership
-and failure cleanup. One slot grammar validates every effect: the compile-time
+and failure cleanup. One effect-element grammar validates every effect: the compile-time
 check of builtin effect text and the runtime check of definition annotations
 and native descriptors apply the same rules at each level. A nested quotation
 effect is a single element of its enclosing effect, so the index of the
@@ -3287,7 +3287,7 @@ Structured native message grants belong to the registered instance. Factory and
 operation capabilities retain the issuer's immutable validation limits, and native
 builders derive the same grant from their resource owner. Message footprint and
 construction stack capacity are separate bounds: copying a large validated
-aggregate occupies one stack slot. Byte-list materialization owns a bounded
+aggregate occupies one stack position. Byte-list materialization owns a bounded
 copy and advances incrementally. Chunked symbol construction owns an exactly
 sized staging buffer until complete UTF-8 validation and interning settle;
 partial input never borrows native memory across callbacks. Every construction

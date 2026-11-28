@@ -76,8 +76,8 @@ pub const FilesystemOwner = struct {
     limits: Limits,
     /// Guards `live` and the admission queue.
     mutex: std.Io.Mutex = .init,
-    /// The number of live-operation slots that admitted operations hold,
-    /// including slots handed to a queued operation that has not yet resumed.
+    /// The number of admission permits that admitted operations hold,
+    /// including permits handed to a queued operation that has not yet resumed.
     live: usize = 0,
     queue_first: ?*Admission = null,
     queue_last: ?*Admission = null,
@@ -162,8 +162,8 @@ pub const FilesystemOwner = struct {
         return @ptrCast(self);
     }
 
-    /// Admits `request` or queues it. A new request takes a free slot only when
-    /// no request is queued, so a new request can never take a slot ahead of a
+    /// Admits `request` or queues it. A new request takes a free permit only when
+    /// no request is queued, so a new request can never take a permit ahead of a
     /// request that is already waiting.
     fn admitLocked(self: *FilesystemOwner, request: *Admission) void {
         if (self.queue_first == null and self.live < self.limits.max_live_operations) {
@@ -185,11 +185,11 @@ pub const FilesystemOwner = struct {
         request.next = null;
     }
 
-    /// Releases one slot. When a request is queued, the slot passes directly
+    /// Releases one permit. When a request is queued, the permit passes directly
     /// to the oldest queued request and never becomes free. The wake runs under
     /// the lock, as it does in `external.WaitList`, because delivering a wake
     /// never cancels a registration inline.
-    fn releaseSlotLocked(self: *FilesystemOwner) void {
+    fn releasePermitLocked(self: *FilesystemOwner) void {
         const head = self.queue_first orelse {
             std.debug.assert(self.live != 0);
             self.live -= 1;
@@ -321,9 +321,9 @@ pub fn hostIo(access_value: *external.FilesystemAccess) std.Io {
 }
 
 /// One operation's place in the Session's live-operation limit. Requests past
-/// the limit wait in arrival order, and a released slot passes directly to the
+/// the limit wait in arrival order, and a released permit passes directly to the
 /// oldest waiter. Only host work that runs to completion without waiting on
-/// another operation holds a slot, so a holder never waits on a waiter and the
+/// another operation holds a permit, so a holder never waits on a waiter and the
 /// queue cannot deadlock.
 ///
 /// The queue links into this value, so it must stay at one address from its
@@ -359,9 +359,9 @@ pub const Admission = struct {
         };
     }
 
-    /// Leaves the queue, or passes the held slot on. Calling it more than once
+    /// Leaves the queue, or passes the held permit on. Calling it more than once
     /// is safe. Every holder calls it during final cleanup, and may call it
-    /// earlier when it no longer needs the slot.
+    /// earlier when it no longer needs the permit.
     pub fn release(self: *Admission) void {
         const owner = self.owner orelse return;
         std.Io.Threaded.mutexLockUncancelable(&owner.mutex);
@@ -370,7 +370,7 @@ pub const Admission = struct {
         switch (self.state) {
             .idle => {},
             .queued => owner.unlinkLocked(self),
-            .admitted => owner.releaseSlotLocked(),
+            .admitted => owner.releasePermitLocked(),
         }
         self.state = .idle;
     }

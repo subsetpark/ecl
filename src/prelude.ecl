@@ -255,7 +255,7 @@ def
     clauses last append
     dup (len pop) for
 
-    # Search the even key slots. Find's length-on-miss result selects the
+    # Search the even key positions. Find's length-on-miss result selects the
     # final else quotation when no key matched.
     clauses dup len 2 div range 2 * at
     subject find

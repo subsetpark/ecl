@@ -681,10 +681,10 @@ test "http server: concurrent requests under the worker pool are each answered e
     var requests: [8][]u8 = undefined;
     var started: usize = 0;
     defer for (requests[0..started]) |request| allocator.free(request);
-    for (&peers, 0..) |*slot, index| {
+    for (&peers, 0..) |*peer, index| {
         requests[index] = try std.fmt.allocPrint(allocator, "GET /n/{d} HTTP/1.1\r\nHost: h\r\n\r\n", .{index});
         started += 1;
-        slot.* = try Peer.start(port, .{ .send = requests[index] });
+        peer.* = try Peer.start(port, .{ .send = requests[index] });
     }
     for (peers, 0..) |peer, index| {
         const observed = peer.join();

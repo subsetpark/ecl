@@ -386,13 +386,13 @@ const Build = struct {
         marks.forms += 1;
         marks.last = form;
         const bytes = wordBytes(form) orelse return;
-        const slot = if (std.mem.eql(u8, bytes, ":"))
+        const marked = if (std.mem.eql(u8, bytes, ":"))
             &marks.colon
         else if (std.mem.eql(u8, bytes, "--"))
             &marks.separator
         else
             return;
-        if (slot.* != null) marks.repeated = true else slot.* = ordinal;
+        if (marked.* != null) marks.repeated = true else marked.* = ordinal;
     }
 
     /// Whether the pass is complete.
@@ -807,7 +807,7 @@ const AnnotationCursor = struct {
     separator: bool,
     colon: usize,
     stage: union(enum) {
-        slots: struct { part: usize = 0, ordinal: usize = 0, header: Chain = .{} },
+        elements: struct { part: usize = 0, ordinal: usize = 0, header: Chain = .{} },
         decode: struct { header: ?*const Doc, decoder: Decoder },
         normalize: struct { header: ?*const Doc, normalizer: doc_text.CodepointNormalizer },
         content: struct { header: ?*const Doc, content: ContentCursor },
@@ -838,30 +838,30 @@ const AnnotationCursor = struct {
         if (marks.separator) |separator| if (separator > colon) return null;
         if (marks.separator == null and colon != 0) return null;
         if (marks.forms != colon + 2 or marks.last.?.kind != .string) return null;
-        return .{ .form = form, .separator = marks.separator != null, .colon = colon, .stage = .{ .slots = .{} } };
+        return .{ .form = form, .separator = marks.separator != null, .colon = colon, .stage = .{ .elements = .{} } };
     }
 
     fn step(self: *AnnotationCursor, arena: std.mem.Allocator, docs: *DocBuilder, work: *poll.WorkBudget) Error!Result {
         const delimited = self.form.kind.delimited;
         switch (self.stage) {
-            .slots => |*slots| {
+            .elements => |*elements| {
                 const parts = delimited.contents.parts;
-                if (slots.ordinal <= self.colon) {
-                    const part = parts[slots.part];
-                    slots.part += 1;
+                if (elements.ordinal <= self.colon) {
+                    const part = parts[elements.part];
+                    elements.part += 1;
                     const item = switch (part) {
                         .trivia => return .pending,
                         .form => |item| item,
                     };
-                    const slot = try effectSlot(docs, item) orelse return .plain;
+                    const element = try effectElement(docs, item) orelse return .plain;
                     if (self.separator) {
-                        if (slots.header.len != 0) try slots.header.append(docs, try docs.softline());
-                        try slots.header.append(docs, slot);
+                        if (elements.header.len != 0) try elements.header.append(docs, try docs.softline());
+                        try elements.header.append(docs, element);
                     }
-                    slots.ordinal += 1;
+                    elements.ordinal += 1;
                     return .pending;
                 }
-                const header: ?*const Doc = if (self.separator) try docs.group(try slots.header.doc(docs)) else null;
+                const header: ?*const Doc = if (self.separator) try docs.group(try elements.header.doc(docs)) else null;
                 self.stage = .{ .decode = .{
                     .header = header,
                     .decoder = try .init(arena, delimited.marks.last.?.kind.string),
@@ -1662,7 +1662,7 @@ fn formatModuleRegistration(
 /// Returns the layout of one item of a stack effect, or null when the item is
 /// not valid in an effect. An item is a word or a nested effect. A nested
 /// effect is a quotation, so it keeps the layout of that quotation.
-fn effectSlot(docs: *DocBuilder, item: *Form) Error!?*const Doc {
+fn effectElement(docs: *DocBuilder, item: *Form) Error!?*const Doc {
     if (wordBytes(item)) |bytes| return try docs.text(bytes);
     return switch (item.kind) {
         .delimited => |delimited| if (std.mem.eql(u8, delimited.open, "(")) item.layout.? else null,

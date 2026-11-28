@@ -56,8 +56,8 @@ test "native: instance policies reject duplicate names and invalid limits" {
         &.{.{ .name = "instanceprobe", .port_limits = .{ .max_live_ports = 0 } }},
         &.{.{ .name = "instanceprobe", .port_limits = .{ .message_limits = .{ .nodes = 0 } } }},
         &.{.{ .name = "instanceprobe", .port_limits = .{ .message_limits = .{ .bytes = 0 } } }},
-        &.{.{ .name = "instanceprobe", .port_limits = .{ .builder_slots = 0 } }},
-        &.{.{ .name = "instanceprobe", .port_limits = .{ .builder_slots = 4097 } }},
+        &.{.{ .name = "instanceprobe", .port_limits = .{ .builder_stack_capacity = 0 } }},
+        &.{.{ .name = "instanceprobe", .port_limits = .{ .builder_stack_capacity = 4097 } }},
         &.{ .{ .name = "instanceprobe" }, .{ .name = "instanceprobe" } },
     };
     for (invalid) |configuration| try std.testing.expectError(error.InvalidHostConfig, session.Session.init(std.testing.allocator, &.{}, inputs.inputs(.{
@@ -2904,7 +2904,7 @@ test "native: instance message grants preserve default limits and bound construc
     defer ordinary.deinit();
     var granted = try session.Session.init(std.testing.allocator, &.{}, inputs.inputs(.{
         .ecl_path = native_fixture.directory,
-        .native_instances = &.{.{ .name = "instanceprobe", .port_limits = .{ .message_limits = .{ .nodes = 16384, .bytes = 131072 }, .builder_slots = 4 } }},
+        .native_instances = &.{.{ .name = "instanceprobe", .port_limits = .{ .message_limits = .{ .nodes = 16384, .bytes = 131072 }, .builder_stack_capacity = 4 } }},
     }), .cooperative, .evaluate);
     defer granted.deinit();
     try expectOk(&ordinary, "(instanceprobe.resource \"x\" 8192 take port.open) @attempt `err at `kind at `overflow match? {kind user msg \"default factory budget\"} assert " ++
@@ -2924,7 +2924,7 @@ test "native: bounded byte and symbol construction works through every SDK build
     var runtime = try session.Session.init(std.testing.allocator, &.{}, inputs.inputs(.{
         .clock = .{ .monotonic = .manual },
         .ecl_path = native_fixture.directory,
-        .native_instances = &.{.{ .name = "instanceprobe", .port_limits = .{ .max_live_ports = 1, .message_limits = .{ .nodes = 65550, .bytes = 525000 }, .builder_slots = 4 } }},
+        .native_instances = &.{.{ .name = "instanceprobe", .port_limits = .{ .max_live_ports = 1, .message_limits = .{ .nodes = 65550, .bytes = 525000 }, .builder_stack_capacity = 4 } }},
     }), .cooperative, .evaluate);
     defer runtime.deinit();
     try expectOk(&runtime,
@@ -3070,7 +3070,7 @@ test "native: instance work quanta preserve bounds across callback and construct
         const amount = quantum.count();
         var runtime = try session.Session.init(std.testing.allocator, &.{}, inputs.inputs(.{
             .ecl_path = native_fixture.directory,
-            .native_instances = &.{.{ .name = "instanceprobe", .port_limits = .{ .callback_quantum = quantum, .construction_quantum = quantum, .message_limits = .{ .nodes = 65550, .bytes = 525000 }, .builder_slots = 4 } }},
+            .native_instances = &.{.{ .name = "instanceprobe", .port_limits = .{ .callback_quantum = quantum, .construction_quantum = quantum, .message_limits = .{ .nodes = 65550, .bytes = 525000 }, .builder_stack_capacity = 4 } }},
         }), .cooperative, .evaluate);
         defer runtime.deinit();
         const source = try std.fmt.allocPrint(std.testing.allocator, "instanceprobe.packed-cooperative [] port.open `resource set " ++

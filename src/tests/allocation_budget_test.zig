@@ -2,7 +2,7 @@
 //!
 //! A behavioral test cannot detect whether a fast path in the interpreter is
 //! taken. When a fast path stops being taken, results stay correct, but the
-//! runtime starts allocating again. For example, a leaked inline slot for a
+//! runtime starts allocating again. For example, a leaked inline driver storage for a
 //! work driver, or a cursor built to fetch one element, can go unnoticed
 //! until a benchmark finds the cost. These budgets turn the absence of an
 //! allocation into an assertion.

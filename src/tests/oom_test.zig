@@ -2279,7 +2279,7 @@ test "oom: standard-library and host: native instance message budgets" {
             defer inputs.deinit();
             var runtime = try session.Session.init(locked.allocator(), &.{}, inputs.inputs(.{
                 .ecl_path = native_fixture.directory,
-                .native_instances = &.{.{ .name = "instanceprobe", .bytes = "A", .port_limits = .{ .message_limits = .{ .nodes = 32, .bytes = 256 }, .builder_slots = 4 } }},
+                .native_instances = &.{.{ .name = "instanceprobe", .bytes = "A", .port_limits = .{ .message_limits = .{ .nodes = 32, .bytes = 256 }, .builder_stack_capacity = 4 } }},
             }), .cooperative, .evaluate);
             defer runtime.deinit();
             const first = failing.alloc_index;

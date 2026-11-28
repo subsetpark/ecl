@@ -1589,9 +1589,9 @@ const DeclarationScan = struct {
     fn report(self: *DeclarationScan) !bool {
         var by_name: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
         for (self.declarations.items, 0..) |declaration, index| {
-            const slot = try by_name.getOrPut(self.arena, declaration.name);
-            if (!slot.found_existing) slot.value_ptr.* = .empty;
-            try slot.value_ptr.append(self.arena, @intCast(index));
+            const found = try by_name.getOrPut(self.arena, declaration.name);
+            if (!found.found_existing) found.value_ptr.* = .empty;
+            try found.value_ptr.append(self.arena, @intCast(index));
         }
         for (self.files.items, 0..) |file, file_index| {
             for (0..file.tree.tokens.len) |raw_token| {

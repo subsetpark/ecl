@@ -853,9 +853,9 @@ pub const Session = enum(usize) {
         // user had typed its full name once.
         const embedded = stdlib.names();
         var embedded_ids: [embedded.len]?u32 = @splat(null);
-        for (embedded, &embedded_ids) |name, *slot| {
+        for (embedded, &embedded_ids) |name, *maybe_id| {
             if (!std.mem.startsWith(u8, name, prefix)) continue;
-            slot.* = intern.intern(name) catch null;
+            maybe_id.* = intern.intern(name) catch null;
         }
         var namespaces = core.registry.namespaceCursor();
         defer namespaces.deinit();
@@ -866,13 +866,13 @@ pub const Session = enum(usize) {
                 const id = name;
                 // A standard-library name that is already registered is
                 // listed once, from the registry.
-                for (&embedded_ids) |*slot| {
-                    if (slot.* == id) slot.* = null;
+                for (&embedded_ids) |*maybe_id| {
+                    if (maybe_id.* == id) maybe_id.* = null;
                 }
                 if (std.mem.startsWith(u8, intern.get(id), prefix)) try found.append(id);
             },
         };
-        for (embedded_ids) |slot| if (slot) |id| try found.append(id);
+        for (embedded_ids) |maybe_id| if (maybe_id) |id| try found.append(id);
         return materializeCompletion(core.allocator(), &found, null);
     }
     /// Returns the terminal capability for the REPL editor. The editor never

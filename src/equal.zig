@@ -825,7 +825,7 @@ fn allocationFailureProbe(allocator: std.mem.Allocator) !void {
 // rehashing each key, which is correct only while a relinked key hashes and
 // compares identically. If that ever changes, this test fails, instead of
 // the sharing silently producing a dict whose hashes do not match its keys.
-test "identity: a word's slot changes neither equality nor hash" {
+test "identity: a word's link changes neither equality nor hash" {
     const written_at_session: Value = .{ .symbol = .{ .name = 7, .link = 0 } };
     const written_in_module: Value = .{ .symbol = .{ .name = 7, .link = 42 } };
     try std.testing.expectEqual(

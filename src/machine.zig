@@ -937,7 +937,7 @@ fn ApplicationAdapters(comptime Driver: type) type {
         }
 
         /// Tears down state that `houseApplication` placed. The fields are
-        /// released as usual, and then the slot is freed or the allocation
+        /// released as usual, and then the storage area is freed or the allocation
         /// is destroyed.
         fn deinitHoused(
             releases: *heap.ReleaseDomain,
@@ -953,13 +953,13 @@ fn ApplicationAdapters(comptime Driver: type) type {
 }
 
 /// Returns the storage for an application's state as `houseApplication`
-/// placed it: either in one of the fiber's application slots, or in an
-/// allocation when every slot is taken. The storage records which one it
+/// placed it: either in one of the fiber's inline application storage
+/// areas, or in an allocation when every area is taken. The storage records which one it
 /// is, so teardown needs no fiber.
 fn ApplicationHousing(comptime Driver: type) type {
     return struct {
-        /// The occupancy flag of the slot that holds this state, which is
-        /// cleared to free the slot. It is null when the state has its own
+        /// The occupancy flag of the area that holds this state, which is
+        /// cleared to free the area. It is null when the state has its own
         /// allocation.
         vacancy: ?*bool,
         driver: Driver,
@@ -968,24 +968,25 @@ fn ApplicationHousing(comptime Driver: type) type {
 
 /// Whether `Driver` may use the fiber's opt-in storage for application state.
 /// A driver declares `housed_application` to be constructed in a fiber's
-/// application slot instead of by the allocator, and it is then launched
-/// only through the handle that `houseApplication` returns. This function
-/// checks the declaration, so a driver that outgrows a slot or stops owning
+/// inline application storage area instead of by the allocator, and it is
+/// then launched only through the handle that `houseApplication` returns.
+/// This function checks the declaration, so a driver that outgrows an area
+/// or stops owning
 /// its fields fails the build.
 ///
-/// An application holds its slot for as long as its quotations run, and
-/// applications nest. Therefore a fiber has a few slots, and no application
-/// is promised one. Correctness never depends on a slot being free. Only
+/// An application holds its area for as long as its quotations run, and
+/// applications nest. Therefore a fiber has a few areas, and no application
+/// is promised one. Correctness never depends on an area being free. Only
 /// the number of allocations does.
 fn housedApplicationCapable(comptime Driver: type) bool {
     if (!@hasDecl(Driver, "housed_application")) return false;
     if (heap.validateDriverOwnership(Driver) != .fields)
         @compileError(@typeName(Driver) ++ " housed application storage requires field ownership");
     const Housing = ApplicationHousing(Driver);
-    if (@sizeOf(Housing) > Fiber.application_slot_len)
-        @compileError(std.fmt.comptimePrint("{s} ({d} bytes housed) exceeds the fiber application slot ({d} bytes)", .{ @typeName(Driver), @sizeOf(Housing), Fiber.application_slot_len }));
-    if (@alignOf(Housing) > Fiber.application_slot_align)
-        @compileError(@typeName(Driver) ++ " exceeds the fiber application slot alignment");
+    if (@sizeOf(Housing) > Fiber.application_storage_len)
+        @compileError(std.fmt.comptimePrint("{s} ({d} bytes housed) exceeds the fiber inline application storage ({d} bytes)", .{ @typeName(Driver), @sizeOf(Housing), Fiber.application_storage_len }));
+    if (@alignOf(Housing) > Fiber.application_storage_align)
+        @compileError(@typeName(Driver) ++ " exceeds the fiber inline application storage alignment");
     return true;
 }
 
@@ -1372,10 +1373,10 @@ fn WorkDriverAdapters(comptime Driver: type) type {
             heap.destroyDriver(releases, allocator, driver);
         }
 
-        /// Tears down a driver stored in the fiber's inline slot. The fields
-        /// are released as usual, without the destroy, because that storage
-        /// was never allocated. The caller, which has the fiber, is
-        /// responsible for releasing the slot. `clearWorkDriver` frees it,
+        /// Tears down a driver stored in the fiber's inline driver storage.
+        /// The fields are released as usual, without the destroy, because that
+        /// storage was never allocated. The caller, which has the fiber, is
+        /// responsible for releasing the storage. `clearWorkDriver` frees it,
         /// and fiber teardown does not, because it invalidates the fiber
         /// immediately afterward.
         fn deinitInline(
@@ -1391,19 +1392,20 @@ fn WorkDriverAdapters(comptime Driver: type) type {
 
 /// Whether `Driver` may use the fiber's opt-in inline driver storage. A
 /// driver declares `inline_driver` to be constructed in the fiber's inline
-/// slot instead of by the allocator. This function checks the declaration
-/// rather than assuming it, so a driver that outgrows the slot or stops
+/// driver storage instead of by the allocator. This function checks the
+/// declaration rather than assuming it, so a driver that outgrows the
+/// storage or stops
 /// owning its fields fails the build instead of silently falling back to an
 /// allocation.
 ///
 /// The compiler cannot check the one rule that decides whether the
 /// declaration helps: **declare it on short-lived drivers, never on
-/// long-lived ones.** Each fiber has a single inline slot, and the driver
+/// long-lived ones.** Each fiber has one inline driver storage, and the driver
 /// that holds it keeps it until the driver is retired. A driver that spans
-/// an iteration would therefore hold the slot for the whole iteration, and
+/// an iteration would therefore hold the storage for the whole iteration, and
 /// every driver started inside the iteration would use the allocator. That
 /// is worse than not declaring it at all, and it is invisible, because the
-/// declaration still compiles, the slot is still used, and the allocations
+/// declaration still compiles, the storage is still used, and the allocations
 /// move rather than disappear. For example, a combinator's own iteration
 /// driver should not declare it, and the leaf drivers that the combinator
 /// starts for each element should.
@@ -1411,9 +1413,9 @@ fn inlineDriverCapable(comptime Driver: type) bool {
     if (!@hasDecl(Driver, "inline_driver")) return false;
     if (heap.validateDriverOwnership(Driver) != .fields)
         @compileError(@typeName(Driver) ++ " inline driver storage requires field ownership");
-    if (@sizeOf(Driver) > Fiber.driver_slot_len)
-        @compileError(std.fmt.comptimePrint("{s} ({d} bytes) exceeds the fiber inline driver slot ({d} bytes)", .{ @typeName(Driver), @sizeOf(Driver), Fiber.driver_slot_len }));
-    if (@alignOf(Driver) > Fiber.driver_slot_align)
+    if (@sizeOf(Driver) > Fiber.driver_storage_len)
+        @compileError(std.fmt.comptimePrint("{s} ({d} bytes) exceeds the fiber inline driver storage ({d} bytes)", .{ @typeName(Driver), @sizeOf(Driver), Fiber.driver_storage_len }));
+    if (@alignOf(Driver) > Fiber.driver_storage_align)
         @compileError(@typeName(Driver) ++ " exceeds the fiber inline driver alignment");
     return true;
 }
@@ -1614,14 +1616,14 @@ pub const Fiber = struct {
     /// `installDriver` accepts a driver only in the `idle` or `yielded`
     /// state, so a second live driver is not representable. However, a
     /// driver that has detached but not yet destroyed itself can still hold
-    /// the slot when the next driver starts, and the next driver then uses
-    /// the allocator. Correctness never depends on the slot being free. Only
+    /// the storage when the next driver starts, and the next driver then uses
+    /// the allocator. Correctness never depends on the storage being free. Only
     /// the number of allocations does.
-    driver_slot: [driver_slot_len]u8 align(driver_slot_align),
-    driver_slot_busy: bool = false,
+    driver_storage: [driver_storage_len]u8 align(driver_storage_align),
+    driver_storage_busy: bool = false,
     /// Storage for the state of applications that opt in. See
     /// `housedApplicationCapable`.
-    application_slots: [application_slot_count]ApplicationSlot,
+    application_storage: [application_storage_count]ApplicationStorage,
     /// The locals. The declared values are stored here for the length of
     /// the quotation body that introduced them, and never on the operand
     /// stack. Therefore a body's declared stack effect describes its operands
@@ -1652,15 +1654,15 @@ pub const Fiber = struct {
             .role = role,
             .root_entry = root_entry,
             .entry_base = stack.items.len,
-            // SAFETY: this field supplies storage only. `driver_slot_busy` is the
+            // SAFETY: this field supplies storage only. `driver_storage_busy` is the
             // only field that records whether a driver is stored here, and every
-            // read of the slot goes through `acquireInlineDriver`, which writes the
+            // read of the storage goes through `acquireInlineDriver`, which writes the
             // whole driver before the pointer escapes.
-            .driver_slot = undefined,
-            // SAFETY: this field supplies storage only. A slot's `busy` flag is
+            .driver_storage = undefined,
+            // SAFETY: this field supplies storage only. An area's `busy` flag is
             // the only field that records whether state is stored there, and
             // `houseApplication` writes the whole state before the pointer escapes.
-            .application_slots = @splat(.{ .bytes = undefined }),
+            .application_storage = @splat(.{ .bytes = undefined }),
         };
     }
 
@@ -1991,36 +1993,36 @@ pub const Fiber = struct {
         return false;
     }
 
-    /// The size of the inline driver slot. It fits the largest driver that
+    /// The size of the inline driver storage. It fits the largest driver that
     /// opts in, which is a numeric reduction, and `inlineDriverCapable` checks
     /// it.
-    const driver_slot_len = 648;
-    const driver_slot_align = 16;
+    const driver_storage_len = 648;
+    const driver_storage_align = 16;
 
-    /// The size of each application slot. It fits the application states that
-    /// opt in, and `housedApplicationCapable` checks it.
-    const application_slot_len = 224;
-    const application_slot_align = 8;
-    const application_slot_count = 4;
-    const ApplicationSlot = struct {
+    /// The size of each inline application storage area. It fits the
+    /// application states that opt in, and `housedApplicationCapable` checks it.
+    const application_storage_len = 224;
+    const application_storage_align = 8;
+    const application_storage_count = 4;
+    const ApplicationStorage = struct {
         busy: bool = false,
-        bytes: [application_slot_len]u8 align(application_slot_align),
+        bytes: [application_storage_len]u8 align(application_storage_align),
     };
 
     /// Stores `initial` for the length of its application, either in a free
-    /// application slot or, when none is free, in an allocation. This
-    /// function takes ownership of `initial`, so a failed allocation retires
+    /// inline application storage area or, when none is free, in an
+    /// allocation. This function takes ownership of `initial`, so a failed allocation retires
     /// the state.
     pub fn houseApplication(self: *Fiber, initial: anytype) error{OutOfMemory}!*HousedApplication(@TypeOf(initial)) {
         const Driver = @TypeOf(initial);
         if (comptime !housedApplicationCapable(Driver))
             @compileError(@typeName(Driver) ++ " does not declare housed_application");
         const Housing = ApplicationHousing(Driver);
-        for (&self.application_slots) |*slot| {
-            if (slot.busy) continue;
-            slot.busy = true;
-            const housing: *Housing = @ptrCast(@alignCast(&slot.bytes));
-            housing.* = .{ .vacancy = &slot.busy, .driver = initial };
+        for (&self.application_storage) |*storage| {
+            if (storage.busy) continue;
+            storage.busy = true;
+            const housing: *Housing = @ptrCast(@alignCast(&storage.bytes));
+            housing.* = .{ .vacancy = &storage.busy, .driver = initial };
             return @ptrCast(housing);
         }
         var pending = initial;
@@ -2033,18 +2035,18 @@ pub const Fiber = struct {
     }
 
     fn acquireInlineDriver(self: *Fiber, comptime Driver: type) ?*Driver {
-        if (self.driver_slot_busy) return null;
-        self.driver_slot_busy = true;
-        return @ptrCast(@alignCast(&self.driver_slot));
+        if (self.driver_storage_busy) return null;
+        self.driver_storage_busy = true;
+        return @ptrCast(@alignCast(&self.driver_storage));
     }
 
     fn ownsInlineDriver(self: *const Fiber, driver: *const anyopaque) bool {
-        return @intFromPtr(driver) == @intFromPtr(&self.driver_slot);
+        return @intFromPtr(driver) == @intFromPtr(&self.driver_storage);
     }
 
     fn releaseInlineDriver(self: *Fiber) void {
-        std.debug.assert(self.driver_slot_busy);
-        self.driver_slot_busy = false;
+        std.debug.assert(self.driver_storage_busy);
+        self.driver_storage_busy = false;
     }
 
     pub fn deinit(self: *Fiber) void {
@@ -2313,9 +2315,9 @@ pub const Fiber = struct {
         }
         var pending = initial;
         if (comptime inlineDriverCapable(Driver)) {
-            if (self.acquireInlineDriver(Driver)) |slot| {
-                slot.* = pending;
-                self.installDriver(slot);
+            if (self.acquireInlineDriver(Driver)) |storage| {
+                storage.* = pending;
+                self.installDriver(storage);
                 return;
             }
         }
@@ -2363,9 +2365,9 @@ pub const Fiber = struct {
         }
     }
 
-    /// Destroys a driver that may be stored in the fiber's inline slot. A
-    /// driver that opts into inline storage must retire itself through this
-    /// function rather than `heap.destroyDriver`, which would pass the slot's
+    /// Destroys a driver that may be stored in the fiber's inline driver
+    /// storage. A driver that opts into inline storage must retire itself through this
+    /// function rather than `heap.destroyDriver`, which would pass the storage's
     /// memory to the allocator.
     fn finishDriver(self: *Fiber, driver: anytype) void {
         const Driver = @typeInfo(@TypeOf(driver)).pointer.child;
@@ -2407,7 +2409,7 @@ pub const Fiber = struct {
 
     /// Detaches the installed continuation and destroys it. Every driver that
     /// has finished its own work ends this way. Because every driver goes
-    /// through this one function, the inline slot's storage never reaches the
+    /// through this one function, the inline driver storage never reaches the
     /// allocator.
     pub fn retireDriver(self: *Fiber, driver: anytype) void {
         self.detachWorkDriver(driver);
@@ -3283,12 +3285,12 @@ pub const Fiber = struct {
         // The frame is built in place, as `pushCurrent` builds an evaluation,
         // because a frame assembled separately would be copied whole into the
         // array.
-        const frame_slot = self.frames.addOne(self.allocator) catch {
+        const new_frame = self.frames.addOne(self.allocator) catch {
             activation.release(self.releases);
             application.discard(self.releases, self.allocator);
             return error.OutOfMemory;
         };
-        frame_slot.* = .{ .application = .{
+        new_frame.* = .{ .application = .{
             .driver = application.driver,
             .mode = switch (launch) {
                 .in_place => .{ .in_place = base },
@@ -4253,9 +4255,9 @@ fn clearWorkDriver(fiber: *Fiber) void {
     const inline_storage = fiber.ownsInlineDriver(driver.context);
     driver.deinit(fiber.releases, fiber.allocator);
     // A driver that finishes by returning a result is torn down here rather
-    // than retiring itself, so this is the other place where the inline slot
-    // is freed. Without this, an inline driver that completed this way would
-    // hold the slot for the rest of the fiber's life, and every later driver
+    // than retiring itself, so this is the other place where the inline
+    // driver storage is freed. Without this, an inline driver that completed this way would
+    // hold the storage for the rest of the fiber's life, and every later driver
     // would allocate.
     if (inline_storage) fiber.releaseInlineDriver();
 }
@@ -4417,7 +4419,7 @@ const LookupDispatchDriver = struct {
     lookup: heap.Owned(ExplicitLookup),
 
     /// The driver is started once per explicitly looked-up word, so it uses
-    /// the inline slot.
+    /// the inline driver storage.
     pub const inline_driver = true;
     pub const ownership: heap.DriverOwnership = .fields;
 

@@ -12,7 +12,7 @@ const intern = @import("intern.zig");
 const poll = @import("poll.zig");
 
 pub const Error = error{ OutOfMemory, InvalidState, InvalidValue, Overflow, DuplicateKey, Cancelled };
-pub const Limits = struct { message: message.Limits = .{}, stack_slots: usize = 4096, work_quantum: @import("port-declarations").WorkQuantum = .q64 };
+pub const Limits = struct { message: message.Limits = .{}, stack_capacity: usize = 4096, work_quantum: @import("port-declarations").WorkQuantum = .q64 };
 pub const max_byte_chunk = 64 * 1024;
 pub const max_symbol_chunk = 256;
 const Dictionary = struct {
@@ -61,7 +61,7 @@ const State = struct {
         self.footprint.bytes += footprint.bytes;
         self.footprint.capabilities += footprint.capabilities;
     }
-    fn requireSlot(self: *State) Error!void {
+    fn requireStackRoom(self: *State) Error!void {
         if (self.depth == self.stack.capacity()) return error.Overflow;
     }
     fn pushOwned(self: *State, item: Value) void {
@@ -221,7 +221,7 @@ pub const Builder = opaque {
     fn createWithCancellation(host: *const heap.HostCleanup, cancellation: @FieldType(State, "cancellation"), grant: Limits) error{OutOfMemory}!*Builder {
         const state_value = try host.allocator().create(State);
         errdefer host.allocator().destroy(state_value);
-        const stack = try heap.OwnedValueBuffer.init(heap.hostDomain(host), grant.stack_slots);
+        const stack = try heap.OwnedValueBuffer.init(heap.hostDomain(host), grant.stack_capacity);
         state_value.* = .{ .host = host, .cancellation = cancellation, .stack = stack, .limits = grant };
         return capability(state_value);
     }
@@ -235,7 +235,7 @@ pub const Builder = opaque {
     /// no pointer to caller storage.
     pub fn int(self: *Builder, item: i64) Error!void {
         try self.state().requireIdle();
-        try self.state().requireSlot();
+        try self.state().requireStackRoom();
         try self.state().charge(.{ .nodes = 1, .bytes = 8 });
         self.state().pushOwned(.{ .int = item });
     }
@@ -245,13 +245,13 @@ pub const Builder = opaque {
     pub fn float(self: *Builder, item: f64) Error!void {
         if (std.math.isNan(item)) return error.InvalidValue;
         try self.state().requireIdle();
-        try self.state().requireSlot();
+        try self.state().requireStackRoom();
         try self.state().charge(.{ .nodes = 1, .bytes = 8 });
         self.state().pushOwned(.{ .float = item });
     }
     pub fn char(self: *Builder, item: u64) Error!void {
         try self.state().requireIdle();
-        try self.state().requireSlot();
+        try self.state().requireStackRoom();
         const codepoint = values.unicodeScalar(item) orelse return error.InvalidValue;
         try self.state().charge(.{ .nodes = 1, .bytes = std.unicode.utf8CodepointSequenceLength(codepoint) catch return error.InvalidValue });
         self.state().pushOwned(.{ .char = codepoint });
@@ -264,7 +264,7 @@ pub const Builder = opaque {
     }
     fn beginSymbol(self: *Builder, bytes: []const u8) Error!void {
         try self.state().requireIdle();
-        try self.state().requireSlot();
+        try self.state().requireStackRoom();
         try self.state().charge(.{ .nodes = 1, .bytes = bytes.len });
         self.state().phase = .{ .symbol = .{ .bytes = bytes } };
     }
@@ -278,7 +278,7 @@ pub const Builder = opaque {
     fn beginBytes(self: *Builder, source: []const u8) Error!void {
         const owned = self.state();
         try owned.requireIdle();
-        try owned.requireSlot();
+        try owned.requireStackRoom();
         if (source.len > max_byte_chunk) return error.Overflow;
         try owned.charge(.{ .nodes = source.len + 1, .bytes = source.len * 8 });
         const copied = try owned.host.allocator().dupe(u8, source);
@@ -292,7 +292,7 @@ pub const Builder = opaque {
     pub fn beginSymbolChunks(self: *Builder, byte_count: usize) Error!void {
         const owned = self.state();
         try owned.requireIdle();
-        try owned.requireSlot();
+        try owned.requireStackRoom();
         try owned.charge(.{ .nodes = 1, .bytes = byte_count });
         const buffer = try owned.host.allocator().alloc(u8, byte_count);
         owned.phase = .{ .symbol_staging = .{ .bytes = buffer } };
@@ -328,7 +328,7 @@ pub const Builder = opaque {
     fn beginCopy(self: *Builder, input: Value) Error!void {
         const owned = self.state();
         try owned.requireIdle();
-        try owned.requireSlot();
+        try owned.requireStackRoom();
         const validating = try message.Message.create(owned.host.allocator(), input, owned.limits.message);
         owned.phase = .{ .validating = .{ .message = validating, .purpose = .append } };
     }
@@ -342,7 +342,7 @@ pub const Builder = opaque {
         const owned = self.state();
         try owned.requireIdle();
         if (count > owned.depth) return error.InvalidState;
-        if (count == 0) try owned.requireSlot();
+        if (count == 0) try owned.requireStackRoom();
         try owned.charge(.{ .nodes = 1 });
         const start = owned.depth - count;
         owned.phase = .{ .list = .{ .start = start, .materializer = .init(owned.host.allocator(), owned.stack.values()[start..owned.depth]) } };
@@ -358,7 +358,7 @@ pub const Builder = opaque {
         const owned = self.state();
         try owned.requireIdle();
         if (count > owned.depth / 2) return error.InvalidState;
-        if (count == 0) try owned.requireSlot();
+        if (count == 0) try owned.requireStackRoom();
         try owned.charge(.{ .nodes = 1 });
         const buffers = allocation: {
             const keys = try owned.host.allocator().alloc(Value, count);

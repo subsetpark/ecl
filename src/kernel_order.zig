@@ -340,10 +340,10 @@ fn GradeKernel(comptime kind: value.HeapKind) type {
                     const pairs = output.sorted()[range.start..range.end];
                     if (output.sorted_values) {
                         const out = output.value_writer.?.unpublishedRange(range.start, range.len());
-                        for (out, pairs) |*slot, pair| slot.* = if (Key == Element) pair.key else keys[pair.position];
+                        for (out, pairs) |*target, pair| target.* = if (Key == Element) pair.key else keys[pair.position];
                     } else {
                         const out = output.index_writer.?.unpublishedRange(range.start, range.len());
-                        for (out, pairs) |*slot, pair| slot.* = @intCast(pair.position);
+                        for (out, pairs) |*target, pair| target.* = @intCast(pair.position);
                     }
                 },
             }
@@ -804,38 +804,38 @@ fn DistinctKernel(comptime kind: value.HeapKind) type {
         pub const Output = struct {
             allocator: std.mem.Allocator,
             /// An open-addressing table of positions into `kept`, each plus
-            /// one. Zero marks an empty slot.
-            slots: []usize,
+            /// one. Zero marks an empty bucket.
+            buckets: []usize,
             kept: []Element,
             kept_count: usize = 0,
             writer: ?heap.LeafWriter(kind) = null,
 
             pub fn retire(self: *Output, releases: *heap.ReleaseDomain) void {
-                self.allocator.free(self.slots);
+                self.allocator.free(self.buckets);
                 self.allocator.free(self.kept);
                 if (self.writer) |*writer| writer.retire(releases);
             }
 
             /// Keeps `item` unless an equal element is already kept.
             fn keep(self: *Output, item: Element) void {
-                const mask = self.slots.len - 1;
-                var slot: usize = @intCast(hash(item) >> 32 & mask);
-                while (self.slots[slot] != 0) : (slot = (slot + 1) & mask) {
-                    if (self.kept[self.slots[slot] - 1] == item) return;
+                const mask = self.buckets.len - 1;
+                var bucket: usize = @intCast(hash(item) >> 32 & mask);
+                while (self.buckets[bucket] != 0) : (bucket = (bucket + 1) & mask) {
+                    if (self.kept[self.buckets[bucket] - 1] == item) return;
                 }
                 self.kept[self.kept_count] = item;
                 self.kept_count += 1;
-                self.slots[slot] = self.kept_count;
+                self.buckets[bucket] = self.kept_count;
             }
         };
 
         pub fn prepare(fiber: *Fiber, _: [1]Value, _: void, length: usize) error{OutOfMemory}!Output {
             const allocator = fiber.allocator;
             const capacity = std.math.ceilPowerOfTwo(usize, @max(8, length * 2)) catch return error.OutOfMemory;
-            const slots = try allocator.alloc(usize, capacity);
-            errdefer allocator.free(slots);
-            @memset(slots, 0);
-            return .{ .allocator = allocator, .slots = slots, .kept = try allocator.alloc(Element, length) };
+            const buckets = try allocator.alloc(usize, capacity);
+            errdefer allocator.free(buckets);
+            @memset(buckets, 0);
+            return .{ .allocator = allocator, .buckets = buckets, .kept = try allocator.alloc(Element, length) };
         }
 
         pub fn chunk(_: void, operands: [1]Value, output: *Output, range: kernel_flat.Chunk, _: *Fiber) MachineError!void {
@@ -850,7 +850,7 @@ fn DistinctKernel(comptime kind: value.HeapKind) type {
         }
 
         pub fn finish(output: *Output) Value {
-            output.allocator.free(output.slots);
+            output.allocator.free(output.buckets);
             output.allocator.free(output.kept);
             return output.writer.?.finish();
         }
@@ -948,7 +948,7 @@ const GroupDriver = struct {
     columns: bool = false,
     row_count: usize = 0,
     key_rows: ?heap.Owned([]usize) = null,
-    slots: ?heap.Owned([]usize) = null,
+    buckets: ?heap.Owned([]usize) = null,
     hashes: ?heap.Owned([]u64) = null,
     hasher: ?heap.Owned(equal.HashCursor) = null,
     row_hash: u64 = 0,
@@ -981,7 +981,7 @@ const GroupDriver = struct {
         const count = self.row_count;
         self.key_rows = .init(try allocator.alloc(usize, count));
         const capacity = std.math.ceilPowerOfTwo(usize, std.math.add(usize, std.math.mul(usize, count, 2) catch return error.OutOfMemory, 1) catch return error.OutOfMemory) catch return error.OutOfMemory;
-        self.slots = .init(try allocator.alloc(usize, capacity));
+        self.buckets = .init(try allocator.alloc(usize, capacity));
         self.hashes = .init(try allocator.alloc(u64, count));
         if (self.columns) self.key_values = .init(try .init(fiber.releases, count));
         self.keys = .init(try allocator.alloc(Value, count));
@@ -1013,29 +1013,29 @@ const GroupDriver = struct {
     }
 
     /// Assigns `rows` of a typed leaf to groups. The open-addressing table
-    /// `slots` holds group numbers, each plus one. A group's key is the element
+    /// `buckets` holds group numbers, each plus one. A group's key is the element
     /// of its first row.
     fn assignTyped(self: *GroupDriver, comptime kind: value.HeapKind, rows: usize, releases: *heap.ReleaseDomain) void {
         var reader = heap.LeafReader(kind).acquire(self.collection.borrow().list);
         defer reader.release(releases);
         const items = reader.slice();
-        const slots = self.slots.?.borrow();
-        const mask = slots.len - 1;
+        const buckets = self.buckets.?.borrow();
+        const mask = buckets.len - 1;
         const key_rows = self.key_rows.?.borrow();
         const assignments = self.assignments.?.borrow();
         const frequencies = self.frequencies.?.borrow();
         for (self.item_index..self.item_index + rows) |row| {
             const key = equal.LeafMatchKey.of(kind, items[row]);
-            var slot: usize = @intCast(key.hash() >> 32 & mask);
-            const group = while (slots[slot] != 0) : (slot = (slot + 1) & mask) {
-                const existing = slots[slot] - 1;
+            var bucket: usize = @intCast(key.hash() >> 32 & mask);
+            const group = while (buckets[bucket] != 0) : (bucket = (bucket + 1) & mask) {
+                const existing = buckets[bucket] - 1;
                 if (equal.LeafMatchKey.of(kind, items[key_rows[existing]]).eql(key)) break existing;
             } else fresh: {
                 const fresh = self.key_count;
                 self.keys.?.borrow()[fresh] = leafValue(kind, items[row]);
                 key_rows[fresh] = row;
                 frequencies[fresh] = 0;
-                slots[slot] = fresh + 1;
+                buckets[bucket] = fresh + 1;
                 self.key_count += 1;
                 break :fresh fresh;
             };
@@ -1080,14 +1080,14 @@ const GroupDriver = struct {
             },
             .allocate => try self.allocate(fiber),
             .initialize => {
-                const slots = self.slots.?.borrow();
-                if (self.index == slots.len) {
+                const buckets = self.buckets.?.borrow();
+                if (self.index == buckets.len) {
                     self.index = 0;
                     self.phase = if (self.typed) .typed_assign else .hash;
                     continue;
                 }
-                const granted = work.take(slots.len - self.index);
-                @memset(slots[self.index..][0..granted], 0);
+                const granted = work.take(buckets.len - self.index);
+                @memset(buckets[self.index..][0..granted], 0);
                 self.index += granted;
             },
             .typed_assign => {
@@ -1109,7 +1109,7 @@ const GroupDriver = struct {
                     continue;
                 }
                 if (self.cell == self.cellCount()) {
-                    self.candidate = @intCast(self.row_hash & (self.slots.?.borrow().len - 1));
+                    self.candidate = @intCast(self.row_hash & (self.buckets.?.borrow().len - 1));
                     self.cell = 0;
                     self.phase = .scan;
                     continue;
@@ -1134,8 +1134,8 @@ const GroupDriver = struct {
                 self.cell += 1;
             },
             .scan => {
-                const slots = self.slots.?.borrow();
-                const encoded = slots[self.candidate];
+                const buckets = self.buckets.?.borrow();
+                const encoded = buckets[self.candidate];
                 if (encoded == 0) {
                     self.phase = .key;
                     self.cell = 0;
@@ -1143,7 +1143,7 @@ const GroupDriver = struct {
                 }
                 const group = encoded - 1;
                 if (self.hashes.?.borrow()[group] != self.row_hash) {
-                    self.candidate = (self.candidate + 1) & (slots.len - 1);
+                    self.candidate = (self.candidate + 1) & (buckets.len - 1);
                     _ = work.spend();
                     continue;
                 }
@@ -1156,7 +1156,7 @@ const GroupDriver = struct {
                 if (equal.matchWithoutStructure(left, right)) |matches| {
                     if (matches) self.cell += 1 else {
                         self.cell = 0;
-                        self.candidate = (self.candidate + 1) & (slots.len - 1);
+                        self.candidate = (self.candidate + 1) & (buckets.len - 1);
                     }
                     _ = work.spend();
                     continue;
@@ -1170,7 +1170,7 @@ const GroupDriver = struct {
                         self.matcher = null;
                         if (matches) self.cell += 1 else {
                             self.cell = 0;
-                            self.candidate = (self.candidate + 1) & (slots.len - 1);
+                            self.candidate = (self.candidate + 1) & (buckets.len - 1);
                         }
                     },
                 }
@@ -1192,7 +1192,7 @@ const GroupDriver = struct {
                 self.key_rows.?.borrow()[self.key_count] = self.item_index;
                 self.hashes.?.borrow()[self.key_count] = self.row_hash;
                 self.frequencies.?.borrow()[self.key_count] = 0;
-                self.slots.?.borrow()[self.candidate] = self.key_count + 1;
+                self.buckets.?.borrow()[self.candidate] = self.key_count + 1;
                 self.key_count += 1;
                 self.assigned(self.key_count - 1);
                 _ = work.spend();

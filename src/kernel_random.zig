@@ -190,8 +190,8 @@ const DrawKernel = struct {
     pub const result: ?support.ResultShape = .{ .kind = .leaf_i64, .overwritable = &.{} };
 
     pub fn chunk(params: Params, _: [0]Value, output: *Output, range: flat.Chunk, _: *Fiber) MachineError!void {
-        for (output.range(range.start, range.len()), range.start..) |*slot, index|
-            slot.* = @bitCast(boundedDraw(params.state, index, params.bound));
+        for (output.range(range.start, range.len()), range.start..) |*target, index|
+            target.* = @bitCast(boundedDraw(params.state, index, params.bound));
     }
 
     pub const finish = Output.finish;
@@ -222,7 +222,7 @@ const Displacements = struct {
         return .{ .allocator = allocator, .keys = keys, .values = values };
     }
 
-    fn slot(self: *const Displacements, key: u64) usize {
+    fn bucket(self: *const Displacements, key: u64) usize {
         var position: usize = @intCast(std.hash.Wyhash.hash(0, std.mem.asBytes(&key)) & (self.keys.len - 1));
         while (self.keys[position] != empty_key and self.keys[position] != key)
             position = (position + 1) & (self.keys.len - 1);
@@ -230,12 +230,12 @@ const Displacements = struct {
     }
 
     fn lookup(self: *const Displacements, index: u64) u64 {
-        const position = self.slot(index);
+        const position = self.bucket(index);
         return if (self.keys[position] == empty_key) index else self.values[position];
     }
 
     fn record(self: *Displacements, index: u64, displaced: u64) void {
-        const position = self.slot(index);
+        const position = self.bucket(index);
         self.keys[position] = index;
         self.values[position] = displaced;
     }
@@ -262,12 +262,12 @@ const Dealer = struct {
     /// Deals positions `range.start..range.end` into `out`. The caller passes
     /// the ranges in increasing order.
     fn deal(self: *Dealer, state: State, pool: u64, range: flat.Chunk, out: []i64) void {
-        for (out, range.start..) |*slot, position| {
+        for (out, range.start..) |*target, position| {
             const index: u64 = @intCast(position);
             const chosen = index + boundedDraw(state, index, pool - index);
             const drawn = self.displaced.lookup(chosen);
             if (chosen != index) self.displaced.record(chosen, self.displaced.lookup(index));
-            slot.* = @bitCast(drawn);
+            target.* = @bitCast(drawn);
         }
     }
 
@@ -404,8 +404,8 @@ fn ShuffleKernel(comptime kind: ?value.HeapKind) type {
                     const permutation = output.permutation[range.start..range.end];
                     if (kind) |leaf| {
                         const elements = heap.leafElements(leaf, source.list);
-                        for (output.result.unpublishedRange(range.start, range.len()), permutation) |*slot, position|
-                            slot.* = elements[@intCast(position)];
+                        for (output.result.unpublishedRange(range.start, range.len()), permutation) |*target, position|
+                            target.* = elements[@intCast(position)];
                     } else {
                         for (permutation) |position|
                             output.result.appendBorrowed(list.atUnchecked(source, @intCast(position)));

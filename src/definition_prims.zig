@@ -121,7 +121,7 @@ const DefineDriver = struct {
         validate_annotation: struct {
             context: AnnotationContext,
             document: ?Value,
-            /// The cursor that checks the grammar of the effect's slots, until
+            /// The cursor that checks the grammar of the effect's elements, until
             /// the check has finished.
             grammar: ?env.EffectGrammar,
         },

@@ -670,8 +670,8 @@ const program_operations = blk: {
 /// once per `Env`, and the names themselves are stored in the process's
 /// intern table.
 pub const Names = struct {
-    const slot_count = std.math.ceilPowerOfTwoAssert(usize, program_operations.len * 2);
-    const Slot = struct { name: u32, operation: Operation };
+    const bucket_count = std.math.ceilPowerOfTwoAssert(usize, program_operations.len * 2);
+    const Bucket = struct { name: u32, operation: Operation };
     const Entry = struct {
         /// The entry's operation word, which heads a phrase entry.
         operation: u32,
@@ -680,7 +680,7 @@ pub const Names = struct {
         following: [max_following]u32,
     };
 
-    program: [slot_count]?Slot,
+    program: [bucket_count]?Bucket,
     entries: [registry.len]Entry,
 
     pub fn create() error{OutOfMemory}!Names {
@@ -701,19 +701,19 @@ pub const Names = struct {
     }
 
     fn home(name: u32) usize {
-        return @as(usize, name *% 0x9E3779B1) & (slot_count - 1);
+        return @as(usize, name *% 0x9E3779B1) & (bucket_count - 1);
     }
 
     fn insert(self: *Names, name: u32, operation: Operation) void {
         var index = home(name);
-        while (self.program[index]) |taken| : (index = (index + 1) & (slot_count - 1))
+        while (self.program[index]) |taken| : (index = (index + 1) & (bucket_count - 1))
             std.debug.assert(taken.name != name);
         self.program[index] = .{ .name = name, .operation = operation };
     }
 
     fn programOperation(self: *const Names, name: u32) ?Operation {
         var index = home(name);
-        while (self.program[index]) |taken| : (index = (index + 1) & (slot_count - 1))
+        while (self.program[index]) |taken| : (index = (index + 1) & (bucket_count - 1))
             if (taken.name == name) return taken.operation;
         return null;
     }
@@ -734,7 +734,7 @@ fn compileProgram(fiber: *Fiber, code: Value, inputs: u8) error{OutOfMemory}!?nu
     var compiler: ProgramCompiler = .{ .program = .{ .inputs = inputs, .registers = inputs }, .names = fiber.environment.idiomNames() };
     var visited: usize = 0;
     var walker: lower.Walker(ProgramCompiler) = .{ .fiber = fiber, .mode = &compiler, .visited = &visited };
-    for (walker.open(inputs), 0..) |*slot, input| slot.* = .{ .payload = @intCast(input) };
+    for (walker.open(inputs), 0..) |*item, input| item.* = .{ .payload = @intCast(input) };
     const publication = fiber.currentPublication();
     walker.run(code.list, 0) catch |err| switch (err) {
         error.Unread, error.Exhausted => return null,
@@ -745,7 +745,7 @@ fn compileProgram(fiber: *Fiber, code: Value, inputs: u8) error{OutOfMemory}!?nu
     if (fiber.currentPublication() != publication) return null;
     // A quotation that computes nothing does not run faster when compiled.
     if (walker.height != 1 or compiler.program.len == 0) return null;
-    compiler.program.result = walker.slots[0].payload orelse return null;
+    compiler.program.result = walker.stack[0].payload orelse return null;
     return compiler.program;
 }
 
@@ -764,7 +764,7 @@ const ProgramCompiler = struct {
         .max_depth = 8,
         .branches = false,
     };
-    const Item = lower.Slot(Payload);
+    const Item = lower.StackValue(Payload);
 
     program: Program,
     names: *const Names,
@@ -1300,6 +1300,6 @@ fn binaryPrimitive(operation: numeric.BinaryOp) env.PrimitiveImpl {
 /// root, such as a word in a caller's quotation that runs inside a prelude
 /// definition, matches exactly when dispatch would run the expected binding.
 /// When that root shadows the name, the word does not match.
-fn plainWord(slot_id: u32) bool {
-    return env.wordTarget(slot_id) != .local;
+fn plainWord(link: u32) bool {
+    return env.wordTarget(link) != .local;
 }

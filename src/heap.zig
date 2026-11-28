@@ -1167,11 +1167,11 @@ pub const AnyListBuilder = union(enum) {
     pub fn writeAscii(self: *AnyListBuilder, index: usize, bytes: []const u8) void {
         switch (self.*) {
             .char1 => |*builder| @memcpy(builder.items()[index..][0..bytes.len], bytes),
-            .char2 => |*builder| for (bytes, builder.items()[index..][0..bytes.len]) |byte, *slot| {
-                slot.* = byte;
+            .char2 => |*builder| for (bytes, builder.items()[index..][0..bytes.len]) |byte, *target| {
+                target.* = byte;
             },
-            .char4 => |*builder| for (bytes, builder.items()[index..][0..bytes.len]) |byte, *slot| {
-                slot.* = byte;
+            .char4 => |*builder| for (bytes, builder.items()[index..][0..bytes.len]) |byte, *target| {
+                target.* = byte;
             },
             else => unreachable,
         }
@@ -1189,29 +1189,29 @@ pub const AnyListBuilder = union(enum) {
     pub fn writeValues(self: *AnyListBuilder, index: usize, items: []const Value) void {
         switch (self.*) {
             .generic => |*builder| {
-                for (items, builder.items()[index..][0..items.len]) |item, *slot| {
+                for (items, builder.items()[index..][0..items.len]) |item, *target| {
                     retainValue(item);
-                    slot.* = item;
+                    target.* = item;
                 }
                 builder.setLen(index + items.len);
             },
-            .u8 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *slot| {
-                slot.* = @intCast(item.int);
+            .u8 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *target| {
+                target.* = @intCast(item.int);
             },
-            .i64 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *slot| {
-                slot.* = item.int;
+            .i64 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *target| {
+                target.* = item.int;
             },
-            .f64 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *slot| {
-                slot.* = item.float;
+            .f64 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *target| {
+                target.* = item.float;
             },
-            .char1 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *slot| {
-                slot.* = @intCast(item.char);
+            .char1 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *target| {
+                target.* = @intCast(item.char);
             },
-            .char2 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *slot| {
-                slot.* = @intCast(item.char);
+            .char2 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *target| {
+                target.* = @intCast(item.char);
             },
-            .char4 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *slot| {
-                slot.* = item.char;
+            .char4 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *target| {
+                target.* = item.char;
             },
         }
     }

@@ -146,7 +146,7 @@ resource-budget rejection using its own input validation and error data. The
 specification supplies typed state, initialization, a bounded `step`, and bounded
 `retire`. Its `RejectedOpen` context exposes input, instance state, work accounting,
 and diagnostics; it cannot create resources, use streams, park, or commit. The
-rejected opening consumes no resource slot and starts no controller. A normal
+rejected opening consumes no resource capacity and starts no controller. A normal
 failure joins its private retirement before returning the error; abandonment
 reserves bounded retirement and retains the instance until that work completes.
 Returning without a reported failure preserves the default capacity error.
@@ -255,7 +255,7 @@ dictionaries, and copies permitted input capabilities without exposing ECL
 storage. Builder methods settle construction and validation in bounded host
 steps before returning; authors use ordinary `try` expressions.
 `byteList` constructs a list of integer bytes from a copied chunk of at most
-64 KiB, occupying one construction slot. Larger symbols use `beginSymbol` with
+64 KiB, occupying one construction stack position. Larger symbols use `beginSymbol` with
 the total UTF-8 byte count, `symbolChunk` with at most 256 bytes per call, and
 `endSymbol`. Chunks may split a UTF-8 sequence; completion validates the complete
 symbol. Until completion, only further chunks or `clear` are accepted. Partial
@@ -345,7 +345,7 @@ live capacity is 1–4096, operation capacity is 1–256,
 and ring capacity is 1 byte–16 MiB. Invalid limits reject Session initialization.
 Creation beyond live capacity raises `` `domain ``, and operations wait for
 admission when their lane is full. The operation budget is partitioned across
-lanes, with at least one slot reserved for each lane, and creation fails with
+lanes, with at least one operation reserved for each lane, and creation fails with
 `` `domain `` when the budget cannot cover the declared lanes. A lane never
 uses another lane's idle capacity. Forced close interrupts all lanes and waits
 for terminal cleanup.
@@ -373,10 +373,10 @@ mutating values. Tokens expire with their invocation and cannot select failures
 in another invocation. Ordinary callbacks cannot prepare or select alternatives.
 
 Instance port policy also bounds structured message bytes and nodes separately
-from builder stack slots. Factory and operation requests and native results use
+from builder stack positions. Factory and operation requests and native results use
 that instance's immutable grant. Copying a validated aggregate uses one stack
-slot regardless of its node count. Defaults remain 64 KiB, 4096 nodes, and 4096
-construction slots for ordinary extensions. ECL requests cannot replace a grant.
+position regardless of its node count. Defaults remain 64 KiB, 4096 nodes, and 4096
+construction stack positions for ordinary extensions. ECL requests cannot replace a grant.
 These resource limits do not sandbox native code.
 
 Opening a shared library executes machine code before ECL validates its
@@ -464,7 +464,7 @@ can then be bound again, as can a port that a closed connection left in
 Accepting connections, reading, and writing are inside the contract.
 `net.accept` parks until a peer connects and returns a connection port owned
 by the accepting unit's task scope; a connection is taken from the kernel
-backlog only while an accept is outstanding and a live-connection slot is
+backlog only while an accept is outstanding and a live-connection permit is
 free. `net.read` and `net.write` exchange exact byte lists through bounded
 queues of the host capacities, parking on readiness without holding a worker;
 `net.peer-address` and `net.local-address` report both ends. `net.close` on a
@@ -478,7 +478,7 @@ and is independent of the listener after acceptance.
 The live-connection maximum bounds descriptors and backend controllers per
 Session. At the maximum, `net.accept` waits and leaves the peer in the kernel
 backlog, and it proceeds when a connection closes. A waiting accept holds no
-slot. A listener beyond the listener maximum is refused with `` `domain ``.
+permit. A listener beyond the listener maximum is refused with `` `domain ``.
 Controller failures use the common port error contract. A zero value for any
 limit makes Session construction fail. TLS and protocol framing remain
 outside this contract, because they belong to the protocol modules built over

@@ -25,8 +25,8 @@ pub const Limits = struct {
         if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.InvalidConfig;
         if (self.max_live_listeners == 0 or self.kernel_backlog == 0 or self.max_live_connections == 0 or self.receive_capacity == 0 or self.send_capacity == 0) return error.InvalidConfig;
         const count = std.math.add(usize, self.max_live_listeners, self.max_live_connections) catch return error.InvalidConfig;
-        const slots = std.math.mul(usize, count, 5) catch return error.InvalidConfig;
-        _ = std.math.add(usize, slots, 1) catch return error.InvalidConfig;
+        const entries = std.math.mul(usize, count, 5) catch return error.InvalidConfig;
+        _ = std.math.add(usize, entries, 1) catch return error.InvalidConfig;
     }
     pub fn encode(self: Limits) [40]u8 {
         // SAFETY: every byte is filled by the five fixed-width fields below.

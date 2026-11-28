@@ -150,7 +150,7 @@ const TextSpan = struct {
 };
 
 const BuilderOrigin = struct {
-    slot: u32,
+    builder_id: u32,
     serial: u32,
 };
 
@@ -515,8 +515,8 @@ const Transaction = struct {
 
     fn consumeOrigin(self: *Transaction, origin: ?BuilderOrigin) void {
         const identity = origin orelse return;
-        if (identity.slot >= abi.max_builder_slots) return;
-        const entry = &self.builders[identity.slot];
+        if (identity.builder_id >= abi.max_builder_slots) return;
+        const entry = &self.builders[identity.builder_id];
         const aggregate = entry.* orelse return;
         if (aggregate.serial != identity.serial) return;
         aggregate.retire(self.releases);
@@ -526,14 +526,14 @@ const Transaction = struct {
 
     fn builder(
         self: *Transaction,
-        slot: u32,
+        builder_id: u32,
         expected_wire: u64,
         kind: BuilderKind,
     ) error{ OutOfMemory, Invalid }!*AggregateBuilder {
-        if (slot >= abi.max_builder_slots) return error.Invalid;
+        if (builder_id >= abi.max_builder_slots) return error.Invalid;
         const expected = std.math.cast(usize, expected_wire) orelse return error.Invalid;
         if (expected >= std.math.maxInt(u32)) return error.Invalid;
-        if (self.builders[slot]) |existing| {
+        if (self.builders[builder_id]) |existing| {
             const matches = switch (existing.value) {
                 .list => |builder_value| kind == .list and builder_value.expected == expected,
                 .dict => |builder_value| kind == .dict and builder_value.expected == expected,
@@ -553,7 +553,7 @@ const Transaction = struct {
         };
         self.next_builder_serial +%= 1;
         if (self.next_builder_serial == 0) self.next_builder_serial = 1;
-        self.builders[slot] = result;
+        self.builders[builder_id] = result;
         return result;
     }
 
@@ -777,9 +777,9 @@ fn hostReadUnits(context: *anyopaque, input_index: u32, start: u64, output: [*]u
     return .ok;
 }
 
-fn hostBulkBuild(context: *anyopaque, slot: u32, action: abi.BulkAction, kind: abi.BulkKind, count_wire: u64, reverse_wire: u32, words: [*]u64, n: u32, output: *abi.Candidate) callconv(.c) abi.HostStatus {
+fn hostBulkBuild(context: *anyopaque, builder_id: u32, action: abi.BulkAction, kind: abi.BulkKind, count_wire: u64, reverse_wire: u32, words: [*]u64, n: u32, output: *abi.Candidate) callconv(.c) abi.HostStatus {
     const call = transactionFrom(context);
-    if (call.terminal != .idle or slot >= abi.max_builder_slots or n > abi.max_bulk_units or reverse_wire > 1) return .invalid;
+    if (call.terminal != .idle or builder_id >= abi.max_builder_slots or n > abi.max_bulk_units or reverse_wire > 1) return .invalid;
     const count = std.math.cast(usize, count_wire) orelse return .invalid;
     if (count >= std.math.maxInt(u32)) return .invalid;
     switch (kind) {
@@ -791,7 +791,7 @@ fn hostBulkBuild(context: *anyopaque, slot: u32, action: abi.BulkAction, kind: a
         else => return .invalid,
     }
     if (charge(call, @max(n, 1)) != .ok) return .yield_required;
-    if (call.builders[slot] == null) {
+    if (call.builders[builder_id] == null) {
         const aggregate = call.allocator.create(AggregateBuilder) catch return .out_of_memory;
         aggregate.* = .{ .serial = call.next_builder_serial, .value = .{ .bulk = BulkList.init(call.allocator, kind, count, reverse_wire != 0) catch {
             call.allocator.destroy(aggregate);
@@ -799,9 +799,9 @@ fn hostBulkBuild(context: *anyopaque, slot: u32, action: abi.BulkAction, kind: a
         } } };
         call.next_builder_serial +%= 1;
         if (call.next_builder_serial == 0) call.next_builder_serial = 1;
-        call.builders[slot] = aggregate;
+        call.builders[builder_id] = aggregate;
     }
-    const aggregate = call.builders[slot].?;
+    const aggregate = call.builders[builder_id].?;
     if (aggregate.value != .bulk) return .invalid;
     const builder = &aggregate.value.bulk;
     if (builder.kind != kind or builder.expected != count or builder.reverse != (reverse_wire != 0)) return .invalid;
@@ -872,7 +872,7 @@ fn hostBulkBuild(context: *anyopaque, slot: u32, action: abi.BulkAction, kind: a
             const item = call.candidate(output.*) orelse return .invalid;
             // A builder must not append itself, which a candidate that refers
             // to the builder would do.
-            if (item.origin) |origin| if (origin.slot == slot) return .invalid;
+            if (item.origin) |origin| if (origin.builder_id == builder_id) return .invalid;
             if (!builder.write(item.value)) return .invalid;
             call.consumeOrigin(item.origin);
         },
@@ -884,7 +884,7 @@ fn hostBulkBuild(context: *anyopaque, slot: u32, action: abi.BulkAction, kind: a
             }
             const result = builder.state.complete;
             heap.retainValue(result);
-            const status = call.appendCandidate(result, .{ .slot = slot, .serial = aggregate.serial });
+            const status = call.appendCandidate(result, .{ .builder_id = builder_id, .serial = aggregate.serial });
             if (status == .ok) output.* = call.candidateWire();
             return status;
         },
@@ -1079,14 +1079,14 @@ fn hostScalar(
 
 fn hostBuildListAppend(
     context: *anyopaque,
-    slot: u32,
+    builder_id: u32,
     item_count: u64,
     item_wire: abi.Candidate,
 ) callconv(.c) abi.HostStatus {
     const call = transactionFrom(context);
     if (call.terminal != .idle) return .invalid;
     const item = call.candidate(item_wire) orelse return .invalid;
-    const aggregate = call.builder(slot, item_count, .list) catch |err| return switch (err) {
+    const aggregate = call.builder(builder_id, item_count, .list) catch |err| return switch (err) {
         error.OutOfMemory => .out_of_memory,
         error.Invalid => .invalid,
     };
@@ -1102,13 +1102,13 @@ fn hostBuildListAppend(
 
 fn hostBuildListFinish(
     context: *anyopaque,
-    slot: u32,
+    builder_id: u32,
     item_count: u64,
     output: *abi.Candidate,
 ) callconv(.c) abi.HostStatus {
     const call = transactionFrom(context);
     if (call.terminal != .idle) return .invalid;
-    const aggregate = call.builder(slot, item_count, .list) catch |err| return switch (err) {
+    const aggregate = call.builder(builder_id, item_count, .list) catch |err| return switch (err) {
         error.OutOfMemory => .out_of_memory,
         error.Invalid => .invalid,
     };
@@ -1117,14 +1117,14 @@ fn hostBuildListFinish(
         else => unreachable,
     } orelse return if (call.yield_requested) .yield_required else .invalid;
     heap.retainValue(result);
-    const status = call.appendCandidate(result, .{ .slot = slot, .serial = aggregate.serial });
+    const status = call.appendCandidate(result, .{ .builder_id = builder_id, .serial = aggregate.serial });
     if (status == .ok) output.* = call.candidateWire();
     return status;
 }
 
 fn hostBuildDictAppend(
     context: *anyopaque,
-    slot: u32,
+    builder_id: u32,
     entry_count: u64,
     key_wire: abi.Candidate,
     item_wire: abi.Candidate,
@@ -1133,7 +1133,7 @@ fn hostBuildDictAppend(
     if (call.terminal != .idle) return .invalid;
     const key = call.candidate(key_wire) orelse return .invalid;
     const item = call.candidate(item_wire) orelse return .invalid;
-    const aggregate = call.builder(slot, entry_count, .dict) catch |err| return switch (err) {
+    const aggregate = call.builder(builder_id, entry_count, .dict) catch |err| return switch (err) {
         error.OutOfMemory => .out_of_memory,
         error.Invalid => .invalid,
     };
@@ -1150,13 +1150,13 @@ fn hostBuildDictAppend(
 
 fn hostBuildDictFinish(
     context: *anyopaque,
-    slot: u32,
+    builder_id: u32,
     entry_count: u64,
     output: *abi.Candidate,
 ) callconv(.c) abi.HostStatus {
     const call = transactionFrom(context);
     if (call.terminal != .idle) return .invalid;
-    const aggregate = call.builder(slot, entry_count, .dict) catch |err| return switch (err) {
+    const aggregate = call.builder(builder_id, entry_count, .dict) catch |err| return switch (err) {
         error.OutOfMemory => .out_of_memory,
         error.Invalid => .invalid,
     };
@@ -1165,7 +1165,7 @@ fn hostBuildDictFinish(
         else => unreachable,
     } orelse return if (call.yield_requested) .yield_required else .invalid;
     heap.retainValue(result);
-    const status = call.appendCandidate(result, .{ .slot = slot, .serial = aggregate.serial });
+    const status = call.appendCandidate(result, .{ .builder_id = builder_id, .serial = aggregate.serial });
     if (status == .ok) output.* = call.candidateWire();
     return status;
 }

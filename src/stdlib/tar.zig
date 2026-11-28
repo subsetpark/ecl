@@ -23,7 +23,7 @@ const MachineError = machine.MachineError;
 const max_tar_bytes: usize = 1_073_741_824;
 const max_members: usize = 100_000;
 const max_path_bytes: usize = 4096;
-const member_slots = 1 << 18;
+const member_buckets = 1 << 18;
 const tar_block_bytes = 512;
 
 /// The module's documentation, which `module-doc` reflects.
@@ -69,7 +69,7 @@ const ReadDriver = struct {
 
     const Archive = struct {
         bytes: heap.Owned(storage.ByteVector),
-        slots: heap.Owned([]?*Entry),
+        buckets: heap.Owned([]?*Entry),
     };
     const ScanContext = struct {
         tar_offset: usize = 0,
@@ -104,7 +104,7 @@ const ReadDriver = struct {
         insert_member: struct {
             entry: Entry,
             next_offset: usize,
-            slot: usize,
+            bucket: usize,
             probes: usize = 0,
         },
         parse_pax: Pax,
@@ -138,10 +138,10 @@ const ReadDriver = struct {
     };
     const Parsing = union(enum) {
         encode_bytes: heap.Owned(storage.ByteVectorEncoder),
-        allocate_slots: heap.Owned(storage.ByteVector),
-        initialize_slots: struct {
+        allocate_buckets: heap.Owned(storage.ByteVector),
+        initialize_buckets: struct {
             bytes: heap.Owned(storage.ByteVector),
-            slots: heap.Owned([]?*Entry),
+            buckets: heap.Owned([]?*Entry),
             index: usize = 0,
         },
     };
@@ -200,8 +200,8 @@ const ReadDriver = struct {
     ) MachineError!driver_completion.Progress {
         return switch (parsing.*) {
             .encode_bytes => |*encoder| self.encodeBytes(fiber, encoder),
-            .allocate_slots => |*bytes| self.allocateSlots(fiber, bytes),
-            .initialize_slots => |*initialization| self.initializeSlots(fiber, initialization),
+            .allocate_buckets => |*bytes| self.allocateBuckets(fiber, bytes),
+            .initialize_buckets => |*initialization| self.initializeBuckets(fiber, initialization),
         };
     }
 
@@ -246,7 +246,7 @@ const ReadDriver = struct {
     fn takeArchive(archive: *Archive) Archive {
         return .{
             .bytes = .init(archive.bytes.take()),
-            .slots = .init(archive.slots.take()),
+            .buckets = .init(archive.buckets.take()),
         };
     }
 
@@ -266,41 +266,41 @@ const ReadDriver = struct {
             .pending => return .stepped,
             .complete => |bytes| {
                 encoder.deinit(fiber.releases, self.allocator);
-                self.state = .{ .parsing = .{ .allocate_slots = .init(bytes) } };
+                self.state = .{ .parsing = .{ .allocate_buckets = .init(bytes) } };
                 return .stepped;
             },
         }
     }
 
-    fn allocateSlots(
+    fn allocateBuckets(
         self: *ReadDriver,
         fiber: *Fiber,
         bytes: *heap.Owned(storage.ByteVector),
     ) MachineError!driver_completion.Progress {
         if (bytes.borrow().bytes().len > max_tar_bytes)
             return self.failDomain(fiber, "tar archive exceeds the 1 GiB limit");
-        const slots = try self.allocator.alloc(?*Entry, member_slots);
-        self.state = .{ .parsing = .{ .initialize_slots = .{
+        const buckets = try self.allocator.alloc(?*Entry, member_buckets);
+        self.state = .{ .parsing = .{ .initialize_buckets = .{
             .bytes = .init(bytes.take()),
-            .slots = .init(slots),
+            .buckets = .init(buckets),
         } } };
         return .stepped;
     }
 
-    fn initializeSlots(
+    fn initializeBuckets(
         self: *ReadDriver,
         fiber: *Fiber,
-        initialization: *@FieldType(Parsing, "initialize_slots"),
+        initialization: *@FieldType(Parsing, "initialize_buckets"),
     ) MachineError!driver_completion.Progress {
-        const slots = initialization.slots.borrow();
-        const end = initialization.index + fiber.workBudget().take(slots.len - initialization.index);
-        @memset(slots[initialization.index..end], null);
+        const buckets = initialization.buckets.borrow();
+        const end = initialization.index + fiber.workBudget().take(buckets.len - initialization.index);
+        @memset(buckets[initialization.index..end], null);
         initialization.index = end;
-        if (end != slots.len) return .stepped;
+        if (end != buckets.len) return .stepped;
 
         const archive: Archive = .{
             .bytes = .init(initialization.bytes.take()),
-            .slots = .init(initialization.slots.take()),
+            .buckets = .init(initialization.buckets.take()),
         };
         self.state = .{ .active = .{ .archive = archive, .scanning = .{} } };
         return .stepped;
@@ -397,7 +397,7 @@ const ReadDriver = struct {
         scanning.work = .{ .insert_member = .{
             .entry = entry,
             .next_offset = next_offset,
-            .slot = @intCast(hash & (member_slots - 1)),
+            .bucket = @intCast(hash & (member_buckets - 1)),
         } };
         return .stepped;
     }
@@ -504,18 +504,18 @@ const ReadDriver = struct {
         const entry = &insertion.entry;
         const work = fiber.workBudget();
         while (work.spend()) {
-            const slot = &archive.slots.borrow()[insertion.slot];
-            if (slot.*) |prior| {
+            const bucket = &archive.buckets.borrow()[insertion.bucket];
+            if (bucket.*) |prior| {
                 if (std.mem.eql(u8, prior.path, entry.path))
                     return self.failDomain(fiber, "tar archive contains a duplicate member path");
                 insertion.probes += 1;
-                if (insertion.probes == member_slots)
+                if (insertion.probes == member_buckets)
                     return self.failDomain(fiber, "tar member table is full");
-                insertion.slot = (insertion.slot + 1) & (member_slots - 1);
+                insertion.bucket = (insertion.bucket + 1) & (member_buckets - 1);
                 continue;
             }
             const stored = try self.entries.borrowMut().appendPtr(entry.*);
-            slot.* = stored;
+            bucket.* = stored;
             scanning.context.tar_offset = insertion.next_offset;
             scanning.work = .tar_header;
             return .stepped;
@@ -660,7 +660,7 @@ const ReadDriver = struct {
         releases: *heap.ReleaseDomain,
         allocator: std.mem.Allocator,
     ) void {
-        archive.slots.deinit(releases, allocator);
+        archive.buckets.deinit(releases, allocator);
         archive.bytes.deinit(releases, allocator);
     }
 
@@ -713,10 +713,10 @@ const ReadDriver = struct {
     ) void {
         switch (parsing.*) {
             .encode_bytes => |*encoder| encoder.deinit(releases, allocator),
-            .allocate_slots => |*bytes| bytes.deinit(releases, allocator),
-            .initialize_slots => |*initialization| {
+            .allocate_buckets => |*bytes| bytes.deinit(releases, allocator),
+            .initialize_buckets => |*initialization| {
                 initialization.bytes.deinit(releases, allocator);
-                initialization.slots.deinit(releases, allocator);
+                initialization.buckets.deinit(releases, allocator);
             },
         }
     }

@@ -932,7 +932,7 @@ fn fuzzNativeTransactions(_: void, smith: *std.testing.Smith) !void {
     // `kill` is idempotent after `wait`; on timeout it also reaps the child.
     defer child.kill(io);
 
-    // SAFETY: `MultiReader.init` initializes every stream slot before use.
+    // SAFETY: `MultiReader.init` initializes every stream entry before use.
     var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
     // SAFETY: `MultiReader.init` initializes the complete reader before use.
     var multi_reader: std.Io.File.MultiReader = undefined;

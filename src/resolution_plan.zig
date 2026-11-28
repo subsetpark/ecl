@@ -113,19 +113,19 @@ const PlanTree = struct {
         return @intCast((bits - page_bits + fanout_bits - 1) / fanout_bits);
     }
 
-    fn page(self: *PlanTree, slot: *?*Page) error{OutOfMemory}!*Page {
-        if (slot.*) |held| return held;
+    fn page(self: *PlanTree, link: *?*Page) error{OutOfMemory}!*Page {
+        if (link.*) |held| return held;
         const fresh = try self.allocator.create(Page);
         fresh.* = @splat(null);
-        slot.* = fresh;
+        link.* = fresh;
         return fresh;
     }
 
-    fn node(self: *PlanTree, slot: *?*Node) error{OutOfMemory}!*Node {
-        if (slot.*) |held| return held;
+    fn node(self: *PlanTree, link: *?*Node) error{OutOfMemory}!*Node {
+        if (link.*) |held| return held;
         const fresh = try self.allocator.create(Node);
         fresh.* = .{};
-        slot.* = fresh;
+        link.* = fresh;
         return fresh;
     }
 

@@ -260,7 +260,7 @@ pub fn MergeSortCursor(comptime T: type, comptime Comparator: type) type {
 
 /// A map with exact capacity that is never rehashed. Directories and the
 /// locals map use it. The key keeps its enum type in entries and cursors, and
-/// only the adapter that computes the hash slot converts it to an integer. An
+/// only the adapter that computes the hash bucket converts it to an integer. An
 /// `enum(usize)` key is an identity, such as an address, whose low bits hold
 /// alignment rather than entropy.
 pub fn FixedMap(comptime K: type, comptime V: type) type {
@@ -275,11 +275,11 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
         pub const Entry = struct { key: K, value: V };
 
         allocator: std.mem.Allocator,
-        slots: []?Entry,
+        buckets: []?Entry,
         count_value: usize = 0,
 
         pub fn deinit(self: *Self) void {
-            self.allocator.free(self.slots);
+            self.allocator.free(self.buckets);
             self.* = undefined;
         }
 
@@ -289,17 +289,17 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
 
         pub const RawEntryProgress = StreamProgress(Entry);
         pub const RawEntryCursor = struct {
-            slots: []const ?Entry,
+            buckets: []const ?Entry,
             index: usize = 0,
             pub fn advance(self: *RawEntryCursor) RawEntryProgress {
-                if (self.index == self.slots.len) return .complete;
-                const maybe_entry = self.slots[self.index];
+                if (self.index == self.buckets.len) return .complete;
+                const maybe_entry = self.buckets[self.index];
                 self.index += 1;
                 return if (maybe_entry) |entry| .{ .item = entry } else .pending;
             }
         };
         pub fn rawEntries(self: *const Self) RawEntryCursor {
-            return .{ .slots = self.slots };
+            return .{ .buckets = self.buckets };
         }
 
         pub const RawLookupProgress = Progress(?V);
@@ -310,9 +310,9 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
             remaining: usize,
             pub fn advance(self: *RawLookupCursor) RawLookupProgress {
                 if (self.remaining == 0) return .{ .complete = null };
-                const maybe_entry = self.map.slots[self.index];
+                const maybe_entry = self.map.buckets[self.index];
                 self.remaining -= 1;
-                self.index = (self.index + 1) & (self.map.slots.len - 1);
+                self.index = (self.index + 1) & (self.map.buckets.len - 1);
                 const entry = maybe_entry orelse return .{ .complete = null };
                 return if (entry.key == self.key) .{ .complete = entry.value } else .pending;
             }
@@ -321,8 +321,8 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
             return .{
                 .map = self,
                 .key = key,
-                .index = slot(key, self.slots.len),
-                .remaining = self.slots.len,
+                .index = bucket(key, self.buckets.len),
+                .remaining = self.buckets.len,
             };
         }
 
@@ -331,14 +331,14 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
             allocator: std.mem.Allocator,
             expected: usize,
             capacity: usize = 1,
-            slots: ?[]?Entry = null,
+            buckets: ?[]?Entry = null,
             clear_index: usize = 0,
             pub fn deinit(self: *InitCursor) void {
-                if (self.slots) |slots| self.allocator.free(slots);
+                if (self.buckets) |buckets| self.allocator.free(buckets);
                 self.* = undefined;
             }
             pub fn advance(self: *InitCursor) error{OutOfMemory}!InitProgress {
-                if (self.slots == null) {
+                if (self.buckets == null) {
                     const doubled = std.math.mul(usize, @max(self.expected, 1), 2) catch
                         return error.OutOfMemory;
                     if (self.capacity < doubled) {
@@ -346,17 +346,17 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
                             return error.OutOfMemory;
                         return .pending;
                     }
-                    self.slots = try self.allocator.alloc(?Entry, self.capacity);
+                    self.buckets = try self.allocator.alloc(?Entry, self.capacity);
                     return .pending;
                 }
-                if (self.clear_index != self.slots.?.len) {
-                    self.slots.?[self.clear_index] = null;
+                if (self.clear_index != self.buckets.?.len) {
+                    self.buckets.?[self.clear_index] = null;
                     self.clear_index += 1;
                     return .pending;
                 }
-                const slots = self.slots.?;
-                self.slots = null;
-                return .{ .complete = .{ .allocator = self.allocator, .slots = slots } };
+                const buckets = self.buckets.?;
+                self.buckets = null;
+                return .{ .complete = .{ .allocator = self.allocator, .buckets = buckets } };
             }
         };
         pub fn initCursor(allocator: std.mem.Allocator, expected: usize) InitCursor {
@@ -372,18 +372,18 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
             remaining: usize,
             pub fn advance(self: *PutCursor) PutProgress {
                 std.debug.assert(self.remaining != 0);
-                if (self.map.slots[self.index]) |*entry| {
+                if (self.map.buckets[self.index]) |*entry| {
                     if (entry.key == self.key) {
                         entry.value = self.value;
                         return .{ .complete = false };
                     }
                 } else {
-                    self.map.slots[self.index] = .{ .key = self.key, .value = self.value };
+                    self.map.buckets[self.index] = .{ .key = self.key, .value = self.value };
                     self.map.count_value += 1;
                     return .{ .complete = true };
                 }
                 self.remaining -= 1;
-                self.index = (self.index + 1) & (self.map.slots.len - 1);
+                self.index = (self.index + 1) & (self.map.buckets.len - 1);
                 return .pending;
             }
         };
@@ -392,12 +392,12 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
                 .map = self,
                 .key = key,
                 .value = value,
-                .index = slot(key, self.slots.len),
-                .remaining = self.slots.len,
+                .index = bucket(key, self.buckets.len),
+                .remaining = self.buckets.len,
             };
         }
 
-        fn slot(key: K, capacity: usize) usize {
+        fn bucket(key: K, capacity: usize) usize {
             if (key_info.tag_type == usize) {
                 const raw: u64 = @backingInt(key);
                 return @as(usize, @truncate((raw >> 4) *% 0x9E37_79B9_7F4A_7C15 >> 32)) & (capacity - 1);
@@ -437,7 +437,7 @@ pub fn ChunkStack(comptime T: type) type {
         // This owns only the entry. In particular it has no pointer back into
         // Self, so moving a cursor before polling cannot leave an internal
         // link aimed at the cursor's old inline storage. It is a flag beside
-        // an undefined slot rather than a `union(enum) { empty, item: T }`
+        // an undefined element rather than a `union(enum) { empty, item: T }`
         // because assigning the empty variant of a union over a large `T`
         // lowers to a memset of the whole payload, on every pop.
         // SAFETY: `first` is read only while `first_full` is set, after push
@@ -539,7 +539,7 @@ pub fn ChunkStack(comptime T: type) type {
 
         fn allocateChunk(self: *Self) error{OutOfMemory}!void {
             const chunk = try self.allocator.create(Chunk);
-            // SAFETY: slots are read only below `len`, after push or
+            // SAFETY: elements are read only below `len`, after push or
             // pushReserved initializes the corresponding element.
             chunk.* = .{ .previous = self.top, .len = 0, .items = undefined };
             self.top = chunk;
@@ -709,8 +709,8 @@ pub fn ChunkList(comptime T: type) type {
         pub fn appendPtr(self: *Self, item: T) error{OutOfMemory}!*T {
             if (self.last == null or self.last.?.len == chunk_len) {
                 const chunk = try self.allocator.create(Chunk);
-                // SAFETY: Only slots below `len` are read, and appendPtr
-                // initializes each slot before incrementing that boundary.
+                // SAFETY: Only elements below `len` are read, and appendPtr
+                // initializes each element before incrementing that boundary.
                 chunk.* = .{ .previous = self.last, .items = undefined };
                 if (self.last) |last| last.next = chunk else self.first = chunk;
                 self.last = chunk;
@@ -765,39 +765,39 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
         root: ?*Node = null,
         count: usize = 0,
 
-        const Slot = union { entry: Entry, child: *Node };
+        const Member = union { entry: Entry, child: *Node };
 
         const Node = struct {
             retirement: heap.ReleaseDomain.Retirement = .{},
             refs: std.atomic.Value(u32) = .init(1),
-            /// The bit set of positions, out of `fanout`, that hold a slot.
+            /// The bit set of positions, out of `fanout`, that hold a member.
             occupied: u32,
-            /// The bit set of occupied positions whose slot is a child node.
+            /// The bit set of occupied positions whose member is a child node.
             branches: u32,
 
             fn len(self: *const Node) usize {
                 return @popCount(self.occupied);
             }
 
-            fn slots(self: *Node) []Slot {
+            fn members(self: *Node) []Member {
                 const base: [*]u8 = @ptrCast(self);
-                const first: [*]Slot = @ptrCast(@alignCast(base + slots_offset));
+                const first: [*]Member = @ptrCast(@alignCast(base + members_offset));
                 return first[0..self.len()];
             }
 
-            fn slotsConst(self: *const Node) []const Slot {
-                return @constCast(self).slots();
+            fn membersConst(self: *const Node) []const Member {
+                return @constCast(self).members();
             }
 
-            const slots_offset = std.mem.alignForward(usize, @sizeOf(Node), @alignOf(Slot));
-            const alignment: std.mem.Alignment = .of(if (@alignOf(Node) > @alignOf(Slot)) Node else Slot);
+            const members_offset = std.mem.alignForward(usize, @sizeOf(Node), @alignOf(Member));
+            const alignment: std.mem.Alignment = .of(if (@alignOf(Node) > @alignOf(Member)) Node else Member);
 
-            fn bytes(slot_count: usize) usize {
-                return slots_offset + slot_count * @sizeOf(Slot);
+            fn bytes(member_count: usize) usize {
+                return members_offset + member_count * @sizeOf(Member);
             }
 
             /// Allocates a node with `occupied` and `branches`. The caller must
-            /// fill the node's slots before anything can reach it.
+            /// fill the node's members before anything can reach it.
             fn create(allocator: std.mem.Allocator, occupied: u32, branches: u32) error{OutOfMemory}!*Node {
                 const memory = try allocator.alignedAlloc(u8, alignment, bytes(@popCount(occupied)));
                 const node: *Node = @ptrCast(@alignCast(memory.ptr));
@@ -830,23 +830,23 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
                 allocator: std.mem.Allocator,
                 self: *Node,
             ) bool {
-                for (self.slots(), 0..) |slot, index| {
-                    if (self.isBranchAt(index)) slot.child.release(releases) else Value.release(slot.entry.value, releases);
+                for (self.members(), 0..) |member, index| {
+                    if (self.isBranchAt(index)) member.child.release(releases) else Value.release(member.entry.value, releases);
                 }
                 self.destroy(allocator);
                 return true;
             }
 
-            /// Whether the `index`th occupied slot is a child.
+            /// Whether the `index`th occupied member is a child.
             fn isBranchAt(self: *const Node, index: usize) bool {
                 return self.branches & nthSetBit(self.occupied, index) != 0;
             }
 
-            /// Takes a second reference to the slot at `index`, for a copy that
+            /// Takes a second reference to the member at `index`, for a copy that
             /// shares it.
-            fn retainSlot(self: *const Node, index: usize) void {
-                const slot = self.slotsConst()[index];
-                if (self.isBranchAt(index)) slot.child.retain() else Value.retain(slot.entry.value);
+            fn retainMember(self: *const Node, index: usize) void {
+                const member = self.membersConst()[index];
+                if (self.isBranchAt(index)) member.child.retain() else Value.retain(member.entry.value);
             }
         };
 
@@ -860,7 +860,7 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
             return @truncate(@backingInt(key) >> @intCast(depth * chunk_bits));
         }
 
-        fn slotIndex(occupied: u32, bit: u32) usize {
+        fn memberIndex(occupied: u32, bit: u32) usize {
             return @popCount(occupied & (bit - 1));
         }
 
@@ -872,12 +872,12 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
             while (true) : (depth += 1) {
                 const bit = @as(u32, 1) << position(key, depth);
                 if (node.occupied & bit == 0) return null;
-                const slot = node.slotsConst()[slotIndex(node.occupied, bit)];
+                const member = node.membersConst()[memberIndex(node.occupied, bit)];
                 if (node.branches & bit != 0) {
-                    node = slot.child;
+                    node = member.child;
                     continue;
                 }
-                return if (slot.entry.key == key) slot.entry.value else null;
+                return if (member.entry.key == key) member.entry.value else null;
             }
         }
 
@@ -895,7 +895,7 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
         /// Returns a new version with `key` bound to `value`, and takes its own
         /// reference to `value`. This version is unchanged. The work is
         /// bounded: it copies at most `max_depth` nodes of at most `fanout`
-        /// slots. On failure, no reference is taken. Nodes are allocated from
+        /// members. On failure, no reference is taken. Nodes are allocated from
         /// the release domain's allocator, which is the allocator that frees
         /// them on retirement.
         pub fn put(
@@ -909,14 +909,14 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
             return .{ .root = root, .count = self.count + @intFromBool(added) };
         }
 
-        /// Returns a copy of `node` with the slot at `bit` set to
-        /// `replacement`, which shares every other slot. The caller already
+        /// Returns a copy of `node` with the member at `bit` set to
+        /// `replacement`, which shares every other member. The caller already
         /// owns `replacement`.
         fn copyWith(
             allocator: std.mem.Allocator,
             node: ?*const Node,
             bit: u32,
-            replacement: Slot,
+            replacement: Member,
             replacement_is_branch: bool,
         ) error{OutOfMemory}!*Node {
             const old_occupied: u32 = if (node) |old| old.occupied else 0;
@@ -924,18 +924,18 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
             const occupied = old_occupied | bit;
             const branches = if (replacement_is_branch) old_branches | bit else old_branches & ~bit;
             const copy = try Node.create(allocator, occupied, branches);
-            const target = slotIndex(occupied, bit);
-            const slots = copy.slots();
+            const target = memberIndex(occupied, bit);
+            const members = copy.members();
             var from: usize = 0;
-            for (slots, 0..) |*slot, index| {
+            for (members, 0..) |*member, index| {
                 if (index == target) {
-                    slot.* = replacement;
+                    member.* = replacement;
                     if (old_occupied & bit != 0) from += 1;
                     continue;
                 }
                 const old = node.?;
-                slot.* = old.slotsConst()[from];
-                old.retainSlot(from);
+                member.* = old.membersConst()[from];
+                old.retainMember(from);
                 from += 1;
             }
             return copy;
@@ -961,21 +961,21 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
                 added.* = true;
                 return created;
             }
-            const slot = existing.slotsConst()[slotIndex(existing.occupied, bit)];
+            const member = existing.membersConst()[memberIndex(existing.occupied, bit)];
             if (existing.branches & bit != 0) {
-                const child = try putIn(releases, slot.child, depth + 1, entry, added);
+                const child = try putIn(releases, member.child, depth + 1, entry, added);
                 return copyWith(releases.allocator, existing, bit, .{ .child = child }, true) catch |err| {
                     child.release(releases);
                     return err;
                 };
             }
-            if (slot.entry.key == entry.key) {
+            if (member.entry.key == entry.key) {
                 const created = try copyWith(releases.allocator, existing, bit, .{ .entry = entry }, false);
                 Value.retain(entry.value);
                 return created;
             }
             // Two keys share this position, so separate them one level down.
-            const child = try pair(releases, depth + 1, slot.entry, entry);
+            const child = try pair(releases, depth + 1, member.entry, entry);
             added.* = true;
             return copyWith(releases.allocator, existing, bit, .{ .child = child }, true) catch |err| {
                 child.release(releases);
@@ -1002,14 +1002,14 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
                     child.release(releases);
                     return err;
                 };
-                node.slots()[0] = .{ .child = child };
+                node.members()[0] = .{ .child = child };
                 return node;
             }
             const node = try Node.create(releases.allocator, kept_bit | entry_bit, 0);
-            const slots = node.slots();
+            const members = node.members();
             const kept_first = kept_bit < entry_bit;
-            slots[if (kept_first) 0 else 1] = .{ .entry = kept };
-            slots[if (kept_first) 1 else 0] = .{ .entry = entry };
+            members[if (kept_first) 0 else 1] = .{ .entry = kept };
+            members[if (kept_first) 1 else 0] = .{ .entry = entry };
             Value.retain(kept.value);
             Value.retain(entry.value);
             return node;
@@ -1027,19 +1027,19 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
             pub fn advance(self: *RawEntryCursor) RawEntryProgress {
                 while (self.depth != 0) {
                     const frame = &self.stack[self.depth - 1];
-                    const slots = frame.node.slotsConst();
-                    if (frame.index == slots.len) {
+                    const members = frame.node.membersConst();
+                    if (frame.index == members.len) {
                         self.depth -= 1;
                         continue;
                     }
                     const index = frame.index;
                     frame.index += 1;
                     if (frame.node.isBranchAt(index)) {
-                        self.stack[self.depth] = .{ .node = slots[index].child, .index = 0 };
+                        self.stack[self.depth] = .{ .node = members[index].child, .index = 0 };
                         self.depth += 1;
                         continue;
                     }
-                    return .{ .item = slots[index].entry };
+                    return .{ .item = members[index].entry };
                 }
                 return .complete;
             }

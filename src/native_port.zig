@@ -126,7 +126,7 @@ pub const Limits = struct {
     message_capacity: u32 = 16,
     message_queue_bytes: u32 = 1024 * 1024,
     message_limits: port_message.Limits = .{},
-    builder_slots: usize = 4096,
+    builder_stack_capacity: usize = 4096,
     callback_quantum: WorkQuantum = .q256,
     construction_quantum: WorkQuantum = .q64,
 
@@ -146,7 +146,7 @@ pub const Limits = struct {
             self.ring_capacity == 0 or self.message_capacity == 0 or
             self.message_capacity > 16 or self.message_queue_bytes == 0 or
             self.message_limits.bytes == 0 or self.message_limits.nodes == 0 or
-            self.builder_slots == 0 or self.builder_slots > self.message_limits.nodes) return error.InvalidLimits;
+            self.builder_stack_capacity == 0 or self.builder_stack_capacity > self.message_limits.nodes) return error.InvalidLimits;
     }
 };
 
@@ -163,7 +163,7 @@ const Resource = transfers.Resource(Record, OwnerState, OwnerState.allocator, Ow
 
 const OwnerState = struct {
     fn builderLimits(self: *const OwnerState) message_builder.Limits {
-        return .{ .message = self.limits.message_limits, .stack_slots = self.limits.builder_slots, .work_quantum = self.limits.construction_quantum };
+        return .{ .message = self.limits.message_limits, .stack_capacity = self.limits.builder_stack_capacity, .work_quantum = self.limits.construction_quantum };
     }
 
     host: *const heap.HostCleanup,
@@ -209,8 +209,8 @@ pub const Owner = opaque {
             .controller => allocation: {
                 const count = limits.max_live_ports orelse return error.InvalidLimits;
                 const per_resource: usize = @min(limits.max_operations, abi.max_port_lanes) + 1 + @import("port-declarations").max_activities;
-                const slots = std.math.mul(usize, count, per_resource) catch return error.InvalidLimits;
-                const capacity = std.math.add(usize, slots, 1) catch return error.InvalidLimits;
+                const entries = std.math.mul(usize, count, per_resource) catch return error.InvalidLimits;
+                const capacity = std.math.add(usize, entries, 1) catch return error.InvalidLimits;
                 const executor = try controllers.Owner.init(host.allocator(), capacity);
                 break :allocation .{ .controller = executor };
             },
@@ -299,21 +299,21 @@ pub const Access = opaque {
 
 pub const Record = @import("port_service.zig").Resource;
 const ResourceLoans = struct {
-    slots: [16]?*Record.Lease = @splat(null),
+    loans: [16]?*Record.Lease = @splat(null),
     fn acquire(self: *ResourceLoans, target: *Record) error{ Closed, Overflow }!*ResourceBackend {
-        for (self.slots) |loan| if (loan) |held| {
+        for (self.loans) |loan| if (loan) |held| {
             if (held.adapter() == &target.adapter) return held.adapter();
         };
-        for (&self.slots) |*slot| if (slot.* == null) {
+        for (&self.loans) |*loan_entry| if (loan_entry.* == null) {
             const lease = try target.acquireLease();
-            slot.* = lease;
+            loan_entry.* = lease;
             return lease.adapter();
         };
         return error.Overflow;
     }
     fn release(self: *ResourceLoans) void {
-        for (&self.slots) |*slot| if (slot.*) |loan| {
-            slot.* = null;
+        for (&self.loans) |*loan_entry| if (loan_entry.*) |loan| {
+            loan_entry.* = null;
             loan.release();
         };
     }
@@ -447,10 +447,10 @@ pub const ResourceBackend = struct {
         }
         errdefer cell.controllers.deinit();
         errdefer for (cell.adapter.resource_pipes) |pipe| if (pipe) |transport| transport.release();
-        for (&cell.adapter.resource_pipes, 0..) |*slot, index| {
+        for (&cell.adapter.resource_pipes, 0..) |*pipe_entry, index| {
             const endpoint = instance.validated().endpoint(kind, @intCast(index), .resource) orelse continue;
             const transport = try Protocol.Transport.create(cell, .resource, @intCast(index), endpoint.transport);
-            slot.* = transport;
+            pipe_entry.* = transport;
         }
         cell.adapter.configuration = config.value();
         heap.retainValue(config.value());
@@ -467,7 +467,7 @@ const Protocol = struct {
         messages: message_transport.Pair,
         fn create(cell: *Record, endpoint_owner: enum { resource, exchange }, endpoint: u6, kind: @import("port-declarations").Transport) error{OutOfMemory}!Transport {
             // Construct the complete transport before storing its variant in
-            // an owning slot. Otherwise a failing initializer could leave a
+            // an owning field. Otherwise a failing initializer could leave a
             // tag whose payload was never initialized, and rollback would read
             // that payload.
             switch (kind) {

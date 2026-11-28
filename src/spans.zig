@@ -272,7 +272,7 @@ const SpanArchiveState = struct {
             defer std.Io.Threaded.mutexUnlock(&self.mutex);
             break :wanted try self.index.candidate();
         };
-        try self.ensureIndexSlot(allocator, wanted);
+        try self.ensureIndexPages(allocator, wanted);
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
         if (!self.index.claim(wanted)) return null;
@@ -284,7 +284,7 @@ const SpanArchiveState = struct {
     /// is held, so nothing allocates under the mutex. Concurrent callers may
     /// both prepare the same page. The caller whose page was not installed
     /// destroys it after it releases the lock.
-    fn ensureIndexSlot(
+    fn ensureIndexPages(
         self: *SpanArchiveState,
         allocator: std.mem.Allocator,
         identity: heap.CodeIdentity,
@@ -1838,7 +1838,7 @@ test "spans: one reclamation root has one code provenance owner" {
 
     // A receipt identifies one issuance independently of owner addresses: replaying the first
     // archive's receipt cannot detach the second's registration, so the
-    // surviving archive keeps recycling its slots.
+    // surviving archive keeps recycling its index entries.
     var stale: heap.HostOwner.CodeRetirementRegistration = @fromBackingInt(@intCast(1));
     owner.detachCodeRetirement(&stale);
     try std.testing.expectError(

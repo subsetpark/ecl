@@ -145,7 +145,7 @@ fn get(fiber: *Fiber) MachineError!void {
 /// The driver that returns one key's value, or the default. Searching a dict
 /// is bounded work over its entries, which justifies a driver. Creating the
 /// driver must not cost an allocation, so the driver uses the fiber's inline
-/// slot.
+/// driver storage.
 const GetDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     pub const inline_driver = true;

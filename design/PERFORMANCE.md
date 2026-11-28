@@ -1441,10 +1441,10 @@ that are logically undefined. LLVM turns that into `memset(dest, 0, @sizeOf)`,
 and on Linux the linked `memset` is compiler-rt's byte-at-a-time loop rather
 than glibc's. Three such stores ran once per element on every generic
 pervasion step: `ChunkStack.pop` emptying its inline `union(enum) { empty,
-item: Frame }` slot (824 bytes, introduced by the inline-first A/B above),
+item: Frame }` element (824 bytes, introduced by the inline-first A/B above),
 `Owned(PervadeCursor)` emptying its `?PervadeCursor` (944 bytes), and
 `ReductionDriver` setting its `?Owned(PervadeCursor)` to `null` (952 bytes).
-`ChunkStack` now pairs an undefined slot with a `first_full` flag, `Owned`
+`ChunkStack` now pairs an undefined element with a `first_full` flag, `Owned`
 pairs its payload with a `present` flag, and `ReductionDriver` holds a
 non-optional `Owned` that starts as `.none`. Emptying is a one-byte store.
 

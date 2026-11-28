@@ -54,9 +54,9 @@ pub const Devices = struct {
     /// reachable. This holds because the Session calls this function after its
     /// scheduler has stopped and its operand stack has been released.
     pub fn deinit(self: *Devices, releases: *heap.ReleaseDomain) void {
-        for (&self.values) |*slot| if (slot.*) |item| {
+        for (&self.values) |*entry| if (entry.*) |item| {
             releases.releaseValue(item);
-            slot.* = null;
+            entry.* = null;
         };
     }
 
@@ -68,13 +68,13 @@ pub const Devices = struct {
         if (device == .input and self.input.availability == .program_source) return error.ProgramSource;
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
-        const slot = &self.values[@backingInt(device)];
-        if (slot.* == null) slot.* = switch (device) {
+        const entry = &self.values[@backingInt(device)];
+        if (entry.* == null) entry.* = switch (device) {
             .input => try endpoints.Endpoint.create(Input, .reader, 0, &self.input),
             .output => try endpoints.Endpoint.create(Output, .writer, 1, &self.output),
             .diagnostics => try endpoints.Endpoint.create(Output, .writer, 2, &self.diagnostics),
         };
-        return slot.*.?;
+        return entry.*.?;
     }
 };
 

@@ -8,7 +8,7 @@
 //! scheduler step. Reads, writes, copies, and listings proceed in fixed-size
 //! steps. A mutation writes into a private sibling entry, and then publishes
 //! that entry with one atomic namespace operation. The driver owns every
-//! handle, every staging entry, and its operation slot until its bounded
+//! handle, every staging entry, and its admission permit until its bounded
 //! cleanup releases them.
 
 const std = @import("std");
@@ -961,7 +961,7 @@ const Driver = struct {
     }
 
     /// Checks the path grammar and the transfer limit, waits for an operation
-    /// slot, and acquires the root. All of these steps happen before any host
+    /// permit, and acquires the root. All of these steps happen before any host
     /// object is opened.
     fn authorize(self: *Driver, fiber: *Fiber) MachineError!driver_completion.Progress {
         if (self.operation == .open_dir) {
@@ -1153,8 +1153,8 @@ const Driver = struct {
             .failed => |reason| return self.fail(fiber, reason),
         };
         // The wait for a contended lock lasts as long as the other holder
-        // keeps the lock, and that holder may need an operation slot before
-        // it releases the lock. Therefore this driver releases its slot
+        // keeps the lock, and that holder may need an admission permit before
+        // it releases the lock. Therefore this driver releases its permit
         // before it waits.
         self.admission.release();
         self.state = .{ .waiting_lock = file };
@@ -1716,7 +1716,7 @@ const Driver = struct {
     /// Performs one bounded step of the driver's final cleanup per call. The
     /// cleanup closes handles, unlinks a staging entry that was not published,
     /// frees the listing storage one entry per step, and releases the
-    /// operation slot last.
+    /// admission permit last.
     pub fn advanceRetirement(
         releases: *heap.ReleaseDomain,
         allocator: std.mem.Allocator,

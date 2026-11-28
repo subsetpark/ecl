@@ -846,10 +846,10 @@ test "fs: the live-operation quota is released after each operation" {
         .roots = &.{.{ .name = "root", .absolute_path = scratch.path }},
         .limits = .{ .max_live_operations = 1 },
     };
-    // Sequential operations each take and release the single slot.
+    // Sequential operations each take and release the single permit.
     try expectStack(options, "`root \"file\" fs.read-text `root \"file\" fs.read-text `root \"file\" fs.exists?", "\"x\" \"x\" 1");
-    // Concurrent tasks contend for one slot. A contender waits for it rather
-    // than failing, so every outcome is success and the slot is free again
+    // Concurrent tasks contend for one permit. A contender waits for it rather
+    // than failing, so every outcome is success and the permit is free again
     // afterwards.
     const big = try allocator.alloc(u8, 512 * 1024);
     defer allocator.free(big);
@@ -965,7 +965,7 @@ test "fs: open writers and lock waiters hold no live-operation slot" {
         var scratch = try Scratch.init();
         defer scratch.deinit();
         const options: Config = .{ .roots = scratch.root_storage[0..], .limits = .{ .max_live_operations = 1 } };
-        // Two writers stay open across path operations under a one-slot limit.
+        // Two writers stay open across path operations under a one-permit limit.
         try runCase(options, config, "`root \"first\" fs.open-writer `first set `root \"second\" fs.open-writer `second set " ++
             "`root \"other\" \"x\" fs.publish-text first [65] fs.write-chunk second [66] fs.write-chunk " ++
             "first fs.commit-file second fs.commit-file " ++
@@ -975,7 +975,7 @@ test "fs: open writers and lock waiters hold no live-operation slot" {
     defer scratch.deinit();
     const options: Config = .{ .roots = scratch.root_storage[0..], .limits = .{ .max_live_operations = 1 } };
     // The waiter parks on the held lock before the holder's next path
-    // operation. If the waiter kept its slot, that operation could never be
+    // operation. If the waiter kept its permit, that operation could never be
     // admitted.
     try runCase(options, .{ .worker_pool = 2 },
         \\`root "mutex" fs.lock `holder set

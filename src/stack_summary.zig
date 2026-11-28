@@ -102,14 +102,14 @@ pub fn wordHasSummary(fiber: *Fiber, word: value.Symbol) error{OutOfMemory}!bool
     };
 }
 
-/// Returns the slot index of `address` in a table of `capacity` slots that
+/// Returns the bucket index of `address` in a table of `capacity` buckets that
 /// is keyed by address. The fiber's caches of list summaries and definition
 /// summaries are such tables.
 pub inline fn place(address: anytype, comptime capacity: usize) usize {
     return @intCast((@as(u64, @intFromPtr(address)) >> 4) *% 0x9E3779B97F4A7C15 >> comptime (64 - std.math.log2(capacity)));
 }
 
-/// Allocates the slots of such a table, each set to `empty`, the first time
+/// Allocates the buckets of such a table, each set to `empty`, the first time
 /// the table is written.
 pub fn ensurePlaces(
     comptime Entry: type,
@@ -137,18 +137,18 @@ pub fn failDefinitionsChanged(fiber: *Fiber) machine.MachineError {
 /// holds a reference to its quotation, so the address that the entry is
 /// keyed by cannot be reused by another quotation.
 ///
-/// The cache has a fixed number of slots, and a quotation is searched for in
-/// the `reach` slots starting at its own slot. Because of this, quotations
-/// whose slots collide each keep an entry, and two of them applied in one
+/// The cache has a fixed number of buckets, and a quotation is searched for in
+/// the `reach` buckets starting at its own bucket. Because of this, quotations
+/// whose buckets collide each keep an entry, and two of them applied in one
 /// loop are not walked again on every iteration. A quotation that finds all
-/// of those slots taken replaces the entry in its own slot. As a result, the
+/// of those buckets taken replaces the entry in its own bucket. As a result, the
 /// fiber holds references to at most `capacity` quotations that it would
 /// otherwise have released, and every operation is bounded by `reach`.
 pub const Cache = struct {
     const capacity = 128;
     const reach = 8;
     const Entry = struct {
-        /// The quotation, or null for an empty slot.
+        /// The quotation, or null for an empty bucket.
         quotation: ?*Header = null,
         exact: bool = false,
         consumed: u8 = 0,
@@ -171,8 +171,8 @@ pub const Cache = struct {
     }
 
     /// Returns the entry that holds `quotation`, or the first empty entry within
-    /// `reach` of its slot. Returns null when every slot within reach holds
-    /// another quotation. Entries are removed only all together, so an empty slot
+    /// `reach` of its bucket. Returns null when every bucket within reach holds
+    /// another quotation. Entries are removed only all together, so an empty bucket
     /// ends the search.
     inline fn entryFor(self: *const Cache, quotation: *const Header) ?*Entry {
         var index = place(quotation, capacity);
@@ -261,15 +261,15 @@ const BodySummary = union(enum) {
 ///    directory also loads a later publication value, and the old entry no
 ///    longer matches.
 ///
-/// The cache has one entry per slot and a fixed number of slots, so every
-/// operation is bounded by that constant. A body whose slot is occupied
+/// The cache has one entry per bucket and a fixed number of buckets, so every
+/// operation is bounded by that constant. A body whose bucket is occupied
 /// replaces the entry there, even an entry for a walk in progress. Such a
 /// walk is then still bounded by the number of forms it may visit, as every
 /// walk is.
 pub const Bodies = struct {
     const capacity = 64;
     const Entry = struct {
-        /// The definition, or null for an empty slot.
+        /// The definition, or null for an empty bucket.
         definition: ?*const env.Definition = null,
         summary: BodySummary = .unread,
     };
@@ -396,7 +396,7 @@ fn Counting(comptime bounds: lower.Policy) type {
         const Self = @This();
         pub const Payload = void;
         pub const policy = bounds;
-        const Item = lower.Slot(void);
+        const Item = lower.StackValue(void);
 
         pub fn constant(_: *Self, _: value.Value) ?void {}
 

@@ -355,7 +355,7 @@ pub fn decideScope(before: Scope, event: ScopeEvent) TransitionError!ScopeDecisi
 }
 
 /// The admission state of one evaluation. At most `limit` evaluations hold a
-/// slot, and the rest wait in first-come order in a queue that the shell
+/// permit, and the rest wait in first-come order in a queue that the shell
 /// owns. An evaluation that is being cancelled runs outside admission, so
 /// cancellation never waits behind the work that it stops.
 pub const AdmissionNode = enum { idle, waiting, granted };
@@ -364,7 +364,7 @@ pub const AdmissionPool = struct {
     admitted: usize,
     limit: usize,
     queue_empty: bool,
-    /// Whether reclamation is behind. While it is, no new slot is granted.
+    /// Whether reclamation is behind. While it is, no new permit is granted.
     backpressured: bool,
 };
 
@@ -389,7 +389,7 @@ pub fn decideAcquire(pool: AdmissionPool, node: AdmissionNode, cancelling: bool)
     return switch (node) {
         .granted => .{ .node = .granted, .admitted = pool.admitted, .queue = .none, .run = true },
         .waiting => .{ .node = .waiting, .admitted = pool.admitted, .queue = .none, .run = false },
-        // A new evaluation takes a free slot directly only when no evaluation
+        // A new evaluation takes a free permit directly only when no evaluation
         // is waiting, so it can never get ahead of the queue.
         .idle => if (pool.queue_empty and !pool.backpressured and pool.admitted < pool.limit)
             .{ .node = .granted, .admitted = pool.admitted + 1, .queue = .none, .run = true }
@@ -398,7 +398,7 @@ pub fn decideAcquire(pool: AdmissionPool, node: AdmissionNode, cancelling: bool)
     };
 }
 
-/// Whether one grant step of the scheduler gives the head of the queue a slot.
+/// Whether one grant step of the scheduler gives the head of the queue a permit.
 pub fn decideGrant(pool: AdmissionPool) bool {
     return !pool.queue_empty and !pool.backpressured and pool.admitted < pool.limit;
 }
@@ -406,7 +406,7 @@ pub fn decideGrant(pool: AdmissionPool) bool {
 pub const ReleaseDecision = struct { node: AdmissionNode, admitted: usize };
 
 /// Decides what happens when an evaluation's slice returns. An evaluation
-/// that was cancelled and bypassed admission holds no slot to release.
+/// that was cancelled and bypassed admission holds no permit to release.
 pub fn decideRelease(pool: AdmissionPool, node: AdmissionNode) TransitionError!ReleaseDecision {
     return switch (node) {
         .granted => .{ .node = .idle, .admitted = pool.admitted - 1 },
@@ -523,7 +523,7 @@ const AdmissionModel = struct {
             .acquire => |node| {
                 if (self.running[node]) return false;
                 const decision = decideAcquire(self.pool(), self.state[node], self.cancelled[node]);
-                // A newcomer takes a slot directly only when nobody waits.
+                // A newcomer takes a permit directly only when nobody waits.
                 if (self.state[node] == .idle and decision.node == .granted)
                     try std.testing.expectEqual(@as(usize, 0), self.queue_len);
                 switch (decision.queue) {
@@ -573,7 +573,7 @@ const AdmissionModel = struct {
             if (state == .granted) granted += 1;
             if (state == .waiting) {
                 waiting += 1;
-                // Cancellation never leaves an evaluation waiting for a slot.
+                // Cancellation never leaves an evaluation waiting for a permit.
                 try std.testing.expect(!cancelled);
                 try std.testing.expect(std.mem.indexOfScalar(u8, self.queue[0..self.queue_len], @intCast(node)) != null);
             }

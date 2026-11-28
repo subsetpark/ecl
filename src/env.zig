@@ -63,11 +63,11 @@ pub const Visibility = enum { public, private };
 /// counts computed from it.
 pub const ValidatedEffect = struct {
     quotation: *EffectQuotation,
-    /// The number of named slots before `--`. If the part before `--`
+    /// The number of named elements before `--`. If the part before `--`
     /// contains a row (`...`), the word consumes at least this many values.
     /// Otherwise it consumes exactly this many.
     inputs: u32,
-    /// The number of named slots after `--`. If the part after `--` contains
+    /// The number of named elements after `--`. If the part after `--` contains
     /// a row (`...`), the word leaves at least this many values. Otherwise it
     /// leaves exactly this many.
     outputs: u32,
@@ -117,14 +117,14 @@ pub const ValidatedEffect = struct {
 
 pub const Effect = ValidatedEffect;
 
-/// The maximum nesting depth of an effect. Each slot that is itself an
+/// The maximum nesting depth of an effect. Each element that is itself an
 /// effect, such as `(a -- b)`, adds one level.
 pub const max_effect_depth = 8;
 
 /// The result of validating one level of an effect. `split` is the index of
 /// `--` within the level. `before_row` and `after_row` record whether the part
 /// before or after `--` contains a row (`...`). When a part contains a row,
-/// its named slots are a minimum count instead of an exact count.
+/// its named elements are a minimum count instead of an exact count.
 pub const EffectShape = struct {
     split: usize,
     before_row: bool,
@@ -137,11 +137,11 @@ pub const EffectShape = struct {
 /// effect text at compile time. Because both validators use these rules, they
 /// cannot disagree.
 ///
-/// The grammar is as follows. Each slot is a word or a nested effect. Each
+/// The grammar is as follows. Each element is a word or a nested effect. Each
 /// level contains exactly one `--`. The part before `--` and the part after
 /// it each contain `...` at most once. A word ending in `:` is a label, and a
-/// label is allowed only as the first slot of a nested effect. Every slot is
-/// one element of the list, so the index of `--` in the top level determines
+/// label is allowed only as the first element of a nested effect. Every
+/// element is one item of the list, so the index of `--` in the top level determines
 /// the word's arity.
 pub const EffectLevel = struct {
     nested: bool,
@@ -150,7 +150,7 @@ pub const EffectLevel = struct {
     before_row: bool = false,
     after_row: bool = false,
 
-    /// Records one word slot. Returns false if the word breaks the grammar.
+    /// Records one word element. Returns false if the word breaks the grammar.
     pub fn admitWord(self: *EffectLevel, spelling: []const u8) bool {
         const index = self.index;
         self.index += 1;
@@ -174,7 +174,7 @@ pub const EffectLevel = struct {
         return true;
     }
 
-    /// Records one nested-effect slot. The caller validates the nested effect
+    /// Records one nested-effect element. The caller validates the nested effect
     /// as a separate level.
     pub fn admitNested(self: *EffectLevel) void {
         self.index += 1;
@@ -204,7 +204,7 @@ pub const EffectGrammar = struct {
     /// Starts validating the first `end` elements of `effect`. For a
     /// definition's annotation, the caller passes an `end` that stops before
     /// the documentation marker, so the marker and the docstring are not
-    /// validated as slots. Returns null if `effect` is not a generic list.
+    /// validated as elements. Returns null if `effect` is not a generic list.
     pub fn init(effect: *value.ListHandle, end: usize) ?EffectGrammar {
         if (effect.kind() != .generic_spine) return null;
         var grammar: EffectGrammar = .{};
@@ -1279,8 +1279,8 @@ fn RadixTable(comptime Id: type, comptime Item: type) type {
         }
 
         fn deinit(self: *Self, allocator: std.mem.Allocator) void {
-            for (&self.branches) |*branch_slot| if (branch_slot.load(.acquire)) |branch| {
-                for (&branch.leaves) |*leaf_slot| if (leaf_slot.load(.acquire)) |leaf|
+            for (&self.branches) |*branch_pointer| if (branch_pointer.load(.acquire)) |branch| {
+                for (&branch.leaves) |*leaf_pointer| if (leaf_pointer.load(.acquire)) |leaf|
                     allocator.destroy(leaf);
                 allocator.destroy(branch);
             };
@@ -1381,7 +1381,7 @@ const EnvState = struct {
         // Core is a fixed input, and `core_capacity_hint` leaves ample room
         // for it. A full table therefore means a defect in bootstrap, not a
         // condition that can happen at run time.
-        if (self.core.count() * 2 >= self.core.slots.len) return error.OutOfMemory;
+        if (self.core.count() * 2 >= self.core.buckets.len) return error.OutOfMemory;
         var lookup = self.core.rawLookup(name);
         const existing = poll.drive(?*Definition, &lookup, .{});
         if (existing != null) return error.Duplicate;
