@@ -40,7 +40,7 @@ pub const doc =
     \\before duplicates are removed. All responses in a redirect chain count against the same
     \\inbound limits, and the body limits also apply to chunked and compressed transfers. For each
     \\request, the response transport holds at most 64 KiB, and the backend uses at most 16 MiB of
-    \\scratch memory. A request keeps its slot until its response has been built and its cleanup
+    \\scratch memory. A request keeps its admission permit until its response has been built and its cleanup
     \\has finished. A request that exceeds a limit raises `` `overflow `` with the target URL in
     \\the error data, and an allocation failure raises `OutOfMemory`. The configuration is
     \\internal, so no request field or command-line option changes it.

@@ -129,7 +129,7 @@ test "effect returns a binding's declared effect, or () when it declares none" {
     );
 }
 
-test "nested effects describe quotation slots, labelled or bare" {
+test "nested effects describe quotation elements, labelled or bare" {
     try support.expectStack(
         "(xs (a -- b) -- ys) (pop) `apply-one def " ++
             "(l (q: ... a -- ...) -- l) (pop) `rows def " ++
@@ -177,13 +177,13 @@ test "an after-row row makes named outputs a minimum the boundary still checks" 
     try expectErrorContains(&runtime, "pop 1 tails.same", "declared (1 -- at least 2); seeded 1, observed 1");
 }
 
-test "a nested effect is one slot of a module word's checked arity" {
+test "a nested effect is one element of a module word's checked arity" {
     var runtime_inputs = try runtime_fixture.Fixture.init();
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    try expectOk(&runtime, "(((a -- b) x -- y) (pop) `keep-first def) `slots @defm " ++
-        "(1) 2 slots.keep-first (1) match?");
+    try expectOk(&runtime, "(((a -- b) x -- y) (pop) `keep-first def) `elements @defm " ++
+        "(1) 2 elements.keep-first (1) match?");
     var display = try runtime.stackDisplay();
     defer display.deinit();
     try std.testing.expectEqualStrings("1", display.bytes());
@@ -347,11 +347,11 @@ test "recognized malformed annotations are domain errors" {
         .{ .name = "combined extra doc", .source = "(a -- b : \"a\" \"b\") (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "top-level label", .source = "(q: -- b) (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "label not first", .source = "(a (x q: -- y) -- b) (1) `x def", .kind = "domain", .word = "def" },
-        .{ .name = "lone colon slot", .source = "(a (: x -- y) -- b) (1) `x def", .kind = "domain", .word = "def" },
+        .{ .name = "lone colon element", .source = "(a (: x -- y) -- b) (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "nested doc", .source = "(a (x -- y : \"d\") -- b) (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "nested without separator", .source = "(a (x y) -- b) (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "two nested after rows", .source = "(a (x -- ... y ...) -- b) (1) `x def", .kind = "domain", .word = "def" },
-        .{ .name = "nonword nested slot", .source = "(a (1 -- y) -- b) (1) `x def", .kind = "domain", .word = "def" },
+        .{ .name = "nonword nested element", .source = "(a (1 -- y) -- b) (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "two before rows", .source = "(... a ... -- b) (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "two after rows", .source = "(a -- ... b ...) (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "two nested before rows", .source = "(a (... x ... -- y) -- b) (1) `x def", .kind = "domain", .word = "def" },

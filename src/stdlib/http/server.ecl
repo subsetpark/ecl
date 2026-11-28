@@ -686,7 +686,8 @@
 
  ### defp serve-step
  (listener config handler tasks -- listener config handler tasks :
-  "Wait for a free slot when the in-flight cap is reached, then accept one more connection.")
+  "Wait until a connection finishes when the in-flight cap is reached, then accept one more
+   connection.")
  (|listener config handler tasks|
   listener config handler
   tasks dup len config `max-in-flight at >= (reap-one) when
@@ -720,8 +721,8 @@
      more bytes receive a 431 response.
    - `` `max-body-bytes `` (1048576): the largest `Content-Length` accepted; a larger one receives a
      413 response before any body byte is read.
-   - `` `max-in-flight `` (128): the most connections served at once; accepting waits for a free
-     slot.
+   - `` `max-in-flight `` (128): the most connections served at once; accepting waits until one
+     finishes.
    - `` `read-timeout-ms `` (10000): the deadline for reading one whole request; when it expires,
      the server responds with 408.
    - `` `on-failure `` (`(str io.eprint)`): a `( error -- )` quotation applied to the error of every

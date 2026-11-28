@@ -1072,7 +1072,7 @@ test "module source: construction refusal reaches helper words and nested attemp
     try std.testing.expectEqualStrings("{ok [1]}", after.bytes());
 }
 
-test "module: core-qualified words link to core's slot wherever they are written" {
+test "module: core-qualified words link to core's link wherever they are written" {
     var runtime_inputs = try runtime_fixture.Fixture.init();
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);

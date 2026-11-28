@@ -73,7 +73,7 @@ pub const doc =
     \\64 KiB steps. An entry count (100,000) and the total bytes of the names (64 MiB) bound a
     \\listing. A session runs at most 64 path operations at once. Further operations wait in
     \\arrival order, and the wait can be cancelled. Operations on an open writer, cursor, or stage,
-    \\and the wait for a contended lock, do not hold one of those 64 slots. A mutation writes the
+    \\and the wait for a contended lock, do not hold one of those 64 permits. A mutation writes the
     \\complete contents into a private sibling entry and then publishes them with one atomic
     \\namespace operation, so a failure or cancellation before the commit leaves the destination
     \\unchanged. The staged contents are flushed to the device before publication, so a crash
@@ -960,7 +960,7 @@ const Driver = struct {
         }
     }
 
-    /// Checks the path grammar and the transfer limit, waits for an operation
+    /// Checks the path grammar and the transfer limit, waits for an admission
     /// permit, and acquires the root. All of these steps happen before any host
     /// object is opened.
     fn authorize(self: *Driver, fiber: *Fiber) MachineError!driver_completion.Progress {

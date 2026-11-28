@@ -960,7 +960,7 @@ test "fs: streaming publication enforces total limits and rollback" {
     try scratch.expectNoStaging(".");
 }
 
-test "fs: open writers and lock waiters hold no live-operation slot" {
+test "fs: open writers and lock waiters hold no admission permit" {
     for ([_]session.Config{ .cooperative, .{ .worker_pool = 1 }, .{ .worker_pool = 4 } }) |config| {
         var scratch = try Scratch.init();
         defer scratch.deinit();

@@ -19,7 +19,7 @@
 
     A listener takes a connection from the kernel backlog only while an accept is active and
     connection capacity is available. When the connection capacity is full, an accept parks until a
-    connection closes, and a waiting accept does not hold a connection slot. The resource's
+    connection closes, and a waiting accept does not hold a connection permit. The resource's
     operation capacity also bounds how many operations may be admitted, and further callers park.
     Competing accepts receive distinct connections; a connection is never delivered to more than one
     of them. A peer that aborts before it is accepted is skipped. The runtime does not retry a
@@ -70,8 +70,8 @@
  (listener -- connection :
   "Wait for a peer, and claim the accepted connection for the calling task scope. An accepted
    connection remains usable after its listener closes. When the host connection capacity is full,
-   `accept` waits until a slot is free. Competing accepts receive distinct connections. A value that
-   is not a listener raises `` `type ``. An abortive close of the listener, such as `port.close`,
+   `accept` waits until one closes. Competing accepts receive distinct connections. A value that is
+   not a listener raises `` `type ``. An abortive close of the listener, such as `port.close`,
    cancels the accepts in progress; `port.shutdown` may instead make them raise `` `io `` for the
    closed backend. A new call after the listener has closed raises `` `io ``. Socket or buffer
    exhaustion and host failures raise `` `io ``. Cancelling an accept closes any connection that the
