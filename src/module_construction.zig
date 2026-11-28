@@ -1,4 +1,4 @@
-//! Module construction: re-scoping a `@defm` body, sealing the image it
+//! Module construction: relinking a `@defm` body, sealing the image it
 //! stages, and publishing it.
 const std = @import("std");
 const value = @import("value.zig");
@@ -31,24 +31,24 @@ pub fn begin(
     defer body.deinit(fiber.releases, fiber.allocator);
     const registry = fiber.inherited.registry;
     const word = fiber.active_word;
-    const scope = try fiber.environment.moduleRoot(name);
-    var candidate = try registry.createImage(scope, registrant);
+    const identity = try fiber.environment.moduleRoot(name);
+    var candidate = try registry.createImage(identity, registrant);
     errdefer candidate.deinit();
     if (doc) |document| candidate.document(document);
     // Every word in the body refers to the module by name. A specialized
     // leaf holds no symbol and no container, so it opens the boundary
-    // unchanged in this step; any other body is re-scoped, which is
+    // unchanged in this step; any other body is relinked, which is
     // user-sized and therefore ordinary resumable scheduler work: the driver
     // holds the candidate image and the source body until the copy is
     // finished and the boundary can open.
     if (body.borrow().kind() != .generic_spine)
         return via.openImageBoundary(&candidate, word, body.take());
-    var cursor = heap.Owned(spans.SpanArchive.RescopeCursor).init(
-        try fiber.archive.rescopeCursor(body.take(), fiber.rootLinker(scope.id)),
+    var cursor = heap.Owned(spans.SpanArchive.RelinkCursor).init(
+        try fiber.archive.relinkCursor(body.take(), fiber.rootLinker(identity.id)),
     );
     defer cursor.deinit(fiber.releases, fiber.allocator);
     try via.startDriver(ConstructionDriver{
-        .state = .init(.{ .rescope = .{
+        .state = .init(.{ .relink = .{
             .image = .init(candidate.move()),
             .cursor = .init(cursor.take()),
         } }),
@@ -70,7 +70,7 @@ fn advanceRegistration(
     };
 }
 
-/// The user-sized half of opening a module construction: re-scoping its
+/// The user-sized half of opening a module construction: relinking its
 /// body.
 ///
 /// It is proportional to what the program wrote, so it may not run to
@@ -81,11 +81,11 @@ const ConstructionDriver = struct {
     pub const address_stable_driver = {};
     pub const ownership: heap.DriverOwnership = .fields;
     const State = union(enum) {
-        /// The re-scoping pass owns its source body, and the candidate image
+        /// The relinking pass owns its source body, and the candidate image
         /// waits for the copy it will run.
-        rescope: struct {
+        relink: struct {
             image: heap.Owned(modules.OwnedImage),
-            cursor: heap.Owned(spans.SpanArchive.RescopeCursor),
+            cursor: heap.Owned(spans.SpanArchive.RelinkCursor),
         },
         /// The boundary exists; completion is polled in the next step.
         opened,
@@ -96,9 +96,9 @@ const ConstructionDriver = struct {
             allocator: std.mem.Allocator,
         ) void {
             switch (self.*) {
-                .rescope => |*rescope| {
-                    rescope.cursor.deinit(releases, allocator);
-                    rescope.image.deinit(releases, allocator);
+                .relink => |*relink| {
+                    relink.cursor.deinit(releases, allocator);
+                    relink.image.deinit(releases, allocator);
                 },
                 .opened => {},
             }
@@ -114,18 +114,18 @@ const ConstructionDriver = struct {
     pub fn advance(via: *Construction, self: *ConstructionDriver) MachineError!WorkProgress {
         const fiber = via.fiber();
         switch (self.state.borrowMut().*) {
-            .rescope => |*rescope| {
-                const progress = try rescope.cursor.borrowMut().advance(fiber.workBudget());
+            .relink => |*relink| {
+                const progress = try relink.cursor.borrowMut().advance(fiber.workBudget());
                 const copy = switch (progress) {
                     .pending => return .stepped,
                     .complete => |header| header,
                 };
-                rescope.cursor.deinit(fiber.releases, fiber.allocator);
+                relink.cursor.deinit(fiber.releases, fiber.allocator);
                 // The open consumes the copy on success and failure alike, and
                 // the image only once the boundary owns it; on failure the
                 // image stays here for the state's own release.
-                try via.openImageBoundary(rescope.image.borrowMut(), self.word, copy);
-                rescope.image.deinit(fiber.releases, fiber.allocator);
+                try via.openImageBoundary(relink.image.borrowMut(), self.word, copy);
+                relink.image.deinit(fiber.releases, fiber.allocator);
                 self.state.borrowMut().* = .opened;
                 return .stepped;
             },

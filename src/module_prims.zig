@@ -169,8 +169,8 @@ fn importAs(comptime visibility: env.Visibility) env.PrimitiveImpl {
 
 fn importWord(fiber: *Fiber, visibility: env.Visibility) MachineError!void {
     try fiber.require(2);
-    const scope = try fiber.definitionScope();
-    if (visibility == .private and (fiber.environment.rootOf(scope) != .module or fiber.stagingImage(scope) == null))
+    const root = try fiber.definitionRoot();
+    if (visibility == .private and (fiber.environment.rootOf(root) != .module or fiber.stagingImage(root) == null))
         return fiber.fail(.domain, "importp is legal only in a module root under construction");
     var requested = try fiber.popList();
     errdefer requested.deinit();
@@ -194,7 +194,7 @@ const ImportDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     requested: heap.Owned(Value),
     prepared: heap.Owned([]intern.BindingName),
-    scope: env.RootId,
+    root: env.RootId,
     visibility: env.Visibility,
     module_validation: intern.ModuleNameCursor,
     module_name: ?intern.ModuleName = null,
@@ -213,7 +213,7 @@ const ImportDriver = struct {
         return .{
             .requested = .init(requested),
             .prepared = .init(prepared),
-            .scope = fiber.currentScope(),
+            .root = fiber.currentRoot(),
             .visibility = visibility,
             .module_validation = .init(module_id),
         };
@@ -263,11 +263,11 @@ const ImportDriver = struct {
                 .binding = binding,
                 .visibility = self.visibility,
             };
-            switch (fiber.environment.rootOf(self.scope)) {
+            switch (fiber.environment.rootOf(self.root)) {
                 // A module stages its imports with its definitions; a name
                 // introduced twice fails construction.
                 .module => {
-                    const image = fiber.stagingImage(self.scope) orelse return fiber.fail(
+                    const image = fiber.stagingImage(self.root) orelse return fiber.fail(
                         .domain,
                         "module imports are legal only while the module is under construction",
                     );

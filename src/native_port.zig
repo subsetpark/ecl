@@ -152,7 +152,7 @@ fn semanticFailure(failure: Failure) byte_transport.Failure {
     };
 }
 
-const Resource = transfers.Resource(Cell, OwnerState, OwnerState.allocator, OwnerState.reserveLive, OwnerState.releaseLive);
+const Resource = transfers.Resource(Record, OwnerState, OwnerState.allocator, OwnerState.reserveLive, OwnerState.releaseLive);
 
 const OwnerState = struct {
     fn builderLimits(self: *const OwnerState) message_builder.Limits {
@@ -269,15 +269,15 @@ pub const Access = opaque {
         const identity = owner.identity;
         owner.identity +%= 1;
         unlock(&owner.mutex);
-        const item = resource_api.Resource.create(Cell, .staged, identity, cell) catch |err| {
+        const item = resource_api.Resource.create(Record, .staged, identity, cell) catch |err| {
             cell.releasePort();
             return err;
         };
         errdefer heap.hostDomain(owner.host).releaseValue(item);
         return self.publish(cell, item, scope);
     }
-    fn publish(_: *Access, cell: *Cell, item: Value, scope: *scheduler.TaskScope) CreateError!Value {
-        cell.controllers.start(.{scope}, Cell.prepareStartup, Cell.run, Cell.abortStartup) catch |err| return switch (err) {
+    fn publish(_: *Access, cell: *Record, item: Value, scope: *scheduler.TaskScope) CreateError!Value {
+        cell.controllers.start(.{scope}, Record.prepareStartup, Record.run, Record.abortStartup) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.ScopeClosing => error.ScopeClosing,
             error.Io, error.Closed => error.Io,
@@ -286,10 +286,10 @@ pub const Access = opaque {
     }
 };
 
-pub const Cell = @import("port_service.zig").Resource;
+pub const Record = @import("port_service.zig").Resource;
 const ResourceLoans = struct {
-    slots: [16]?*Cell.Lease = @splat(null),
-    fn acquire(self: *ResourceLoans, target: *Cell) error{ Closed, Overflow }!*ResourceBackend {
+    slots: [16]?*Record.Lease = @splat(null),
+    fn acquire(self: *ResourceLoans, target: *Record) error{ Closed, Overflow }!*ResourceBackend {
         for (self.slots) |loan| if (loan) |held| {
             if (held.adapter() == &target.adapter) return held.adapter();
         };
@@ -334,10 +334,10 @@ pub const ResourceBackend = struct {
         self.owner.identity +%= 1;
         return identity;
     }
-    pub fn retire(_: *ResourceBackend, cell: *Cell) void {
+    pub fn retire(_: *ResourceBackend, cell: *Record) void {
         Resource.retire(cell);
     }
-    pub fn destroy(self: *ResourceBackend, cell: *Cell) void {
+    pub fn destroy(self: *ResourceBackend, cell: *Record) void {
         if (self.configuration) |config| heap.hostDomain(self.owner.host).releaseValue(config);
         for (self.resource_pipes) |pipe| if (pipe) |transport| transport.release();
         self.message_budget.release();
@@ -348,12 +348,12 @@ pub const ResourceBackend = struct {
     pub fn initState(self: *ResourceBackend) void {
         self.definition.wire.init_state.?(self.backend.ptr);
     }
-    pub fn initializeBackend(self: *ResourceBackend, cell: *Cell) void {
+    pub fn initializeBackend(self: *ResourceBackend, cell: *Record) void {
         var ctx: ControllerContext = .{ .cell = cell, .invocation = .initialize };
         defer ctx.deinit();
         self.definition.wire.initialize.?(self.backend.ptr, &controller_table, &ctx);
     }
-    pub fn runActivity(self: *ResourceBackend, cell: *Cell, index: u32) void {
+    pub fn runActivity(self: *ResourceBackend, cell: *Record, index: u32) void {
         const activity = self.definition.execution.controller.activities[index].?;
         var ctx: ControllerContext = .{ .cell = cell, .invocation = .{ .activity = .{ .index = index } } };
         defer ctx.deinit();
@@ -365,7 +365,7 @@ pub const ResourceBackend = struct {
             if (ctx.invocation.activity.failure) |failure| pair.fail(semanticFailure(failure), endpoint.direction == .input) else if (endpoint.direction == .input) pair.fail(.init(.io, "native input consumer completed"), true) else pair.finish();
         }
     }
-    pub fn advanceInitialize(self: *ResourceBackend, cell: *Cell) scheduler.Cooperative.Progress {
+    pub fn advanceInitialize(self: *ResourceBackend, cell: *Record) scheduler.Cooperative.Progress {
         if (self.initialization_context == null) {
             const ctx = self.allocator().create(ControllerContext) catch {
                 cell.failInitialization(.out_of_memory);
@@ -391,7 +391,7 @@ pub const ResourceBackend = struct {
             self.allocator().destroy(ctx);
         }
     }
-    pub fn advanceCleanup(self: *ResourceBackend, cell: *Cell) scheduler.Cooperative.Progress {
+    pub fn advanceCleanup(self: *ResourceBackend, cell: *Record) scheduler.Cooperative.Progress {
         self.retireInitializationContext();
         var ctx: ControllerContext = .{ .cell = cell, .invocation = .cleanup };
         ctx.beginCooperativeSlice();
@@ -416,13 +416,13 @@ pub const ResourceBackend = struct {
         self.definition.wire.cleanup.?(self.backend.ptr);
         self.input_loans.release();
     }
-    pub fn shutdown(self: *ResourceBackend, cell: *Cell) ?byte_transport.Failure {
+    pub fn shutdown(self: *ResourceBackend, cell: *Record) ?byte_transport.Failure {
         var ctx: ControllerContext = .{ .cell = cell, .invocation = .{ .shutdown = null } };
         defer ctx.deinit();
         self.definition.wire.shutdown.?(self.backend.ptr, &controller_table, &ctx);
         return if (ctx.invocation.shutdown) |failure| semanticFailure(failure) else null;
     }
-    fn initializeAllocation(cell: *Cell, owner: *OwnerState, instance: *native.ModuleInstance, kind: u32, config: *const port_message.Validated, worker: *const scheduler.WorkerScheduler) error{ OutOfMemory, InvalidLimits, Io }!void {
+    fn initializeAllocation(cell: *Record, owner: *OwnerState, instance: *native.ModuleInstance, kind: u32, config: *const port_message.Validated, worker: *const scheduler.WorkerScheduler) error{ OutOfMemory, InvalidLimits, Io }!void {
         const memory = owner.host.allocator();
         const definition = instance.validated().port(kind).?;
         const state = try memory.alignedAlloc(u8, .@"64", definition.wire.state_size);
@@ -454,7 +454,7 @@ const Protocol = struct {
     const Transport = union(enum) {
         bytes: byte_transport.Pair,
         messages: message_transport.Pair,
-        fn create(cell: *Cell, endpoint_owner: enum { resource, exchange }, endpoint: u6, kind: @import("port-declarations").Transport) error{OutOfMemory}!Transport {
+        fn create(cell: *Record, endpoint_owner: enum { resource, exchange }, endpoint: u6, kind: @import("port-declarations").Transport) error{OutOfMemory}!Transport {
             // Construct a complete transport before publishing its variant in
             // an owning slot. Fallible arm initializers can otherwise expose
             // a tag whose payload was never initialized during rollback.
@@ -507,7 +507,7 @@ const Protocol = struct {
         }
     };
 
-    fn init(cell: *Cell, endpoints: u64, parameters: *const port_message.Validated) error{OutOfMemory}!Protocol {
+    fn init(cell: *Record, endpoints: u64, parameters: *const port_message.Validated) error{OutOfMemory}!Protocol {
         heap.retainValue(parameters.value());
         var result: Protocol = .{ .parameters = parameters.value() };
         errdefer result.deinit(cell);
@@ -520,7 +520,7 @@ const Protocol = struct {
         }
         return result;
     }
-    fn deinit(self: *Protocol, cell: *Cell) void {
+    fn deinit(self: *Protocol, cell: *Record) void {
         for (self.pipes) |pipe| if (pipe) |pair| pair.release();
         heap.hostDomain(cell.adapter.owner.host).releaseValue(self.parameters);
     }
@@ -529,7 +529,7 @@ const Protocol = struct {
 pub const Operation = @import("port_operation.zig").Exchange;
 pub const OperationBackend = struct {
     const ControllerFailure = struct { value: Failure, disposition: enum { operation, resource } };
-    cell: *Cell,
+    cell: *Record,
     code: u32,
     lane: u32,
     protocol: Protocol,
@@ -563,7 +563,7 @@ pub const OperationBackend = struct {
             .bytes => {},
         };
     }
-    pub fn prepare(cell: *Cell, code: u32, lane: u32, endpoints: u64, mode: @import("port_operation.zig").Mode, parameters: *const port_message.Validated, queue: *Operation.Lane) error{OutOfMemory}!*Operation.Prepared {
+    pub fn prepare(cell: *Record, code: u32, lane: u32, endpoints: u64, mode: @import("port_operation.zig").Mode, parameters: *const port_message.Validated, queue: *Operation.Lane) error{OutOfMemory}!*Operation.Prepared {
         var protocol = try Protocol.init(cell, endpoints, parameters);
         errdefer protocol.deinit(cell);
         const terminal_value = try results.Result.create(cell.adapter.owner.host);
@@ -637,7 +637,7 @@ pub const OperationBackend = struct {
     fn stageChild(self: *OperationBackend, operation: *Operation, kind: u32, configuration: *const port_message.Validated, dependency: abi.ChildDependency) CreateError!Value {
         const item = try self.startChild(operation, kind, configuration, dependency, .controller);
         errdefer heap.hostDomain(self.cell.adapter.owner.host).releaseValue(item);
-        const cell = resource_api.Resource.project(Cell, item).?;
+        const cell = resource_api.Resource.project(Record, item).?;
         std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
         defer std.Io.Threaded.mutexUnlock(&cell.mutex);
         while (cell.phase == .reserved or cell.phase == .initializing) cell.changed.waitUncancelable(io(), &cell.mutex);
@@ -656,7 +656,7 @@ pub const OperationBackend = struct {
         const provisional = try operation.childGroup();
         const inherited = if (dependency == .inherited) try parent.inheritChildGroup() else null;
         defer if (inherited) |group| group.release();
-        const dependent: ?Cell.Parent = .{ .cell = parent, .group = try parent.childGroup(), .lifetime = switch (dependency) {
+        const dependent: ?Record.Parent = .{ .cell = parent, .group = try parent.childGroup(), .lifetime = switch (dependency) {
             .dependent => .resource,
             .independent => .initialization,
             .inherited => .{ .inherited = inherited },
@@ -674,14 +674,14 @@ pub const OperationBackend = struct {
         const identity = owner.identity;
         owner.identity +%= 1;
         std.Io.Threaded.mutexUnlock(&owner.mutex);
-        const item = resource_api.Resource.create(Cell, .staged, identity, cell) catch |err| {
+        const item = resource_api.Resource.create(Record, .staged, identity, cell) catch |err| {
             cell.releasePort();
             return err;
         };
         errdefer heap.hostDomain(owner.host).releaseValue(item);
         const waiting = if (mode == .cooperative) try cell.prepareInitializationWait(external.wakeTarget(ChildWake, ChildWake.borrow(operation))) else {};
         errdefer if (mode == .cooperative) waiting.discard();
-        cell.controllers.start(.{ provisional, dependent }, Cell.prepareChildStartup, Cell.run, Cell.abortStartup) catch |err| return switch (err) {
+        cell.controllers.start(.{ provisional, dependent }, Record.prepareChildStartup, Record.run, Record.abortStartup) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.ScopeClosing => error.ScopeClosing,
             error.Io, error.Closed => error.Io,
@@ -715,9 +715,9 @@ pub fn exchangeFromValue(item: Value) ?*Operation {
 }
 
 const EndpointParent = union(enum) {
-    resource: *Cell,
+    resource: *Record,
     exchange: *Operation,
-    fn cell(self: EndpointParent) *Cell {
+    fn cell(self: EndpointParent) *Record {
         return switch (self) {
             .resource => |resource| resource,
             .exchange => |operation| operation.adapter.cell,
@@ -823,7 +823,7 @@ fn borrowRegisteredEndpoint(parent: Value, selector: *RegisteredCapability) erro
         else => return error.WrongKind,
     };
     const source: EndpointParent = switch (spec.owner) {
-        .resource => .{ .resource = resource_api.Resource.project(Cell, parent) orelse return error.WrongKind },
+        .resource => .{ .resource = resource_api.Resource.project(Record, parent) orelse return error.WrongKind },
         .exchange => .{ .exchange = exchangeFromValue(parent) orelse return error.WrongKind },
     };
     const cell = source.cell();
@@ -858,7 +858,7 @@ fn createEndpoint(source: EndpointParent, spec: descriptor.EndpointDefinition) e
 }
 
 const ControllerContext = struct {
-    cell: *Cell,
+    cell: *Record,
     invocation: union(enum) { initialize, operation: struct { value: *Operation, running: ?*controllers.Running }, activity: struct { index: u32, failure: ?Failure = null }, shutdown: ?Failure, cleanup },
     received: ?*message_transport.Envelope = null,
     input_loans: ResourceLoans = .{},
@@ -988,7 +988,7 @@ fn controllerInitializationResource(raw: *anyopaque, identity: *const anyopaque,
     };
     const root = ctx.cell.adapter.configuration orelse return .invalid;
     const item = valueAtPath(root, path[0..depth]) orelse return .invalid;
-    const target = resource_api.Resource.project(Cell, item) orelse return .invalid;
+    const target = resource_api.Resource.project(Record, item) orelse return .invalid;
     if (target == ctx.cell or target.adapter.instance != ctx.cell.adapter.instance or target.adapter.definition.wire.identity != identity) return .invalid;
     const borrowed = loans.acquire(target) catch |err| return switch (err) {
         error.Closed => .closed,
@@ -1169,7 +1169,7 @@ fn buildMessage(ctx: *ControllerContext, request: *const abi.MessageBuildRequest
             const selected = try childRequest(ctx, request);
             const child = (op orelse return error.InvalidState).adapter.stageChild(op.?, selected.kind, configuration, selected.dependency) catch |err| return childCreationFailure(ctx, err);
             defer heap.hostDomain(ctx.cell.adapter.owner.host).releaseValue(child);
-            switch (resource_api.Resource.project(Cell, child).?.resourceInitialization()) {
+            switch (resource_api.Resource.project(Record, child).?.resourceInitialization()) {
                 .ready => {},
                 .pending => unreachable,
                 .failed => |failure| {
@@ -1505,16 +1505,16 @@ const controller_table: abi.ControllerTable = .{ .initialization_resource = cont
 
 /// Immutable kind observation; no backend pointer or admission escapes.
 pub fn isResourceKind(item: Value, instance: *native.ModuleInstance, identity: *const anyopaque) bool {
-    const cell = resource_api.Resource.project(Cell, item) orelse return false;
+    const cell = resource_api.Resource.project(Record, item) orelse return false;
     return cell.adapter.instance == instance and cell.adapter.definition.wire.identity == identity;
 }
 
-pub fn fromValue(value: Value, instance: *native.ModuleInstance, kind: u32) ?*Cell {
+pub fn fromValue(value: Value, instance: *native.ModuleInstance, kind: u32) ?*Record {
     const handle = switch (value) {
         .port => |port| port,
         else => return null,
     };
-    const cell = resource_api.Resource.project(Cell, .{ .port = handle }) orelse return null;
+    const cell = resource_api.Resource.project(Record, .{ .port = handle }) orelse return null;
     return if (cell.adapter.instance == instance and cell.adapter.kind == kind) cell else null;
 }
 
@@ -1552,7 +1552,7 @@ fn buildCooperative(ctx: *ControllerContext, request: *const abi.MessageBuildReq
         if (building.phase == .idle) return .ok;
         if (building.phase == .child) {
             const child = &building.phase.child;
-            const cell = resource_api.Resource.project(Cell, child.value).?;
+            const cell = resource_api.Resource.project(Record, child.value).?;
             switch (cell.initialized()) {
                 .pending => {
                     ctx.cooperative.?.wait = .readiness;

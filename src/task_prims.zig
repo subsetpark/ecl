@@ -60,7 +60,7 @@ fn spawnTask(
 ) MachineError!Value {
     return fiber.scheduling().scheduler.spawn(fiber.scheduling().scope, .{
         .parent_fiber = fiber,
-        .site = .{ .inherited = fiber.currentScope() },
+        .site = .{ .inherited = fiber.currentRoot() },
         .quotation = quotation,
     }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -266,7 +266,7 @@ const GiveDriver = struct {
     fn spawn(self: *GiveDriver, fiber: *Fiber) MachineError!Value {
         return fiber.scheduling().scheduler.spawn(fiber.scheduling().scope, .{
             .parent_fiber = fiber,
-            .site = .{ .inherited = fiber.currentScope() },
+            .site = .{ .inherited = fiber.currentRoot() },
             .quotation = self.body.list,
             .transfer = &self.cursor,
         }) catch |err| switch (err) {

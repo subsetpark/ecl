@@ -83,7 +83,7 @@ pub fn installSource(
         .{ .registry = registry, .idiom_mode = .generic_only, .phase = .bootstrap },
         cancelled,
         .{ .bootstrap = building.corePublisher() },
-        .{ .scope = environment.coreRootId() },
+        .{ .root = environment.coreRootId() },
     );
     defer fiber.deinit();
     machine.run(&fiber, root_header) catch |err| switch (err) {

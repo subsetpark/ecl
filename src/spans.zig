@@ -356,7 +356,7 @@ const SpanArchiveState = struct {
     /// was read from. The span entries are archive-owned and shared rather than
     /// copied; only the identity is new, which keeps the index's one-header-per
     /// -identity invariant intact.
-    /// `rewritten` is a header the re-scope cursor just built in this
+    /// `rewritten` is a header the relink cursor just built in this
     /// archive's own namespace and has not published, and `identity` was just
     /// claimed from this issuer, so the assignment cannot refuse.
     fn aliasIndexed(
@@ -516,7 +516,7 @@ pub const SpanArchiveOwner = enum(usize) {
 };
 
 /// Copyable execution/observation facade. It can read, absorb, locate, and
-/// re-scope, but has no registration, detachment, drain, or destruction API.
+/// relink, but has no registration, detachment, drain, or destruction API.
 pub const SpanArchive = enum(usize) {
     invalid = 0,
     _,
@@ -538,9 +538,9 @@ pub const SpanArchive = enum(usize) {
         return self.privateState().identity_issuer.constructionNamespace();
     }
 
-    /// Records that `rewritten` is a re-scoped copy of `existing`'s source
+    /// Records that `rewritten` is a relinked copy of `existing`'s source
     /// text, so an error raised inside a module body still reports where it
-    /// was read from. Private: the only caller is `RescopeCursor`, and the
+    /// was read from. Private: the only caller is `RelinkCursor`, and the
     /// header is the one it just built.
     fn publishSpans(
         self: *SpanArchive,
@@ -555,29 +555,29 @@ pub const SpanArchive = enum(usize) {
     }
 
     /// The source spans recorded for `header`, when the reader wrote it or it
-    /// is a re-scoped copy of text the reader wrote.
+    /// is a relinked copy of text the reader wrote.
     fn projection(self: *const SpanArchive, header: *value.ListHandle) ?IndexedSpan {
         return self.privateState().indexed(header);
     }
 
-    /// Re-scopes a module construction body into the image `linker` designates.
+    /// Relinks a module construction body into the image `linker` designates.
     /// Consuming on success and failure alike: the cursor owns `body` from
     /// here on, and a failure releases it.
-    pub fn rescopeCursor(
+    pub fn relinkCursor(
         self: *const SpanArchive,
         body: *value.ListHandle,
         linker: env.SymbolLinker,
-    ) error{OutOfMemory}!RescopeCursor {
-        var cursor: RescopeCursor = .{ .archive = self.*, .source = .init(body), .linker = linker };
+    ) error{OutOfMemory}!RelinkCursor {
+        var cursor: RelinkCursor = .{ .archive = self.*, .source = .init(body), .linker = linker };
         errdefer cursor.deinit();
         try cursor.pushCode(body);
         return cursor;
     }
 
-    pub const RescopeProgress = poll.Progress(*value.ListHandle);
+    pub const RelinkProgress = poll.Progress(*value.ListHandle);
 
-    /// A resumable, non-recursive re-scoping of one module body: a copy with
-    /// the image's scope on every symbol occurrence in it, through every
+    /// A resumable, non-recursive relinking of one module body: a copy with
+    /// the image's root on every symbol occurrence in it, through every
     /// nested list and dict.
     ///
     /// Two properties are structural rather than reviewed. The frame stack is
@@ -586,7 +586,7 @@ pub const SpanArchive = enum(usize) {
     /// finalizer — publishing a finished container is O(1). Both traversal and
     /// a dict's index copy draw from one caller-supplied `WorkBudget`, so a
     /// step cannot spend its slice and then start a second pass.
-    pub const RescopeCursor = struct {
+    pub const RelinkCursor = struct {
         /// One in-progress code container. `builder`'s length *is* the
         /// initialized prefix: retiring it releases exactly the elements
         /// written so far, so abandonment needs no separate bookkeeping.
@@ -603,7 +603,7 @@ pub const SpanArchive = enum(usize) {
 
         /// One in-progress dict container.
         ///
-        /// Re-scoping changes only a symbol's resolution metadata, and neither
+        /// Relinking changes only a symbol's resolution metadata, and neither
         /// equality nor hashing looks at it, so the copy's hashes are the
         /// source's hashes: the header is shared and nothing is rehashed or
         /// compared. A keys or vals list that is not a generic spine cannot
@@ -645,9 +645,9 @@ pub const SpanArchive = enum(usize) {
         linker: env.SymbolLinker,
         frames: std.ArrayList(Frame) = .empty,
 
-        /// Abandons an unfinished re-scope. Every element any frame wrote goes
+        /// Abandons an unfinished relink. Every element any frame wrote goes
         /// back through the release domain, and the sources are untouched.
-        pub fn deinit(self: *RescopeCursor) void {
+        pub fn deinit(self: *RelinkCursor) void {
             const scratch = self.archive.allocator();
             const releases = self.archive.releaseDomain();
             for (self.frames.items) |*frame| frame.retire(scratch, releases);
@@ -657,9 +657,9 @@ pub const SpanArchive = enum(usize) {
         }
 
         pub fn advance(
-            self: *RescopeCursor,
+            self: *RelinkCursor,
             work: *poll.WorkBudget,
-        ) error{OutOfMemory}!RescopeProgress {
+        ) error{OutOfMemory}!RelinkProgress {
             const scratch = self.archive.allocator();
             // Each step charges the budget for exactly the work it does, so a
             // budget of one unit performs one element — and an index slice gets
@@ -688,7 +688,7 @@ pub const SpanArchive = enum(usize) {
 
         /// One element of a code container, or its O(1) publication.
         fn stepCode(
-            self: *RescopeCursor,
+            self: *RelinkCursor,
             frame: *CodeFrame,
             work: *poll.WorkBudget,
         ) error{OutOfMemory}!?value.Value {
@@ -717,7 +717,7 @@ pub const SpanArchive = enum(usize) {
 
         /// One key, one value, one slice of the index, or the O(1) publication.
         fn stepDictionary(
-            self: *RescopeCursor,
+            self: *RelinkCursor,
             frame: *DictFrame,
             work: *poll.WorkBudget,
         ) error{OutOfMemory}!?value.Value {
@@ -791,7 +791,7 @@ pub const SpanArchive = enum(usize) {
         /// The rewritten form of one element, or null when a nested container
         /// was pushed instead and the parent must wait for it.
         fn rewrite(
-            self: *RescopeCursor,
+            self: *RelinkCursor,
             item: value.Value,
         ) error{OutOfMemory}!?value.Value {
             shared: switch (item) {
@@ -827,7 +827,7 @@ pub const SpanArchive = enum(usize) {
             return item;
         }
 
-        fn place(self: *RescopeCursor, parent: *Frame, item: value.Value) void {
+        fn place(self: *RelinkCursor, parent: *Frame, item: value.Value) void {
             _ = self;
             switch (parent.*) {
                 .code => |*frame| {
@@ -843,7 +843,7 @@ pub const SpanArchive = enum(usize) {
         }
 
         fn pushCode(
-            self: *RescopeCursor,
+            self: *RelinkCursor,
             source: *value.ListHandle,
         ) error{OutOfMemory}!void {
             const scratch = self.archive.allocator();
@@ -862,7 +862,7 @@ pub const SpanArchive = enum(usize) {
         }
 
         fn pushDictionary(
-            self: *RescopeCursor,
+            self: *RelinkCursor,
             source: *value.DictHandle,
             rewrite_keys: bool,
             rewrite_vals: bool,
@@ -1454,7 +1454,7 @@ const ArchiveFixture = struct {
     owner: heap.HostOwner,
     archive_owner: SpanArchiveOwner,
     archive: SpanArchive,
-    /// Links re-scoped symbols into core, a root that never retires.
+    /// Links relinked symbols into core, a root that never retires.
     environment: env.Env,
 
     fn init(self: *ArchiveFixture, allocator: std.mem.Allocator) !void {
@@ -1513,7 +1513,7 @@ const ArchiveFixture = struct {
     }
 };
 
-fn drive(fixture: *ArchiveFixture, cursor: *SpanArchive.RescopeCursor) !*value.ListHandle {
+fn drive(fixture: *ArchiveFixture, cursor: *SpanArchive.RelinkCursor) !*value.ListHandle {
     _ = fixture;
     while (true) {
         var work = poll.testing.budget(4);
@@ -1524,12 +1524,12 @@ fn drive(fixture: *ArchiveFixture, cursor: *SpanArchive.RescopeCursor) !*value.L
     }
 }
 
-fn rescopeForTest(
+fn relinkForTest(
     fixture: *ArchiveFixture,
     header: *value.ListHandle,
-) !SpanArchive.RescopeCursor {
+) !SpanArchive.RelinkCursor {
     heap.incRef(header);
-    return fixture.archive.rescopeCursor(header, fixture.linker());
+    return fixture.archive.relinkCursor(header, fixture.linker());
 }
 
 fn sourceIngestAllocationProbe(allocator: std.mem.Allocator) !void {
@@ -1639,7 +1639,7 @@ test "spans: a body the reader did not write re-scopes without spans" {
     var rebuilt = try fixture.rebuilt();
     defer rebuilt.deinit();
     try std.testing.expect(fixture.archive.projection(rebuilt.borrow().list) == null);
-    var cursor = try rescopeForTest(&fixture, rebuilt.borrow().list);
+    var cursor = try relinkForTest(&fixture, rebuilt.borrow().list);
     const copy = try drive(&fixture, &cursor);
     cursor.deinit();
     defer releases.releaseHeader(copy);
@@ -1654,8 +1654,8 @@ test "spans: re-scoping carries spans onto a copy that links every word" {
     const releases = heap.hostDomain(fixture.owner.cleanup());
 
     const root = try fixture.absorbSource("(1 +) `go def");
-    var cursor = heap.Owned(SpanArchive.RescopeCursor).init(
-        try rescopeForTest(&fixture, root),
+    var cursor = heap.Owned(SpanArchive.RelinkCursor).init(
+        try relinkForTest(&fixture, root),
     );
     defer cursor.deinit(releases, fixture.archive.allocator());
     const copy = try drive(&fixture, cursor.borrowMut());
@@ -1703,8 +1703,8 @@ test "spans: every re-scope step is one budget unit, publication included" {
             "i (dup) j (dup) k (dup) l (dup) m (dup) n (dup) o (dup) p (dup) " ++
             "q (dup) r (dup)} `d def",
     );
-    var cursor = heap.Owned(SpanArchive.RescopeCursor).init(
-        try rescopeForTest(&fixture, root),
+    var cursor = heap.Owned(SpanArchive.RelinkCursor).init(
+        try relinkForTest(&fixture, root),
     );
     defer cursor.deinit(releases, fixture.archive.allocator());
 
@@ -1736,14 +1736,14 @@ test "spans: settled span storage tracks only live copies" {
         const releases = heap.hostDomain(fixture.owner.cleanup());
         const root = try fixture.absorbSource("(1 +) `go def (2 +) `go2 def");
 
-        // Each round re-scopes the same body and immediately drops the copy, so
+        // Each round relinks the same body and immediately drops the copy, so
         // no copy is ever live at the same time as another. Warm past the first
         // directory page, then do sixteen times as many rounds: identities are
         // recycled when their header retires, so the second batch must not add
         // a directory page per 256 rounds the way a history-proportional
         // directory would.
         for (0..64) |_| {
-            var cursor = try rescopeForTest(&fixture, root);
+            var cursor = try relinkForTest(&fixture, root);
             releases.releaseHeader(try drive(&fixture, &cursor));
             cursor.deinit();
             // Recycling happens at destruction, and destruction is deferred
@@ -1752,7 +1752,7 @@ test "spans: settled span storage tracks only live copies" {
         }
         const warmed = counting.total_requested_bytes;
         for (0..1024) |_| {
-            var cursor = try rescopeForTest(&fixture, root);
+            var cursor = try relinkForTest(&fixture, root);
             releases.releaseHeader(try drive(&fixture, &cursor));
             cursor.deinit();
             fixture.owner.cleanup().drain();
@@ -1801,7 +1801,7 @@ test "spans: an abandoned re-scope releases its partial copy" {
     // built nested headers, and a partly copied index, and every one of them
     // goes back. The test allocator reports a leak if any does not.
     for (1..24) |steps| {
-        var cursor = try rescopeForTest(&fixture, root);
+        var cursor = try relinkForTest(&fixture, root);
         for (0..steps) |_| {
             var work: poll.WorkBudget = .init(1);
             if (try cursor.advance(&work) == .complete) unreachable;

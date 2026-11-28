@@ -512,7 +512,7 @@ test "dynamic context: *file* follows authored source provenance" {
         try std.testing.expectEqualStrings("\"definition.ecl\"", display.bytes());
     }
 
-    // Module construction re-scopes words without changing their reader
+    // Module construction relinks words without changing their reader
     // provenance, so qualified dispatch observes the module source too.
     try std.testing.expect((try runtime.runUnit(
         "module-definition.ecl",

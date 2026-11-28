@@ -328,7 +328,7 @@ test "concurrency: a large built body and a large re-scope cannot starve a peer 
     defer runtime.deinit();
     // One worker, so the short task can only win if the long one yields. Both
     // user-sized halves of opening a fiber are in the long task: a 70,000-value
-    // body built for a fresh substack, and a construction body re-scoped
+    // body built for a fresh substack, and a construction body relinked
     // against a new image. If either ran to completion inside one scheduler
     // step, the peer could not report first.
     try runOk(

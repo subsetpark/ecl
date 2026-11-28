@@ -175,16 +175,16 @@ const FailureSite = union(enum) {
 };
 /// Where a fiber's root activation runs.
 const RootEntry = union(enum) {
-    /// A root by its scope: the session's for a root fiber, core's for the
+    /// A root by its id: the session's for a root fiber, core's for the
     /// bootstrap fiber, and a task's spawner's.
-    scope: env.RootId,
+    root: env.RootId,
     /// One registered module's own code, under the provenance of the
     /// registration it was read from.
     module: modules.ModuleRoot,
 };
 /// Who runs a fiber, and so what it may do. A root fiber runs a submission
 /// or a host-driven load and may define. A task fiber runs in its spawner's
-/// scope without being a root of its own, so it may not define. The bootstrap
+/// root without owning it, so it may not define. The bootstrap
 /// fiber builds the prelude before any scheduler exists, and alone holds the
 /// authority to publish into core while it does.
 pub const Role = union(enum) {
@@ -638,7 +638,7 @@ const Eval = struct {
     }
 
     /// The root this body runs in: where its own definitions land.
-    fn scope(self: Eval) env.RootId {
+    fn root(self: Eval) env.RootId {
         return self.site;
     }
 };
@@ -646,9 +646,9 @@ const Eval = struct {
 /// before it ran; completion seals and publishes that image.
 const ModuleBoundary = struct {
     image: modules.OwnedImage,
-    /// The construction body `@defm` runs, after re-scoping. A declaration
+    /// The construction body `@defm` runs, after relinking. A declaration
     /// is module-level only while this is the current activation; quotations
-    /// called by the body may inherit its scope but not its declaration site.
+    /// called by the body may inherit its root but not its declaration site.
     root_code: *Header,
 
     fn deinit(self: ModuleBoundary) void {
@@ -835,7 +835,7 @@ pub const ExecutionSite = env.RootId;
 fn rootSite(fiber: *const Fiber) ExecutionSite {
     return switch (fiber.root_entry) {
         .module => |root| root.id,
-        .scope => |scope| scope,
+        .root => |id| id,
     };
 }
 
@@ -1607,9 +1607,9 @@ pub const Fiber = struct {
     /// definition — resolves against. It is the session root over core, so
     /// session-level redefinition still reaches prelude bodies while a module
     /// body executing further down the stack does not.
-    pub fn lexicalScope(self: *Fiber) env.RootId {
+    pub fn lexicalRoot(self: *Fiber) env.RootId {
         return switch (self.root_entry) {
-            .scope => |scope| scope,
+            .root => |id| id,
             .module => |root| root.id,
         };
     }
@@ -1867,7 +1867,7 @@ pub const Fiber = struct {
     /// root's top-level directory, or the directory of the running module's
     /// current registration.
     pub fn visibleNameRoot(self: *Fiber) reflection.VisibleNameRoot {
-        return switch (self.environment.rootOf(self.currentScope())) {
+        return switch (self.environment.rootOf(self.currentRoot())) {
             .module => |name| {
                 var view = self.inherited.registry.view();
                 const generation = view.moduleFind(name) orelse {
@@ -1881,15 +1881,15 @@ pub const Fiber = struct {
         };
     }
 
-    /// The image under construction whose root is `scope`, found through the
+    /// The image under construction whose root is `root`, found through the
     /// open module boundaries: the one place its staged names are written.
-    pub fn stagingImage(self: *Fiber, scope: env.RootId) ?*modules.OwnedImage {
+    pub fn stagingImage(self: *Fiber, root: env.RootId) ?*modules.OwnedImage {
         var index = self.boundary_index;
         while (index) |frame_index| {
             const boundary = &self.frames.items[@backingInt(frame_index)].boundary;
             switch (boundary.mode) {
                 .module => |*module| {
-                    if (module.image.root().id == scope) return &module.image;
+                    if (module.image.root().id == root) return &module.image;
                 },
                 .attempt, .load => {},
             }
@@ -2074,18 +2074,18 @@ pub const Fiber = struct {
             settleAdvisoryDiagnostic(console.writeDiagnostics(line, false));
         }
     }
-    pub fn currentScope(self: *const Fiber) env.RootId {
-        return self.current.?.scope();
+    pub fn currentRoot(self: *const Fiber) env.RootId {
+        return self.current.?.root();
     }
-    /// Links words written into `scope`, a root. A word written in a
+    /// Links words written into the root `root`. A word written in a
     /// module's root refers to the module by name.
-    pub fn rootLinker(self: *Fiber, scope: env.RootId) env.SymbolLinker {
-        return self.environment.linker(scope);
+    pub fn rootLinker(self: *Fiber, root: env.RootId) env.SymbolLinker {
+        return self.environment.linker(root);
     }
     /// The word `name` as the running activation would have written it: in
     /// that activation's root.
     pub fn linkedWord(self: *Fiber, name: u32) error{OutOfMemory}!value.Symbol {
-        const linker = self.rootLinker(self.currentScope());
+        const linker = self.rootLinker(self.currentRoot());
         return .{ .name = name, .link = try linker.link(name) };
     }
     /// The word `name` linked to core, as a word the implementation builds
@@ -2104,16 +2104,16 @@ pub const Fiber = struct {
             .root, .task => null,
         };
     }
-    pub fn definitionScope(self: *Fiber) MachineError!env.RootId {
-        const scope = self.currentScope();
+    pub fn definitionRoot(self: *Fiber) MachineError!env.RootId {
+        const root = self.currentRoot();
         // A task runs in its spawner's root without owning it. A module
-        // scope admits definitions only while its construction stages them,
+        // root admits definitions only while its construction stages them,
         // which the definition word checks.
-        if (self.role == .task and scope == self.environment.sessionRootId()) return self.fail(
+        if (self.role == .task and root == self.environment.sessionRootId()) return self.fail(
             .domain,
             "definitions are not legal inside a task; a task runs in its spawner's root without owning it",
         );
-        return scope;
+        return root;
     }
     /// The source name attached to the occurrence being dispatched. The
     /// archive owns the returned bytes for at least as long as the current
@@ -2128,7 +2128,7 @@ pub const Fiber = struct {
     }
     /// The module whose code is running, if the current root is a module's.
     pub fn currentModule(self: *const Fiber) ?intern.ModuleName {
-        return switch (self.environment.rootOf(self.currentScope())) {
+        return switch (self.environment.rootOf(self.currentRoot())) {
             .module => |name| name,
             .core, .session => null,
         };
@@ -2137,7 +2137,7 @@ pub const Fiber = struct {
     /// immediately enclosing module-construction boundary. Requiring that
     /// boundary to be the top frame distinguishes the construction body's
     /// direct root from quotations or child fibers that merely inherit its
-    /// scope.
+    /// root.
     pub fn testDeclarationCursor(
         self: *Fiber,
         name: intern.BindingName,
@@ -2155,7 +2155,7 @@ pub const Fiber = struct {
         const candidate = &frame.boundary.mode.module.image;
         if (self.current.?.code != frame.boundary.mode.module.root_code)
             return self.fail(.domain, "test is legal only at a direct module construction root");
-        if (self.currentScope() != candidate.root().id)
+        if (self.currentRoot() != candidate.root().id)
             return self.fail(.domain, "test is legal only at a direct module construction root");
         if (self.inherited.test_execution == null)
             return .discard();
@@ -2383,7 +2383,7 @@ pub const Fiber = struct {
     }
 
     /// Standard-library names are reserved, like `core`: only embedded loading
-    /// registers them, so a stdlib name means the same module in every scope,
+    /// registers them, so a stdlib name means the same module in every root,
     /// whether or not it has loaded. User registration and removal under one
     /// are `'domain`.
     pub fn refuseReservedModule(self: *Fiber, name: intern.ModuleName) MachineError!void {
@@ -3511,7 +3511,7 @@ pub const Fiber = struct {
             self.releases.releaseHeader(body);
             return error.OutOfMemory;
         }
-        // The body runs in its invoker's scope with its invoker's right to
+        // The body runs in its invoker's root with its invoker's right to
         // define. A failure restores the stack, not the environment: like IO,
         // a definition the body made survives it.
         const site = invoker.site;

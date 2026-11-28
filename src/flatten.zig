@@ -93,7 +93,7 @@ pub const Flattened = struct {
     /// The publication it was built in.
     publication: u64,
     /// The root the original ran in when it was flattened.
-    scope: env.RootId,
+    root: env.RootId,
     /// The lowest height of the fiber's evaluations at which one began
     /// running this list: the evaluation and everything it leads to, the
     /// frames it suspends beneath and the call sites recorded from it, stand
@@ -208,7 +208,7 @@ pub const Cache = struct {
     pub inline fn find(self: *const Cache, code: *const Header, site: machine.ExecutionSite, publication: u64) ?*Flattened {
         if (self.publication != publication or self.entries.len == 0) return null;
         const flattened = (entryFor(self.entries, code) orelse return null).* orelse return null;
-        if (flattened.scope != site) return null;
+        if (flattened.root != site) return null;
         return flattened;
     }
 
@@ -978,7 +978,7 @@ const Rewrite = struct {
             .chain = chain,
             .bodies = bodies,
             .publication = publication,
-            .scope = site,
+            .root = site,
         };
         return record;
     }

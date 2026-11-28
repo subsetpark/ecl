@@ -533,8 +533,8 @@ fn fullSessionAllocationProbe(allocator: std.mem.Allocator) !void {
             "(5 6 +) @attempt pop " ++
             "(7 8 +) @spawn task.await pop " ++
             "(1 2) @attempt pop " ++
-            // This re-scoped body reaches ConstructionDriver allocation
-            // after the re-scope cursor owns its source. Exhausting that exact
+            // This relinked body reaches ConstructionDriver allocation
+            // after the relink cursor owns its source. Exhausting that exact
             // allocation proves cleanup remains with only one movable owner.
             "(9 10 + `x set) `oom-rescoped @defm oom-rescoped.x pop",
     );
@@ -1221,9 +1221,9 @@ test "oom: core: full-session surfaces propagate every allocation failure" {
     );
 }
 
-const rescoped_construction_source = "() `oom-driver @defm";
+const relinked_construction_source = "() `oom-driver @defm";
 
-fn rescopedConstructionAllocationCount() !usize {
+fn relinkedConstructionAllocationCount() !usize {
     var failing = FailingAllocator.init(std.testing.allocator, .{});
     var runtime_inputs = try runtime_fixture.Fixture.init();
     defer runtime_inputs.deinit();
@@ -1233,20 +1233,20 @@ fn rescopedConstructionAllocationCount() !usize {
     const before = failing.alloc_index;
     try std.testing.expectEqual(
         .ok,
-        try runtime.runUnit("oom-driver-count.ecl", rescoped_construction_source),
+        try runtime.runUnit("oom-driver-count.ecl", relinked_construction_source),
     );
     return failing.alloc_index - before;
 }
 
 test "oom: core: construction driver allocation failure transfers its cursor once" {
     try requireSelectedOomTest(@src());
-    const allocation_count = try rescopedConstructionAllocationCount();
+    const allocation_count = try relinkedConstructionAllocationCount();
     try std.testing.expect(allocation_count != 0);
 
     // Bootstrap outside the failure window, then exhaust every allocation in
-    // the smallest public operation that re-scopes a body and installs a
+    // the smallest public operation that relinks a body and installs a
     // ConstructionDriver. In particular, failure of the driver's own pending
-    // allocation must destroy its re-scope cursor once, without leaving a
+    // allocation must destroy its relink cursor once, without leaving a
     // second local owner to destroy the same source header again.
     for (0..allocation_count) |offset| {
         var failing = FailingAllocator.init(std.testing.allocator, .{});
@@ -1256,7 +1256,7 @@ test "oom: core: construction driver allocation failure transfers its cursor onc
         defer runtime.deinit();
 
         failing.fail_index = failing.alloc_index + offset;
-        const result = runtime.runUnit("oom-driver-failure.ecl", rescoped_construction_source);
+        const result = runtime.runUnit("oom-driver-failure.ecl", relinked_construction_source);
         try std.testing.expect(failing.has_induced_failure);
         try std.testing.expectError(error.OutOfMemory, result);
     }

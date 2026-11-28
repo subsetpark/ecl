@@ -892,13 +892,13 @@ const SourceDriver = struct {
     /// An embedded module's top-level words mean core's, as the prelude's do,
     /// so no session definition can change what it registers. Any other
     /// source links in the root of the fiber that loads it.
-    fn linkScope(self: *SourceDriver, fiber: *machine.Fiber) env.RootId {
+    fn linkRoot(self: *SourceDriver, fiber: *machine.Fiber) env.RootId {
         switch (self.completion.borrow()) {
             .register => |register| if (register.registrant == .standard_library)
                 return fiber.environment.coreRootId(),
             .push, .session, .load => {},
         }
-        return fiber.lexicalScope();
+        return fiber.lexicalRoot();
     }
 
     fn beginIngest(self: *SourceDriver, via: *Loading) error{OutOfMemory}!void {
@@ -907,7 +907,7 @@ const SourceDriver = struct {
             self.text.borrow().sourceName(),
             self.text.borrow().source(),
             &self.diag,
-            fiber.rootLinker(self.linkScope(fiber)),
+            fiber.rootLinker(self.linkRoot(fiber)),
         );
         self.state = .{ .ingesting = ingestion };
     }

@@ -1962,7 +1962,7 @@ pub const WorkerScheduler = enum(usize) {
                 // the session's or a module's, either of which outlives every
                 // task in it. It may not define there.
                 switch (request.site) {
-                    .inherited => |scope| .{ .scope = scope },
+                    .inherited => |root| .{ .root = root },
                     .module => |root| .{ .module = root },
                 },
             ),

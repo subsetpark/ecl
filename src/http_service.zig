@@ -117,7 +117,7 @@ pub const Access = opaque {
         }
         errdefer _ = service.live.fetchSub(1, .acq_rel);
         const allocator = service.host.allocator();
-        const cell = try allocator.create(Cell);
+        const cell = try allocator.create(Record);
         errdefer allocator.destroy(cell);
         const pair = transport.create(service.host, service.limits.transport_bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -130,13 +130,13 @@ pub const Access = opaque {
     }
 };
 const Fault = union(enum) { out_of_memory, overflow, io: anyerror };
-const Group = controllers.Group(Cell, ?Fault, .{
-    .retain = Cell.retainReadiness,
-    .release = Cell.releaseReadiness,
-    .retireLocked = Cell.retireLocked,
-    .ownership = Cell.scopeOwnership,
+const Group = controllers.Group(Record, ?Fault, .{
+    .retain = Record.retainReadiness,
+    .release = Record.releaseReadiness,
+    .retireLocked = Record.retireLocked,
+    .ownership = Record.scopeOwnership,
 });
-const Cell = struct {
+const Record = struct {
     service: *Service,
     allocator: std.mem.Allocator,
     pair: transport.Pair,
@@ -145,7 +145,7 @@ const Cell = struct {
     cancelled: std.atomic.Value(bool) = .init(false),
     mutex: std.Io.Mutex = .init,
     changed: std.Io.Condition = .init,
-    waits: external.WaitList(Cell) = .{},
+    waits: external.WaitList(Record) = .{},
     ownership: external.Ownership = .provisional,
     phase: union(enum) {
         preparing,
@@ -157,13 +157,13 @@ const Cell = struct {
     /// Replay a bodiless request at a 3xx `Location` within the hop limit.
     follow_redirects: bool = true,
     io_finished: bool = false,
-    fn scopeOwnership(self: *Cell) *external.Ownership {
+    fn scopeOwnership(self: *Record) *external.Ownership {
         return &self.ownership;
     }
-    pub fn retainReadiness(self: *Cell) void {
+    pub fn retainReadiness(self: *Record) void {
         _ = self.refs.fetchAdd(1, .monotonic);
     }
-    pub fn releaseReadiness(self: *Cell) void {
+    pub fn releaseReadiness(self: *Record) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         std.debug.assert(self.phase == .preparing or self.phase == .taken);
         self.group.deinit();
@@ -171,27 +171,27 @@ const Cell = struct {
         _ = self.service.live.fetchSub(1, .acq_rel);
         self.allocator.destroy(self);
     }
-    pub fn retainExternalMember(self: *Cell) void {
+    pub fn retainExternalMember(self: *Record) void {
         self.retainReadiness();
     }
-    pub fn releaseExternalMember(self: *Cell) void {
+    pub fn releaseExternalMember(self: *Record) void {
         self.releaseReadiness();
     }
-    pub fn cancelExternalMember(self: *Cell, scope: *external.ScopeIdentity) void {
+    pub fn cancelExternalMember(self: *Record, scope: *external.ScopeIdentity) void {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
         if (self.ownership.authorizesCancellation(scope)) self.cancelLocked();
     }
-    fn cancelLocked(self: *Cell) void {
+    fn cancelLocked(self: *Record) void {
         self.cancelled.store(true, .release);
         self.pair.pipe.interrupt();
         self.changed.broadcast(blockingIo());
     }
-    fn prepare(self: *Cell, scope: *scheduler.TaskScope) !void {
-        try @import("port_transfer.zig").publishScope(Cell, self, scope, Cell.scopeOwnership);
+    fn prepare(self: *Record, scope: *scheduler.TaskScope) !void {
+        try @import("port_transfer.zig").publishScope(Record, self, scope, Record.scopeOwnership);
     }
-    fn rollback(_: *Cell) void {}
-    fn retireLocked(self: *Cell, result: controllers.Outcome(?Fault)) void {
+    fn rollback(_: *Record) void {}
+    fn retireLocked(self: *Record, result: controllers.Outcome(?Fault)) void {
         const failure = switch (result) {
             .aborted => Failure.init(.io, "HTTP controller startup failed"),
             .completed => |fault| if (fault) |f| switch (f) {
@@ -205,19 +205,19 @@ const Cell = struct {
         self.pair.pipe.finish();
         self.waits.notifyLocked(self);
     }
-    pub fn readyLocked(self: *Cell, _: u64) bool {
+    pub fn readyLocked(self: *Record, _: u64) bool {
         return self.phase == .joined;
     }
-    pub fn wakeReasonLocked(_: *Cell, _: u64) external.Wake {
+    pub fn wakeReasonLocked(_: *Record, _: u64) external.Wake {
         return .ready;
     }
-    pub fn registerReadiness(self: *Cell, key: u64, target: external.WakeTarget) external.RegisterError!external.RegisterResult {
-        return external.WaitList(Cell).register(self, key, target);
+    pub fn registerReadiness(self: *Record, key: u64, target: external.WakeTarget) external.RegisterError!external.RegisterResult {
+        return external.WaitList(Record).register(self, key, target);
     }
-    fn run(_: *controllers.Execution, self: *Cell) ?Fault {
+    fn run(_: *controllers.Execution, self: *Record) ?Fault {
         // This controller alone owns the Future. Cancellation only signals us;
         // it never operates on that Future from a scheduler worker.
-        var future = std.Io.concurrent(self.service.io, Cell.exchangeTask, .{self}) catch |err| return .{ .io = err };
+        var future = std.Io.concurrent(self.service.io, Record.exchangeTask, .{self}) catch |err| return .{ .io = err };
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         while (!self.io_finished and !self.cancelled.load(.acquire))
             self.changed.waitUncancelable(blockingIo(), &self.mutex);
@@ -225,7 +225,7 @@ const Cell = struct {
         std.Io.Threaded.mutexUnlock(&self.mutex);
         return if (cancel) future.cancel(self.service.io) else future.await(self.service.io);
     }
-    fn exchangeTask(self: *Cell) ?Fault {
+    fn exchangeTask(self: *Record) ?Fault {
         defer {
             std.Io.Threaded.mutexLockUncancelable(&self.mutex);
             self.io_finished = true;
@@ -245,7 +245,7 @@ const Cell = struct {
     }
     /// `owned` allocates what outlives the exchange (response fields), `scratch`
     /// what does not; both run with cancelation blocked (see `CancelShield`).
-    fn exchange(self: *Cell, owned: std.mem.Allocator, scratch: std.mem.Allocator) !void {
+    fn exchange(self: *Record, owned: std.mem.Allocator, scratch: std.mem.Allocator) !void {
         const limits = self.service.limits;
         const response = &self.phase.active;
         var uri = std.Uri.parse(response.request.url) catch return error.InvalidUrl;
@@ -383,7 +383,7 @@ fn blockingIo() std.Io {
 }
 
 pub const Request = opaque {
-    fn state(self: *Request) *Cell {
+    fn state(self: *Request) *Record {
         return @ptrCast(@alignCast(self));
     }
     /// Always consumes input, including startup failure; retirement owns rollback.
@@ -392,7 +392,7 @@ pub const Request = opaque {
         cell.phase = .{ .active = .{ .request = input } };
         cell.method = method;
         cell.follow_redirects = follow_redirects;
-        try cell.group.start(.{scope}, Cell.prepare, Cell.run, Cell.rollback);
+        try cell.group.start(.{scope}, Record.prepare, Record.run, Record.rollback);
     }
     pub fn target(self: *Request) []const u8 {
         return self.state().phase.joined.response.request.url;
@@ -401,7 +401,7 @@ pub const Request = opaque {
         return self.state().pair.pipe;
     }
     pub fn source(self: *Request) external.ReadinessSource {
-        return external.readinessSource(Cell, self.state(), 0);
+        return external.readinessSource(Record, self.state(), 0);
     }
     pub fn result(self: *Request) union(enum) { pending, complete, failed: Failure } {
         const cell = self.state();

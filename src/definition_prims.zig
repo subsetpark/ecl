@@ -61,8 +61,8 @@ const Annotation = struct {
 fn define(fiber: *Fiber, mode: Mode) MachineError!void {
     try fiber.require(2);
     const private = mode == .defp;
-    const scope = try fiber.definitionScope();
-    if (private and fiber.environment.rootOf(scope) != .module)
+    const root = try fiber.definitionRoot();
+    if (private and fiber.environment.rootOf(root) != .module)
         return fiber.fail(.domain, "defp/setp are legal only in a module root");
     const name = try fiber.popSymbol();
     var item = try fiber.popValue();
@@ -79,7 +79,7 @@ fn define(fiber: *Fiber, mode: Mode) MachineError!void {
     }
     try fiber.startDriver(DefineDriver{
         .mode = mode,
-        .scope = scope,
+        .root = root,
         .name = name,
         .item = .init(item.take()),
         .separator = separator,
@@ -93,7 +93,7 @@ fn define(fiber: *Fiber, mode: Mode) MachineError!void {
 
 const DefineDriver = struct {
     mode: Mode,
-    scope: env.RootId,
+    root: env.RootId,
     name: u32,
     item: heap.Owned(Value),
     separator: u32,
@@ -376,11 +376,11 @@ const DefineDriver = struct {
                 var owned_source: ?reader_types.SourceSlice = if (publication.source) |*owned| owned.take() else null;
                 defer if (owned_source) |*owned| owned.deinit();
                 const source = owned_source;
-                const root_kind = fiber.environment.rootOf(self.scope);
+                const root_kind = fiber.environment.rootOf(self.root);
                 switch (root_kind) {
                     // A module stages its definitions until it is sealed.
                     .module => {
-                        const image = fiber.stagingImage(self.scope) orelse return fiber.fail(
+                        const image = fiber.stagingImage(self.root) orelse return fiber.fail(
                             .domain,
                             "module definitions are legal only while the module is under construction",
                         );

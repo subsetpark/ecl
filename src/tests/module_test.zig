@@ -407,8 +407,8 @@ const RegistryThreadContext = struct {
 };
 
 fn commitCandidate(context: RegistryThreadContext, name: intern.ModuleName) bool {
-    const scope = context.environment.moduleRoot(name) catch return false;
-    var candidate = context.registry.createImage(scope, .ordinary) catch return false;
+    const identity = context.environment.moduleRoot(name) catch return false;
+    var candidate = context.registry.createImage(identity, .ordinary) catch return false;
     defer candidate.deinit();
     var sealed = candidate.sealLiteralGroup() catch return false;
     defer sealed.deinit();

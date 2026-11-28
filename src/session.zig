@@ -620,7 +620,7 @@ pub const Session = enum(usize) {
             core.inherited,
             &root_never_cancelled,
             .{ .root = .{ .scheduler = core.scheduler.worker(), .scope = &core.root_tasks } },
-            .{ .scope = core.environment.sessionRootId() },
+            .{ .root = core.environment.sessionRootId() },
         );
         return fiber;
     }

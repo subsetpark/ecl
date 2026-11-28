@@ -1745,7 +1745,7 @@ pub fn assertStaticModuleName(comptime name: []const u8) void {
     }
 }
 
-test "env: a module name keeps one scope id, issued monotonically" {
+test "env: a module name keeps one root id, issued monotonically" {
     var host = heap.HostOwner.init(std.testing.allocator);
     defer host.cleanup().drain();
     var container = try Env.init(&host);

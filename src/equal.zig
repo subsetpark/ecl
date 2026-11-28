@@ -808,9 +808,9 @@ fn allocationFailureProbe(allocator: std.mem.Allocator) !void {
 }
 
 // A word's scope is resolution metadata outside its identity, and both
-// equality and hashing must keep ignoring it. Construction re-scoping relies on
+// equality and hashing must keep ignoring it. Construction relinking relies on
 // exactly this: it shares the source dict's hash list rather than rehashing a
-// single key, which is only sound while a re-scoped key hashes and compares
+// single key, which is only sound while a relinked key hashes and compares
 // identically. Break that and this test fails rather than the sharing silently
 // producing a dict whose hashes do not match its keys.
 test "identity: a word's slot changes neither equality nor hash" {
