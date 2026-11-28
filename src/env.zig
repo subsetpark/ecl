@@ -1,4 +1,6 @@
-//! Definitions, sealed executables, name directories, and scope links.
+//! The environment that words resolve in: definitions and their code, name
+//! directories, scope ids, and the cell table that caches what each written
+//! word resolves to.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -10,17 +12,26 @@ const machine = @import("machine.zig");
 const idioms = @import("idioms.zig");
 const native_module = @import("native_module.zig");
 const reader_types = @import("reader_types.zig");
-/// In-tree primitives use Fiber's ergonomic error helpers. This binding
-/// kind is not part of the native-extension ABI.
+/// The function type of a builtin primitive: a Zig function compiled into the
+/// interpreter. It takes the fiber directly, so it can use the fiber's error
+/// helpers. Native extensions do not use this type; they use the
+/// native-extension ABI instead.
 pub const PrimitiveImpl = *const fn (*machine.Fiber) machine.MachineError!void;
 
-/// A native definition together with the nominal image pin that owns its
-/// callback. Only the loader can construct the opaque `ModuleInstance`.
+/// A definition in a loaded native module. `instance` is the loaded module
+/// instance; a definition that holds a `NativeCallable` holds a pin on the
+/// instance, which keeps the module's code loaded. `definition` is the index
+/// of the definition within the module. Only the native-module loader can
+/// create a `ModuleInstance`.
 pub const NativeCallable = struct {
     instance: *native_module.ModuleInstance,
     definition: u32,
 };
 
+/// Typed views of a `value.ListHandle` whose kind has been checked for its
+/// use. A quotation is any list that is not a dict, task, port, or address. A
+/// documentation string is a character string. An effect quotation is a list
+/// that has passed effect validation.
 pub const Quotation = opaque {};
 pub const DocumentationString = opaque {};
 pub const EffectQuotation = opaque {};
@@ -48,19 +59,26 @@ pub fn documentationHeader(document: *const DocumentationString) *value.ListHand
 }
 
 pub const Visibility = enum { public, private };
+/// An effect annotation that has passed validation, with the input and output
+/// counts computed from it.
 pub const ValidatedEffect = struct {
     quotation: *EffectQuotation,
-    /// The named before slots: exactly what the word consumes, or the minimum
-    /// when the before portion holds a row.
+    /// The number of named slots before `--`. If the part before `--`
+    /// contains a row (`...`), the word consumes at least this many values.
+    /// Otherwise it consumes exactly this many.
     inputs: u32,
-    /// The named after slots: exactly what the word leaves, or the minimum
-    /// when the after portion holds a row.
+    /// The number of named slots after `--`. If the part after `--` contains
+    /// a row (`...`), the word leaves at least this many values. Otherwise it
+    /// leaves exactly this many.
     outputs: u32,
     result_depth: ResultDepth = .exact,
 
-    /// What a boundary can check of the depth a word leaves. A before row
-    /// leaves the consumed count unknown, so nothing about the result depth
-    /// can be checked; an after row alone still fixes a minimum.
+    /// How much a call boundary can check about the stack depth after the
+    /// word runs. If the part before `--` contains a row, the number of
+    /// values the word consumes is unknown, so the result depth cannot be
+    /// checked (`unchecked`). If only the part after `--` contains a row, the
+    /// boundary can check a minimum depth (`at_least`). With no row, the
+    /// boundary checks the exact depth (`exact`).
     pub const ResultDepth = enum { exact, at_least, unchecked };
     pub fn header(self: ValidatedEffect) *value.ListHandle {
         return @ptrCast(@alignCast(self.quotation));
@@ -99,23 +117,32 @@ pub const ValidatedEffect = struct {
 
 pub const Effect = ValidatedEffect;
 
-/// Deepest nesting of quotation slots an effect may declare.
+/// The maximum nesting depth of an effect. Each slot that is itself an
+/// effect, such as `(a -- b)`, adds one level.
 pub const max_effect_depth = 8;
 
-/// Where a validated level's separator sits, and which portions hold a row,
-/// making that portion's named slots a minimum.
+/// The result of validating one level of an effect. `split` is the index of
+/// `--` within the level. `before_row` and `after_row` record whether the part
+/// before or after `--` contains a row (`...`). When a part contains a row,
+/// its named slots are a minimum count instead of an exact count.
 pub const EffectShape = struct {
     split: usize,
     before_row: bool,
     after_row: bool,
 };
 
-/// One level of an effect under validation. The slot grammar lives here alone:
-/// the runtime cursor over values and the comptime check of builtin effect
-/// text both drive these rules, so the two cannot disagree. A slot is a word
-/// or a nested effect; each level has exactly one `--`, `...` at most once in
-/// each portion, and a label word ending in `:` only first in a nested effect. Every slot is one element, so the top level's separator index
-/// alone determines arity.
+/// The validation state for one level of an effect. This type holds the only
+/// copy of the effect grammar. Two validators use it: `EffectGrammar` checks
+/// effect values at run time, and `validateBuiltinEffect` checks builtin
+/// effect text at compile time. Because both validators use these rules, they
+/// cannot disagree.
+///
+/// The grammar is as follows. Each slot is a word or a nested effect. Each
+/// level contains exactly one `--`. The part before `--` and the part after
+/// it each contain `...` at most once. A word ending in `:` is a label, and a
+/// label is allowed only as the first slot of a nested effect. Every slot is
+/// one element of the list, so the index of `--` in the top level determines
+/// the word's arity.
 pub const EffectLevel = struct {
     nested: bool,
     index: usize = 0,
@@ -123,6 +150,7 @@ pub const EffectLevel = struct {
     before_row: bool = false,
     after_row: bool = false,
 
+    /// Records one word slot. Returns false if the word breaks the grammar.
     pub fn admitWord(self: *EffectLevel, spelling: []const u8) bool {
         const index = self.index;
         self.index += 1;
@@ -137,26 +165,31 @@ pub const EffectLevel = struct {
             row.* = true;
             return true;
         }
-        // A lone `:` would be a documentation marker, which only a top-level
-        // annotation carries, and that ends the effect before it.
+        // A word that is only `:` is the documentation marker. Only a
+        // top-level annotation contains one, and the caller ends the effect
+        // before it. So a lone `:` that reaches this function is malformed,
+        // and a label must be longer than one byte.
         if (std.mem.endsWith(u8, spelling, ":"))
             return self.nested and index == 0 and spelling.len > 1;
         return true;
     }
 
+    /// Records one nested-effect slot. The caller validates the nested effect
+    /// as a separate level.
     pub fn admitNested(self: *EffectLevel) void {
         self.index += 1;
     }
 
-    /// The level's shape, or null when the level is malformed.
+    /// Returns the level's shape, or null if the level has no `--`.
     pub fn close(self: EffectLevel) ?EffectShape {
         const split = self.split orelse return null;
         return .{ .split = split, .before_row = self.before_row, .after_row = self.after_row };
     }
 };
 
-/// Validates an effect value one element per step, with nesting as an
-/// explicit frame stack.
+/// Validates an effect value, one element per call to `advance`. Nested
+/// effects are tracked with an explicit stack of frames instead of recursion,
+/// so each step does a bounded amount of work.
 pub const EffectGrammar = struct {
     // SAFETY: frames below `depth` are initialized; the rest are never read.
     frames: [max_effect_depth]Frame = undefined,
@@ -168,8 +201,10 @@ pub const EffectGrammar = struct {
         level: EffectLevel,
     };
 
-    /// Validate the first `end` elements of `effect`; a definition's
-    /// annotation ends its effect before the documentation marker.
+    /// Starts validating the first `end` elements of `effect`. For a
+    /// definition's annotation, the caller passes an `end` that stops before
+    /// the documentation marker, so the marker and the docstring are not
+    /// validated as slots. Returns null if `effect` is not a generic list.
     pub fn init(effect: *value.ListHandle, end: usize) ?EffectGrammar {
         if (effect.kind() != .generic_spine) return null;
         var grammar: EffectGrammar = .{};
@@ -177,8 +212,8 @@ pub const EffectGrammar = struct {
         return grammar;
     }
 
-    /// Completes with the top level's shape, or null when any level is
-    /// malformed.
+    /// Validates one element, or closes one level. Completes with the top
+    /// level's shape, or with null if any level is malformed.
     pub fn advance(self: *EffectGrammar) poll.Progress(?EffectShape) {
         const frame = &self.frames[self.depth - 1];
         if (frame.level.index == frame.end) {
@@ -206,7 +241,8 @@ pub const EffectGrammar = struct {
     }
 };
 
-/// Splits builtin effect text into words and parentheses. Usable at comptime.
+/// Splits builtin effect text into words and parentheses, and skips spaces.
+/// It works at compile time.
 pub const EffectTokens = struct {
     source: []const u8,
     position: usize = 0,
@@ -227,9 +263,11 @@ pub const EffectTokens = struct {
     }
 };
 
-/// Build the effect value that builtin effect text spells, nested lists for
-/// its parenthesized slots. The text must already satisfy
-/// `validateBuiltinEffect`, which bounds its depth and level widths.
+/// Builds the effect value for builtin effect text. Each parenthesized group
+/// becomes a nested list. The text must already have passed
+/// `validateBuiltinEffect`. That check bounds the nesting depth and the
+/// number of elements in each level, and this function relies on those
+/// bounds for its fixed-size buffer.
 pub fn builtinEffectValue(
     allocator: std.mem.Allocator,
     releases: *heap.ReleaseDomain,
@@ -259,45 +297,58 @@ fn buildEffectLevel(
     return list.fromValuesGeneric(allocator, items[0..count]);
 }
 
-/// One word of a builtin-backed module: a host primitive published under a
-/// module name. The metadata is authored as plain text because these modules
-/// are compiled in and therefore have no loader descriptor to carry it.
-/// Elements in one level of a builtin word's declared effect, `--` included.
-/// Fixed because these effects are compiled-in text outside the user-data path.
+/// The maximum number of elements in one level of a builtin word's effect,
+/// counting `--`. A fixed bound is acceptable because these effects are text
+/// compiled into the interpreter, not user data.
 pub const max_builtin_effect_tokens: usize = 16;
 
+/// A builtin word described as plain text: its name, its documentation, its
+/// effect, and the primitive that implements it. Core builtins and the words
+/// of builtin modules both use this type. The metadata is plain text because
+/// these words are compiled in, so there is no loader descriptor to carry it.
 pub const BuiltinWord = struct {
     name: []const u8,
-    /// Required: the repository holds module words to a documentation policy
-    /// even though M11 made annotations optional as language semantics.
+    /// Required. Annotations are optional in the language, but this
+    /// repository requires every builtin word to have documentation.
     doc: []const u8,
-    /// Slot names either side of `--`, when the successful effect is fixed.
-    /// Module invocation checks include deferred work; callback return is not
-    /// the completion boundary.
+    /// The word's effect as text, such as `a b -- c`, or null if the word has
+    /// no fixed effect. When the word is called as a module word, its effect
+    /// is checked after any work the primitive deferred has finished, not
+    /// when the primitive returns.
     effect: ?[]const u8 = null,
     primitive: PrimitiveImpl,
 };
 
-/// A module of host primitives. Its documentation is required for the same
-/// reason a builtin word's is; `module-doc` normalizes it when read, so it may
-/// be written as wrapped prose.
+/// A builtin module: its words and its documentation. The documentation is
+/// required, as it is for each word. `module-doc` normalizes the text when it
+/// reads it, so the text may be wrapped across lines.
 pub const BuiltinModule = struct {
     words: []const BuiltinWord,
     doc: []const u8,
 };
 
+/// Checks a builtin module at compile time. The module must have at least one
+/// word and nonempty documentation, and each word must pass
+/// `assertStaticBuiltin`.
 pub fn assertStaticBuiltinModule(comptime name: []const u8, comptime module: BuiltinModule) void {
     if (module.words.len == 0) @compileError("embedded builtin module has no words: " ++ name);
     if (module.doc.len == 0) @compileError("empty builtin module documentation: " ++ name);
     for (module.words) |word| assertStaticBuiltin(word);
 }
 
+/// Checks a builtin word at compile time. Its name must be a valid, unreserved
+/// symbol segment, its documentation must not be empty, and its effect text,
+/// if it has one, must be well-formed.
 pub fn assertStaticBuiltin(comptime word: BuiltinWord) void {
     assertStaticNamespace(word.name);
     if (word.doc.len == 0) @compileError("empty builtin documentation: " ++ word.name);
     if (word.effect) |effect| validateBuiltinEffect(word.name, effect);
 }
 
+/// Checks builtin effect text at compile time against the grammar in
+/// `EffectLevel`. It also checks spacing (single spaces between tokens, and no
+/// leading or trailing space) and the per-level limit
+/// `max_builtin_effect_tokens`.
 fn validateBuiltinEffect(comptime name: []const u8, comptime effect: []const u8) void {
     if (effect.len == 0 or effect[0] == ' ' or effect[effect.len - 1] == ' ') {
         @compileError("invalid primitive effect: " ++ name);
@@ -331,6 +382,8 @@ fn validateBuiltinEffect(comptime name: []const u8, comptime effect: []const u8)
     if (depth != 1 or levels[0].close() == null) @compileError("malformed primitive effect: " ++ name);
 }
 
+/// A definition that a module publishes. It is one of three forms: a word
+/// written in ECL source, a native callable, or a builtin primitive.
 pub const ModulePublication = union(enum) {
     word: struct {
         body: *Quotation,
@@ -345,7 +398,7 @@ pub const ModulePublication = union(enum) {
         effect: ValidatedEffect,
         doc: *DocumentationString,
     },
-    /// A primitive published as a module word.
+    /// A builtin primitive published as a word of a module.
     builtin: struct {
         primitive: PrimitiveImpl,
         effect: ?ValidatedEffect = null,
@@ -353,9 +406,11 @@ pub const ModulePublication = union(enum) {
     },
 };
 
-/// A module as running code refers to it: the scope of the module's name,
-/// which fixes same-module dispatch and diagnostic spelling, and what one
-/// registration of the module was made under. It holds nothing of an image.
+/// Identifies a module for code that runs as that module. `scope` is the scope
+/// id of the module's name. It determines which definitions a call within the
+/// module dispatches to, and how diagnostics spell the module's words.
+/// `provenance` describes the registration of the module that this root
+/// belongs to. A `ModuleRoot` does not refer to a module image.
 pub const ModuleRoot = struct {
     scope: ScopeId,
     module: intern.ModuleName,
@@ -366,30 +421,33 @@ pub const ModuleRoot = struct {
     }
 };
 
-/// The root a definition belongs to, which also says who keeps it alive. A
-/// core definition lives as long as the `Env`. Every other definition is
-/// counted: the session's directory or a module image owns one reference,
-/// and replacement can make it unreachable from any directory while
-/// activations still hold it.
+/// The root a definition belongs to. The root also determines how the
+/// definition's lifetime is managed. A core definition lives as long as the
+/// `Env` and is not reference-counted. Every other definition is
+/// reference-counted, and the session's directory or a module image holds one
+/// reference to it. A later definition of the same name can remove a
+/// definition from every directory while running activations still hold
+/// references to it.
 ///
-/// A module's definition carries what an activation of it runs as, by value,
-/// and its own name in the module, which with the module's name is how a
-/// trace identifies it.
+/// A module definition stores two things by value: the `ModuleRoot` that its
+/// activations run as, and its own name within the module. A trace
+/// identifies the definition by the module's name together with this name.
 pub const DefinitionRoot = union(enum) {
     core,
     session,
     module: struct { home: ModuleRoot, name: intern.BindingName },
 };
 
-/// Where a failure inside a word is reported. A `caller` word is a helper,
-/// like an assertion: its failures point at the code that called it rather
-/// than at its own body. The definition's body was marked with `helper`.
+/// Where a failure inside a word is reported. An `own` word reports a failure
+/// at the failing code in its own body. A `caller` word is a helper, such as
+/// an assertion, and reports a failure at the code that called it. A
+/// definition is `caller` when its body was marked with `helper`.
 pub const Attribution = enum(u8) { own, caller };
 
-/// One immutable definition, sealed when it is created: every holder of a
-/// `*Definition` holds code that execution, publication, and reflection read
-/// through `code`. Creating one checks nothing about the words of its body;
-/// each resolves when it is reached.
+/// One definition. Its code is fixed (sealed) when the definition is created,
+/// and it never changes afterward. Execution, publication, and reflection all
+/// read the code through `code`. Creating a definition does not check the
+/// words in its body; each word is resolved when execution reaches it.
 pub const Definition = struct {
     retirement: heap.ReleaseDomain.Retirement = .{},
     refs: std.atomic.Value(u32) = .init(1),
@@ -402,19 +460,23 @@ pub const Definition = struct {
     root: DefinitionRoot,
     attribution: Attribution = .own,
 
-    /// What a sealed definition runs.
+    /// The code of a definition: a source quotation, a builtin primitive, or
+    /// a native callable.
     pub const Code = union(enum) {
         source: Executable.Storage,
         builtin: PrimitiveImpl,
         native: NativeCallable,
     };
 
-    /// A host callback a definition runs.
+    /// The host code that a definition without a source body runs: a builtin
+    /// primitive or a native callable.
     pub const Callback = union(enum) {
         builtin: PrimitiveImpl,
         native: NativeCallable,
     };
 
+    /// The metadata of a new definition. `create` and `createSource` take a
+    /// new reference to each reference-counted value in it.
     pub const Metadata = struct {
         visibility: Visibility = .public,
         effect: ?ValidatedEffect = null,
@@ -424,8 +486,9 @@ pub const Definition = struct {
         attribution: Attribution = .own,
     };
 
-    /// A definition around a host callback, owning one reference to each
-    /// metadata value.
+    /// Creates a definition that runs a host callback. The definition takes
+    /// its own reference to each reference-counted metadata value and, for a
+    /// native callable, a pin on the module instance.
     pub fn create(
         allocator: std.mem.Allocator,
         callback: Callback,
@@ -440,15 +503,19 @@ pub const Definition = struct {
         return result;
     }
 
-    /// A definition whose code is a quotation, owning one reference to each
-    /// metadata value. `body` is retained here; the caller keeps its own.
+    /// Creates a definition whose code is the quotation `body`. The
+    /// definition takes its own reference to `body` and to each
+    /// reference-counted metadata value. The caller keeps its own references.
     pub fn createSource(
         allocator: std.mem.Allocator,
         body: *value.ListHandle,
         metadata: Metadata,
     ) error{OutOfMemory}!*Definition {
         const result = try allocate(allocator, .{ .source = .{ .code = body, .owner = .static } }, metadata);
-        // A counted definition's activations hold the definition itself.
+        // An activation of a reference-counted definition keeps it alive by
+        // holding a reference to the definition, so the body's owner is the
+        // definition. A core definition is never freed while code runs, so
+        // its body's owner stays `.static`.
         if (result.counted()) result.sealed.source.owner = .{ .definition = result };
         heap.incRef(body);
         return result;
@@ -476,7 +543,8 @@ pub const Definition = struct {
         return result;
     }
 
-    /// What the definition runs.
+    /// Returns the code the definition runs. A source body is returned as an
+    /// `Executable` handle.
     pub inline fn code(self: *const Definition) Run {
         return switch (self.sealed) {
             .source => |*storage| .{ .source = Executable.of(storage) },
@@ -485,15 +553,17 @@ pub const Definition = struct {
         };
     }
 
-    /// A sealed definition's code as its consumers see it: a source body is
-    /// an executable handle.
+    /// The code of a definition, in the form that `code` returns. It is the
+    /// same as `Code`, except that a source body is an `Executable` handle
+    /// instead of the storage itself.
     pub const Run = union(enum) {
         source: *const Executable,
         builtin: PrimitiveImpl,
         native: NativeCallable,
     };
 
-    /// The source quotation a definition's body is shown as.
+    /// Returns the source quotation that is displayed as the definition's
+    /// body, or null for a builtin or native definition.
     pub fn quotationBody(self: *const Definition) ?*value.ListHandle {
         return switch (self.code()) {
             .source => |executable| executable.code(),
@@ -501,28 +571,31 @@ pub const Definition = struct {
         };
     }
 
+    /// Whether the definition is reference-counted. Only core definitions
+    /// are not.
     inline fn counted(self: *const Definition) bool {
         return self.root != .core;
     }
 
-    /// Takes one reference. Nothing for a core definition.
+    /// Adds one reference. Does nothing for a core definition.
     pub fn retain(self: *Definition) void {
         if (self.counted()) self.hold();
     }
 
-    /// `retain` of a definition known to be counted.
+    /// `retain` for a definition that the caller knows is reference-counted.
     inline fn hold(self: *Definition) void {
         const old = self.refs.fetchAdd(1, .monotonic);
         std.debug.assert(old != 0 and old != std.math.maxInt(u32));
     }
 
-    /// Drops one reference; the last schedules bounded retirement. Nothing
-    /// for a core definition.
+    /// Removes one reference. When the last reference is removed, the
+    /// definition is scheduled for retirement in `releases`, which frees it
+    /// in bounded steps. Does nothing for a core definition.
     pub fn release(self: *Definition, releases: *heap.ReleaseDomain) void {
         if (self.counted()) self.drop(releases);
     }
 
-    /// `release` of a definition known to be counted.
+    /// `release` for a definition that the caller knows is reference-counted.
     inline fn drop(self: *Definition, releases: *heap.ReleaseDomain) void {
         const old = self.refs.fetchSub(1, .release);
         std.debug.assert(old != 0);
@@ -531,14 +604,17 @@ pub const Definition = struct {
         releases.retire(self, &self.retirement);
     }
 
-    /// Retires a core definition with its owning table.
+    /// Retires a core definition. The `Env` calls this when it tears down
+    /// core's directory.
     pub fn retireStatic(self: *Definition, releases: *heap.ReleaseDomain) void {
         std.debug.assert(!self.counted());
         releases.retire(self, &self.retirement);
     }
 
-    /// Constant work: the dependencies retire as their own owner, one
-    /// reference per step, so no definition walks a user-sized graph here.
+    /// Frees the definition in one step of constant work. The definition
+    /// releases one reference to each value it holds. Each of those values is
+    /// retired separately, in its own steps, so this step never walks a
+    /// structure whose size depends on the program.
     pub fn advanceRetirement(
         releases: *heap.ReleaseDomain,
         allocator: std.mem.Allocator,
@@ -564,17 +640,19 @@ pub const Definition = struct {
     }
 };
 
-/// What a running activation must hold to keep its definition alive. A static
-/// owner needs nothing. A counted definition is retained by each
-/// activation running it and released when the activation ends; a tail call
-/// secures the callee's owner before the caller's is released.
+/// What a running activation holds to keep its definition alive. A `static`
+/// owner needs nothing, because a core definition is never freed while the
+/// `Env` exists. For a reference-counted definition, each activation that
+/// runs it holds one reference and releases it when the activation ends. A
+/// tail call takes the callee's reference before it releases the caller's.
 pub const Owner = union(enum) {
     static,
-    /// Always a counted definition.
+    /// Always a reference-counted definition.
     definition: *Definition,
 
-    // Inline, with the counted halves: every call of a source word takes
-    // and drops its owner.
+    // These functions are inline, like `Definition.hold` and
+    // `Definition.drop`, because every call of a source word takes and
+    // releases its owner.
     pub inline fn retain(self: Owner) void {
         switch (self) {
             .static => {},
@@ -597,12 +675,14 @@ pub const Owner = union(enum) {
     }
 };
 
-/// A sealed definition body: its quotation, which keeps the literals and
-/// source provenance, and the owner an activation running it holds. Each word
-/// resolves when it is reached.
+/// The body of a source definition. It has two parts: the body's quotation,
+/// which also holds the body's literals and the record of where its words
+/// came from in the source, and the owner that an activation running the body
+/// must hold. Each word in the body is resolved when execution reaches it.
 ///
-/// Opaque: its storage is embedded in its definition and reached only through
-/// this handle, so nothing but creating a definition can make one.
+/// This type is opaque. Its storage is embedded in a `Definition`, and code
+/// reaches the storage only through this handle, so only definition creation
+/// can make one.
 pub const Executable = opaque {
     const Storage = struct {
         code: *value.ListHandle,
@@ -621,20 +701,21 @@ pub const Executable = opaque {
         return @ptrCast(@alignCast(self));
     }
 
-    /// The quotation it runs, which keeps its literals and provenance.
+    /// The quotation that this body runs.
     pub inline fn code(self: *const Executable) *value.ListHandle {
         return self.storage().code;
     }
 
-    /// What an activation running it must hold.
+    /// What an activation running this body must hold.
     pub inline fn owner(self: *const Executable) Owner {
         return self.storage().owner;
     }
 };
 
-/// A name's entry in a directory: a definition, or a name alias that every
-/// later binding or lookup follows through the registry. An alias freezes
-/// the mapping, never the target it selects.
+/// One name's entry in a directory: either a definition, or an alias to a
+/// name in a module. Each binding or lookup of an alias looks up the target
+/// name again through the registry. So an alias fixes which module and name it
+/// refers to, but not which definition that name currently has.
 pub const Entry = union(enum) {
     definition: *Definition,
     alias: Alias,
@@ -654,30 +735,33 @@ pub const Entry = union(enum) {
     }
 };
 
-/// `name -> module.binding`, followed at every binding or lookup.
+/// An alias from a name to `module.binding`. Each binding or lookup of the
+/// alias looks up `module.binding` again.
 pub const Alias = struct {
     module: intern.ModuleName,
     binding: intern.BindingName,
     visibility: Visibility = .public,
 };
 
-/// A directory of names. Session and image directories are immutable once
-/// readers can reach them.
+/// A directory that maps names to entries. A session or image directory is
+/// never modified after readers can reach it.
 pub const NameMap = poll.FixedMap(intern.BindingName, Entry);
 
-/// Core's directory, filled only while core is built. Core never imports or
-/// aliases, so it holds definitions alone.
+/// Core's directory. It is filled only while core is being built. Core never
+/// imports or aliases names, so its entries are always definitions.
 pub const CoreMap = poll.FixedMap(intern.BindingName, *Definition);
 
-/// A module name's scope: the name, and the id words written in the module
-/// carry as their root. The `Env` issues one per name for its whole life.
+/// A module name and its scope id. Words written in the module record this id
+/// as their root. The `Env` issues one id per module name, and the name keeps
+/// that id for the `Env`'s whole lifetime.
 pub const ModuleIdentity = struct {
     name: intern.ModuleName,
     id: ScopeId,
 };
 
-/// Authority to publish into core while it is being built. Minted only by
-/// `BuildingEnv.corePublisher`, and refused once core is frozen.
+/// The capability to publish definitions into core while core is being
+/// built. Only `BuildingEnv.corePublisher` creates one. After core is frozen,
+/// `publish` fails with `error.Frozen`.
 pub const CorePublisher = enum(usize) {
     invalid = 0,
     _,
@@ -693,16 +777,18 @@ pub const CorePublisher = enum(usize) {
 
     pub const Error = error{ OutOfMemory, Frozen, Duplicate };
 
-    /// Publishes a sealed static definition. Core names are introduced once:
-    /// a static definition is never reclaimed, and core's meaning must not
-    /// change under code that has already resolved it.
+    /// Publishes a core definition under `name`. Each core name can be
+    /// published only once, for two reasons. First, a core definition is not
+    /// reference-counted, so a replaced one could not be reclaimed. Second,
+    /// code that has already resolved a core name must keep running the same
+    /// definition.
     pub fn publish(self: CorePublisher, name: intern.BindingName, definition: *Definition) Error!void {
         const state = self.target();
         if (state.core_frozen) return error.Frozen;
         return state.publishCore(name, definition);
     }
 
-    /// The releases definitions retire into.
+    /// The release domain that definitions retire into.
     pub fn releaseDomain(self: CorePublisher) *heap.ReleaseDomain {
         return heap.hostDomain(self.target().host);
     }
@@ -713,9 +799,11 @@ comptime {
     heap.requireOpaqueMutation(CellPublisher);
 }
 
-/// Authority to write the cells of one `Env`, claimed once: by the registry
-/// whose directories the cells answer from. The registry calls every method
-/// with its writer lock held, which is what serializes cell stores.
+/// The capability to write the cells of one `Env`. The registry claims it
+/// once, through `Env.claimCells`. The cells cache what words resolve to in
+/// that registry's directories. The registry calls every method while it
+/// holds its writer lock, and that lock keeps two cell writes from happening
+/// at the same time.
 pub const CellPublisher = enum(usize) {
     invalid = 0,
     _,
@@ -725,80 +813,116 @@ pub const CellPublisher = enum(usize) {
         return @ptrFromInt(@backingInt(self));
     }
 
-    /// Stores what the cell `id` resolved to.
+    /// Stores `definition` in cell `id`. The caller has resolved the cell's
+    /// word to `definition`.
     pub fn fill(self: CellPublisher, id: CellId, definition: *Definition) void {
         self.target().word_cells.content(@backingInt(id)).store(definition);
     }
 
-    /// Stores `definition`, or nothing, in every cell of the session's
-    /// top-level name `name`.
+    /// Stores `definition`, or null, in the cell for the word `name` written
+    /// at the session's top level, if that cell exists.
     pub fn define(self: CellPublisher, name: intern.BindingName, definition: ?*Definition) void {
         const state = self.target();
         state.word_cells.storeNamed(state.session_cell.id, name, definition);
     }
 
-    /// Empties up to `count` cells from `from` that a registration can
-    /// change, and returns the cell to continue from, or null at the end.
+    /// Sets up to `count` cells to null, starting at id `from`, and skips the
+    /// cells that a module registration cannot change. Returns the id to
+    /// continue from, or null when every issued cell has been visited. The
+    /// registry calls this repeatedly so that each step does bounded work.
     pub fn emptyRegistered(self: CellPublisher, from: u32, count: u32) ?u32 {
         const state = self.target();
         return state.word_cells.emptyRegistered(state.core_cell.id, from, count);
     }
 };
 
-/// A root's stable public name: what a word's cell records as its root,
-/// rather than a pointer. Zero means "no written-in scope" and resolves in
-/// core.
+/// A stable number that identifies a root. A word's cell records the root the
+/// word was written in as a `ScopeId`, not as a pointer. The value zero
+/// (`none`) means that the word was not written in any scope, and such a word
+/// resolves in core.
 ///
-/// Ids are issued monotonically and never recycled: one for core, one for
-/// the session, and one for each module name, whatever number of times the
-/// module is registered.
+/// The `Env` issues ids in increasing order and never reuses one. It issues
+/// one id for core, one for the session, and one for each module name. A
+/// module name keeps the same id no matter how many times the module is
+/// registered.
 pub const ScopeId = enum(u32) { none = 0, _ };
 
-/// How many bits of a `ScopeId` the scope directory indexes.
+/// The number of low bits of a `ScopeId` that the scope directory uses as its
+/// index.
 pub const id_bits: u5 = 24;
 
-/// The root a `ScopeId` denotes.
+/// The root that a `ScopeId` refers to.
 pub const Root = union(enum) {
-    /// Core alone: also what id zero, a word with no written-in scope, means.
+    /// Core only. Id zero, for a word written in no scope, also refers to
+    /// core.
     core,
     /// The session's top-level directory.
     session,
-    /// The module registered under this name when the word is reached.
+    /// Whichever module is registered under this name at the time execution
+    /// reaches the word.
     module: intern.ModuleName,
 };
 
-/// Identifies one cell of the Session's `Env`: the link of a word occurrence.
-/// Issued from 1, never reused, and always below `value.quote_flag`.
+/// Identifies one cell in the session's `Env`. A linked word occurrence
+/// stores its cell id in its link field. Ids start at 1, are never reused,
+/// and are always below `value.quote_flag`.
 pub const CellId = enum(u32) { _ };
 
-/// Where a linked word was written: the root it resolves in, and its
-/// spelling.
+/// Where a linked word was written: the root the word resolves in, and the
+/// word's interned name.
 pub const Place = struct {
     root: ScopeId,
     name: u32,
 };
 
-/// What a word's cell answers: the definition its place resolves to now, or
-/// nothing, when the word is resolved by lookup. `primitive` is the code of
-/// a builtin definition that belongs to no module, so running one reads no
-/// definition. A cell borrows: a directory or an image owns the definition.
+/// The cached resolution of a word, stored in the word's cell.
 ///
-/// Written only under the registry's writer lock, or by the bootstrap fiber
-/// while it is the only fiber; read by any fiber during a turn, with no
-/// lock. Every load and store is sequentially consistent, by the proof of
-/// `snapshot.Publisher`: a store made in the critical section that
-/// supersedes a directory, followed by a rotation's read of the reader
-/// counts, and a turn's count of itself followed by its load here, are two
-/// store-then-load pairs on different atomics. In one total order either
-/// the turn loads what the store left, or the rotation observes the turn,
-/// so a turn never holds a definition whose last owner is reclaimed under
-/// it. The two fields are stored separately, definition first, and each
-/// is, alone, an answer that was current: a reader that finds the newer
-/// `primitive` finds the newer `definition` after it.
+/// `definition` is the definition that the word's place currently resolves
+/// to, or null. Null means that the cache is empty, and the word must be
+/// resolved by a lookup in the registry's directories. `primitive` holds the
+/// primitive when the definition is a builtin that does not belong to a
+/// module, and null otherwise. Dispatch calls a primitive found there
+/// directly, without loading the definition.
+///
+/// A cell does not own the definition it points to. A directory or a module
+/// image owns it.
+///
+/// Writers and readers: only two kinds of code write a cell. The registry
+/// writes cells while it holds its writer lock, and the bootstrap fiber
+/// writes cells while it is the only fiber. Any fiber reads cells during a
+/// turn, without taking a lock.
+///
+/// Why a reader never uses a freed definition: a definition is freed only
+/// after its owners are reclaimed, and the registry reclaims them through
+/// the epoch scheme in `snapshot.Publisher`. That scheme's proof also covers
+/// cells, provided that every load and store of a cell field is sequentially
+/// consistent. The proof relies on two pairs of operations:
+///
+/// 1. In one critical section, the registry replaces a directory and stores
+///    into a cell. Later, a rotation loads the reader counts to decide
+///    whether superseded directories can be reclaimed.
+/// 2. A turn increments its epoch's reader count. Later, the turn loads a
+///    definition from a cell.
+///
+/// Each pair is a store followed by a load of a different atomic.
+/// Sequential consistency places all four operations in one total order. In
+/// that order, either the turn's load comes after the registry's store, so
+/// the turn loads the new value, or the rotation's load comes after the
+/// turn's increment, so the rotation loads a nonzero reader count for the
+/// turn's epoch and does not reclaim anything the turn may hold. In both cases, a turn never holds a
+/// definition after its last owner has been reclaimed.
+///
+/// Why the two fields can be read separately: `store` writes `definition`
+/// first and `primitive` second. Dispatch reads `primitive` first and
+/// `definition` second. Each field, read alone, holds a value that was
+/// current at some point. If dispatch reads the new `primitive`, a later
+/// read of `definition` also returns the new definition, because the new
+/// definition was stored first.
 pub const CellContent = struct {
     primitive: std.atomic.Value(?PrimitiveImpl) = .init(null),
     definition: std.atomic.Value(?*Definition) = .init(null),
 
+    /// Stores `definition` and the matching `primitive` in the cell.
     fn store(self: *CellContent, definition: ?*Definition) void {
         const primitive: ?PrimitiveImpl = if (definition) |found| switch (found.sealed) {
             .builtin => |code| if (found.root == .module) null else code,
@@ -809,38 +933,51 @@ pub const CellContent = struct {
     }
 };
 
-/// A fiber's way to the content of a cell from a word's link: one shift,
-/// one load of a shelf address that never changes once set, and an index.
+/// The handle a fiber uses to find a cell's content from a word's link.
+/// Finding the content takes one leading-zero count, one load of a shelf
+/// address that never changes once it is set, and one index computation.
 pub const WordCells = struct {
     shelves: *const [@bitSizeOf(u32)]std.atomic.Value(usize),
 
-    /// The content of the cell `link` identifies. `link` is a cell id: not
-    /// zero, and with no flag.
+    /// Returns the content of the cell that `link` identifies. `link` must be
+    /// a cell id: nonzero, and with no flag bits set.
     pub inline fn of(self: WordCells, link: u32) *const CellContent {
         const biased = link + CellTable.first_id_bias;
-        // A shelf's address is stored before any id in it is issued, and an
-        // id reaches another thread only through a synchronized hand-off of
-        // the symbol carrying it, which orders that store before this load.
+        // The table stores a shelf's address before it issues any id on that
+        // shelf. An id reaches another thread only inside a symbol, and the
+        // symbol is handed to that thread through synchronization that orders
+        // the address store before this load. So a monotonic load is enough.
         const base = self.shelves[@clz(biased)].load(.monotonic);
         return @ptrFromInt(base +% @as(usize, biased) * @sizeOf(CellContent));
     }
 };
 
-/// The cells of one `Env`: one per distinct place, appended and never moved
-/// or freed before the `Env`.
+/// The cells of one `Env`. There is one cell for each distinct place (root
+/// and name). Cells are only appended. A cell is never moved, and it is never
+/// freed before the `Env` is torn down.
 ///
-/// A cell is in two parts, each on shelves that double in size, so a shelf
-/// never relocates and an id decodes to a shelf and an offset by its leading
-/// bit. What dispatch reads, the content, is sixteen bytes on shelves of its
-/// own, four cells to a cache line; where the word was written and what its
-/// spelling is, which only a lookup reads, is beside it under the same id.
-/// A cell is complete before its id is returned.
+/// Each cell has two parts, stored under the same id in separate arrays:
 ///
-/// The cell of a place is found, or minted, under `mutex`, which the
-/// registry also takes inside its writer lock, never the reverse. A hash trie
-/// threaded through the cells finds the first cell of a root and name: each
-/// such cell heads up to four subtrees, chosen by successive two-bit digits
-/// of the hash, so nothing is ever rehashed or relocated.
+/// - The content (`CellContent`), which dispatch reads. It is sixteen bytes,
+///   so four cells' content fits in one cache line.
+/// - The `Cell` record, which holds the place, the spelling kind, and the
+///   trie links. Only lookup and cell creation read it.
+///
+/// Both arrays are split into shelves. Each shelf is twice the size of the
+/// previous one, so the table grows by adding a shelf and never moves an
+/// existing shelf. An id is decoded into a shelf and an offset from the
+/// position of its highest set bit. A cell is fully written before its id is
+/// returned.
+///
+/// Code finds or creates the cell for a place while it holds `mutex`. The
+/// registry also takes `mutex` while it holds its writer lock. No code takes
+/// the registry's writer lock while it holds `mutex`, so the two locks cannot
+/// deadlock.
+///
+/// The cell for a place is found through a hash trie that is threaded
+/// through the cells themselves. Each cell is the root of up to four
+/// subtrees. A search descends by successive two-bit digits of the hash of
+/// the root and name. Because of this, nothing is ever rehashed or moved.
 const CellTable = struct {
     const first_shelf_bits = 6;
     const first_id_bias = 1 << first_shelf_bits;
@@ -848,36 +985,43 @@ const CellTable = struct {
 
     const Cell = struct {
         place: Place,
-        /// The cells heading the subtrees below this one; zero where none.
+        /// The ids of the cells at the roots of the four subtrees below this
+        /// cell, or zero where a subtree is empty.
         children: [4]u32 = @splat(0),
-        /// What the place's spelling is as a word, copied from the interned
-        /// name when the cell is minted.
+        /// The kind of spelling that the place's name has as a word: plain,
+        /// `core.`-qualified, otherwise qualified, or malformed. It is copied
+        /// from the interned name when the cell is created.
         spelling: intern.Spelling,
     };
 
     mutex: std.Io.Mutex = .init,
     shelves: [shelf_count]std.atomic.Value(?[*]Cell) = @splat(.init(null)),
-    /// Each content shelf's address less the offset of the first biased id
-    /// it holds, at the leading-zero count of those ids: a biased id scaled
-    /// by the content's size and added lands on its content.
+    /// One entry per content shelf, indexed by the leading-zero count of the
+    /// biased ids that the shelf holds. Each entry is the shelf's address
+    /// minus the offset of the shelf's first biased id. Adding a biased id
+    /// multiplied by `@sizeOf(CellContent)` to the entry gives the address of
+    /// that id's content.
     contents: [@bitSizeOf(u32)]std.atomic.Value(usize) = @splat(.init(0)),
-    /// The id the next minted cell takes.
+    /// The id that the next new cell receives.
     next: u32 = 1,
-    /// The cell heading the trie; zero while there is none.
+    /// The id of the cell at the root of the trie, or zero if there are no
+    /// cells yet.
     head: u32 = 0,
 
     comptime {
-        // The last id below the flag bits falls in the last shelf.
+        // The largest id below the flag bits must fall in the last shelf.
         if (coordinates(value.quote_flag - 1).shelf != shelf_count - 1)
             @compileError("cell shelves do not cover the link's id space");
     }
 
+    /// Decodes an id into its shelf index and its offset within that shelf.
     fn coordinates(raw: u32) struct { shelf: usize, offset: usize } {
         const biased = raw + first_id_bias;
         const top: u5 = @intCast(@bitSizeOf(u32) - 1 - @clz(biased));
         return .{ .shelf = top - first_shelf_bits, .offset = biased - (@as(u32, 1) << top) };
     }
 
+    /// The number of cells in shelf `shelf`.
     fn shelfLength(shelf: usize) usize {
         return @as(usize, 1) << @intCast(shelf + first_shelf_bits);
     }
@@ -886,12 +1030,14 @@ const CellTable = struct {
         return .{ .shelves = &self.contents };
     }
 
-    /// The cell `raw` identifies. `raw` was issued by this table.
+    /// Returns the `Cell` record for id `raw`. This table must have issued
+    /// `raw`.
     fn at(self: *const CellTable, raw: u32) *Cell {
         const where = coordinates(raw);
         return &self.shelves[where.shelf].load(.acquire).?[where.offset];
     }
 
+    /// Returns the content for id `raw`, for writing.
     fn content(self: *const CellTable, raw: u32) *CellContent {
         return @constCast(self.reader().of(raw));
     }
@@ -900,8 +1046,9 @@ const CellTable = struct {
         return std.hash.Wyhash.hash(0, std.mem.asBytes(&[2]u32{ @backingInt(root), name }));
     }
 
-    /// The link to the cell of `root` and `name`: zero where there is none
-    /// yet. Under `mutex`.
+    /// Returns a pointer to the trie link where the cell for `root` and
+    /// `name` is, or where it would be inserted. The link holds zero if there
+    /// is no such cell yet. The caller must hold `mutex`.
     fn named(self: *CellTable, root: ScopeId, name: u32) *u32 {
         var link: *u32 = &self.head;
         var digits = hash(root, name);
@@ -913,6 +1060,9 @@ const CellTable = struct {
         return link;
     }
 
+    /// Returns the id of the cell for `place`, and creates the cell if it does
+    /// not exist. Fails with `OutOfMemory` if allocation fails or if every id
+    /// below the flag bits has been issued.
     fn findOrMint(self: *CellTable, allocator: std.mem.Allocator, place: Place) error{OutOfMemory}!CellId {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
@@ -928,7 +1078,9 @@ const CellTable = struct {
             const contents = try allocator.alloc(CellContent, length);
             @memset(contents, .{});
             self.shelves[where.shelf].store(cells.ptr, .release);
-            // The shelf holds the biased ids from its own length up.
+            // This shelf holds the biased ids from `length` up to
+            // `2 * length - 1`. All of them have the same leading-zero count
+            // as `raw + first_id_bias`, so that count indexes the entry.
             self.contents[@clz(raw + first_id_bias)].store(
                 @intFromPtr(contents.ptr) -% length * @sizeOf(CellContent),
                 .release,
@@ -941,8 +1093,8 @@ const CellTable = struct {
         return @fromBackingInt(raw);
     }
 
-    /// Stores `definition`, or nothing, as the answer of the cell of `root`
-    /// and the plain name `name`, if there is one.
+    /// Stores `definition`, or null, in the cell for `root` and `name`, if
+    /// that cell exists.
     fn storeNamed(self: *CellTable, root: ScopeId, name: intern.BindingName, definition: ?*Definition) void {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
@@ -950,10 +1102,12 @@ const CellTable = struct {
         if (raw != 0) self.content(raw).store(definition);
     }
 
-    /// Empties up to `count` cells from `from` whose answer a registration
-    /// can change: every cell but a name of core, which is a `core.`
-    /// spelling anywhere or a plain one written in core. Returns the cell
-    /// to continue from, or null once every cell issued has been passed.
+    /// Sets up to `count` cells to null, starting at id `from`. It skips core
+    /// cells, because a module registration cannot change what they resolve
+    /// to. A core cell is a cell whose word is spelled with `core.`, wherever
+    /// it was written, or a cell whose word is a plain name written in core.
+    /// A registration can change what any other cell resolves to. Returns the
+    /// id to continue from, or null once every issued cell has been visited.
     fn emptyRegistered(self: *CellTable, core: ScopeId, from: u32, count: u32) ?u32 {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
@@ -982,15 +1136,16 @@ const CellTable = struct {
     }
 };
 
-/// How a producer of symbol occurrences links each one to the root it is
-/// written in. A reader that links nothing carries none, and every symbol
-/// it produces resolves in core.
+/// Links each symbol occurrence that a reader produces to the root it was
+/// written in. A reader that does not link symbols has no `SymbolLinker`, and
+/// every symbol it produces resolves in core.
 pub const SymbolLinker = struct {
     state: *EnvState,
     root: ScopeId,
 
-    /// The link of the word `name` written here: the id of its cell, minted
-    /// on first use.
+    /// Returns the link for the word `name` written in this linker's root.
+    /// The link is the id of the place's cell. The cell is created the first
+    /// time the place is linked.
     pub fn link(self: SymbolLinker, name: u32) error{OutOfMemory}!u32 {
         const id = try self.state.word_cells.findOrMint(
             self.state.host.allocator(),
@@ -1000,29 +1155,32 @@ pub const SymbolLinker = struct {
     }
 };
 
-/// One issued scope id and the root it denotes, complete before its id is
-/// registered and immutable after. The `Env` owns every one until teardown.
+/// One issued scope id and the root it refers to. A scope cell is fully
+/// written before its id is registered, and it never changes afterward. The
+/// `Env` owns every scope cell until teardown.
 const ScopeCell = struct {
     id: ScopeId,
     root: Root,
 };
 
-/// One module name's scope cell, which lives from the name's first use to the
-/// `Env`'s teardown at one address.
+/// The scope cell for one module name. It is created the first time the name
+/// is used, and it stays at the same address until the `Env` is torn down.
 const ModuleCell = struct {
     cell: ScopeCell,
-    /// The cells heading the subtrees below this one in the trie that finds
-    /// a module's cell by name, read and written under
-    /// `EnvState.modules_mutex`: successive two-bit digits of the name's
-    /// hash choose the subtree, so nothing is rehashed or relocated.
+    /// The module cells at the roots of the four subtrees below this one, in
+    /// the trie that finds a module's cell by name. They are read and written
+    /// only while `EnvState.modules_mutex` is held. A search descends by
+    /// successive two-bit digits of the name's hash, so nothing is rehashed
+    /// or moved.
     children: [4]?*ModuleCell = @splat(null),
-    /// The module cell issued before this one, for teardown.
+    /// The module cell created before this one. Teardown follows this chain
+    /// to free every module cell.
     previous: ?*ModuleCell = null,
 };
 
-/// A three-level direct directory keyed by the 24 low bits of an id. Pages are
-/// installed once and live for the directory's lifetime, so a reader needs no
-/// lock and lookup is three atomic loads. Ids are never reused.
+/// A three-level radix table indexed by the low 24 bits of an id. Each page is
+/// installed once and kept until the directory is torn down, so a reader
+/// needs no lock, and a lookup is three atomic loads. Ids are never reused.
 fn Directory(comptime Id: type, comptime Item: type) type {
     return struct {
         const Self = @This();
@@ -1050,6 +1208,7 @@ fn Directory(comptime Id: type, comptime Item: type) type {
             };
         }
 
+        /// Returns the entry for `id`, or null if no entry is registered.
         fn get(self: *const Self, id: Id) ?*Item {
             if (@backingInt(id) > max_id) return null;
             const branch_index, const leaf_index, const entry_index = coordinates(id);
@@ -1058,8 +1217,11 @@ fn Directory(comptime Id: type, comptime Item: type) type {
             return leaf.entries[entry_index].load(.acquire);
         }
 
-        /// Issues the next id and installs the entry. A missing page is
-        /// allocated with the lock released and the target rechecked after.
+        /// Issues the next id and installs `entry` under it. If a page on the
+        /// path to the new id is missing, this function releases the lock,
+        /// allocates the page, takes the lock again, and checks the path
+        /// again, because another thread may have installed the page or
+        /// taken the id in the meantime.
         fn register(
             self: *Self,
             allocator: std.mem.Allocator,
@@ -1128,54 +1290,61 @@ fn Directory(comptime Id: type, comptime Item: type) type {
 }
 const ScopeIndex = Directory(ScopeId, ScopeCell);
 
-/// A locals operation the reader lowered `|...|` into carries its count or
-/// index in the link field with this flag set: one form per bind, read, or
-/// drop. It denotes no place. Cell ids stay below it.
+/// When the reader lowers `|...|` locals syntax into operations, each
+/// operation stores its count or index in the link field with this flag set.
+/// There is one operation each for binding, reading, and dropping locals. A
+/// link with this flag set does not refer to a place. Cell ids are always
+/// below this flag.
 pub const local_operand_flag: u32 = 1 << 30;
 
-/// See `value.quote_flag`. Cell ids stay below it. A locals operation carries
-/// it only once it has been stored as data, where it pushes itself.
+/// The flag that marks a quoted occurrence; see `value.quote_flag`. Cell ids
+/// are always below it. A locals operation has this flag only after it has
+/// been stored as data. Running a quoted locals operation pushes the
+/// operation itself instead of performing it.
 pub const quote_flag: u32 = value.quote_flag;
 
 /// Whether an occurrence is quoted.
 pub const isQuoted = value.isQuotedSlot;
 
-/// The link of an occurrence, without any quote flag.
+/// Returns the link of an occurrence with the quote flag cleared.
 pub fn unquoted(raw: u32) u32 {
     return if (isQuoted(raw)) raw & ~quote_flag else raw;
 }
 
-/// The link field of a locals operation with `operand`.
+/// Returns the link field for a locals operation whose count or index is
+/// `operand`.
 pub fn localOperandSlot(operand: u32) u32 {
     std.debug.assert(operand < quote_flag);
     return local_operand_flag | operand;
 }
 
-/// The count or index a locals operation carries, or null for any other word.
-/// The quote flag is occurrence metadata beside the operand, so a quoted copy
-/// of an operation decodes to the same operand.
+/// Returns the count or index stored in a locals operation's link, or null if
+/// the link is not a locals operation. The quote flag is cleared from the
+/// result, so a quoted copy of an operation decodes to the same operand.
 pub fn localOperand(raw: u32) ?u32 {
     if (raw & local_operand_flag == 0) return null;
     return raw & ~(local_operand_flag | quote_flag);
 }
 
-/// What a word's link denotes.
+/// What a word's link refers to.
 pub const WordTarget = union(enum) {
-    /// Built by the implementation for itself: resolves in core.
+    /// The interpreter built this word for its own use and did not link it.
+    /// It resolves in core.
     unlinked,
     /// A lowered locals operation, with its count or index.
     local: u32,
-    /// The cell recording where the word was written.
+    /// The id of the cell that records where the word was written.
     cell: CellId,
 };
 
-/// Whether a link is the id of a cell: not zero, and with no flag.
+/// Whether `link` is a cell id: nonzero, and with no flag bits set.
 pub inline fn isCell(link: u32) bool {
     return link -% 1 < quote_flag - 1;
 }
 
-/// A quoted occurrence's target is its link's: the flag says how it runs, not
-/// where its name resolves.
+/// Returns what an occurrence's link refers to. A quoted occurrence has the
+/// same target as an unquoted one: the quote flag changes how the occurrence
+/// runs, not where its name resolves.
 pub fn wordTarget(raw_occurrence: u32) WordTarget {
     const raw = unquoted(raw_occurrence);
     if (raw == 0) return .unlinked;
@@ -1183,18 +1352,23 @@ pub fn wordTarget(raw_occurrence: u32) WordTarget {
     return .{ .cell = @fromBackingInt(raw) };
 }
 
+/// The initial capacity of core's directory.
 const core_capacity_hint: usize = 2048;
 
+/// The state behind an `Env` handle.
 const EnvState = struct {
     host: *const heap.HostCleanup,
-    /// Core's directory: filled while core is built, immutable once frozen.
+    /// Core's directory. It is filled while core is built, and it is never
+    /// modified after core is frozen.
     core: CoreMap,
     core_frozen: bool = false,
     core_cell: ScopeCell,
     session_cell: ScopeCell,
-    /// The cell heading the trie of module cells; null while there is none.
+    /// The module cell at the root of the module trie, or null if no module
+    /// name has been used yet.
     modules_head: ?*ModuleCell = null,
-    /// The module cell issued last, which chains every earlier one.
+    /// The module cell created most recently. Following `previous` from it
+    /// reaches every module cell.
     modules_last: ?*ModuleCell = null,
     modules_mutex: std.Io.Mutex = .init,
     scopes: ScopeIndex = .{},
@@ -1204,21 +1378,26 @@ const EnvState = struct {
     idiom_names: idioms.Names,
 
     fn publishCore(self: *EnvState, name: intern.BindingName, definition: *Definition) CorePublisher.Error!void {
-        // Core is fixed bootstrap input sized well inside its table, so a full
-        // table is a bootstrap defect rather than a runtime condition.
+        // Core is a fixed input, and `core_capacity_hint` leaves ample room
+        // for it. A full table therefore means a defect in bootstrap, not a
+        // condition that can happen at run time.
         if (self.core.count() * 2 >= self.core.slots.len) return error.OutOfMemory;
         var lookup = self.core.rawLookup(name);
         const existing = poll.drive(?*Definition, &lookup, .{});
         if (existing != null) return error.Duplicate;
         var put = self.core.putCursor(name, definition);
         _ = poll.drive(bool, &put, .{});
-        // The bootstrap fiber is the only fiber while core is built, so
-        // this store races no reader and no other writer. A private
-        // binding is not what a word of its name resolves to.
+        // Only the bootstrap fiber exists while core is built, so this store
+        // cannot race with any reader or any other writer. A private
+        // definition is not stored in the cell, because a word with that
+        // name does not resolve to a private definition.
         if (definition.visibility == .public) self.word_cells.storeNamed(self.core_cell.id, name, definition);
     }
 };
 
+/// The environment of one session: core, the scope ids, and the cell table.
+/// `Env` is an opaque handle to an `EnvState`. `deinit` sets the handle to
+/// `consumed`.
 pub const Env = enum(usize) {
     consumed = 0,
     _,
@@ -1257,8 +1436,8 @@ pub const Env = enum(usize) {
             backing.core.deinit();
             allocator.destroy(backing);
         }
-        // Core and the session need real ids: a word linked to either refers
-        // to it, and id zero would mean "unscoped".
+        // Core and the session each need a nonzero id. A word linked to
+        // either one records that id, and id zero means "no scope".
         backing.core_cell.id = try backing.scopes.register(allocator, &backing.core_cell);
         backing.session_cell.id = try backing.scopes.register(allocator, &backing.session_cell);
         return @fromBackingInt(@intCast(@intFromPtr(backing)));
@@ -1274,8 +1453,9 @@ pub const Env = enum(usize) {
             .item => |entry| entry.value.retireStatic(releases),
             .complete => break,
         };
-        // Drain completely before freeing: a retiring definition may release
-        // headers whose destruction reaches Env-owned cells.
+        // Finish every pending retirement before freeing the `Env`'s own
+        // storage. Retiring a definition can release headers, and destroying
+        // a header can access cells that the `Env` owns.
         backing.host.drain();
         backing.core.deinit();
         var issued = backing.modules_last;
@@ -1297,9 +1477,9 @@ pub const Env = enum(usize) {
         return self.privateState().session_cell.id;
     }
 
-    /// The scope of module `name`, made on first use and kept until
-    /// teardown: every registration of the name, and all code running as
-    /// the module, shares it.
+    /// Returns the scope of module `name`, and creates it on first use. The
+    /// scope is kept until teardown. Every registration of the name, and all
+    /// code that runs as that module, uses the same scope.
     pub fn moduleScope(self: *Env, name: intern.ModuleName) error{OutOfMemory}!ModuleIdentity {
         const backing = self.privateState();
         const allocator = backing.host.allocator();
@@ -1317,37 +1497,39 @@ pub const Env = enum(usize) {
             .cell = .{ .id = .none, .root = .{ .module = name } },
             .previous = backing.modules_last,
         };
-        // The cell is complete before its id exists: `register` is the one
-        // point at which an id escapes into the lock-free directory. The
-        // scope is found only through the trie, after it records the id.
+        // The cell is fully written before it has an id. `register` is the
+        // only place where an id becomes visible to lock-free readers of the
+        // scope directory. Other code finds the scope only through the trie,
+        // and the trie records the cell only after `register` returns.
         module.cell.id = try backing.scopes.register(allocator, &module.cell);
         backing.modules_last = module;
         link.* = module;
         return .{ .name = name, .id = module.cell.id };
     }
 
-    /// The domain definitions retire into.
+    /// The release domain that definitions retire into.
     pub fn releaseDomain(self: *const Env) *heap.ReleaseDomain {
         return heap.hostDomain(self.privateState().host);
     }
 
-    /// Links words written into the root `root` identifies.
+    /// Returns a linker for words written in the root that `root` identifies.
     pub fn linker(self: *const Env, root: ScopeId) SymbolLinker {
         return .{ .state = self.privateState(), .root = root };
     }
 
-    /// Where the word whose link is `id` was written. An index: no hash and
-    /// no lock.
+    /// Returns where the word with cell id `id` was written. This is an array
+    /// index: it needs no hash and no lock.
     pub fn place(self: *const Env, id: CellId) Place {
         return self.privateState().word_cells.at(@backingInt(id)).place;
     }
 
-    /// A fiber's way to the content of this `Env`'s cells.
+    /// Returns the handle a fiber uses to read this `Env`'s cells.
     pub fn wordCells(self: *const Env) WordCells {
         return self.privateState().word_cells.reader();
     }
 
-    /// The one authority to write this `Env`'s cells, for its registry.
+    /// Returns the only capability to write this `Env`'s cells. The registry
+    /// calls this once.
     pub fn claimCells(self: *Env) CellPublisher {
         const backing = self.privateState();
         std.debug.assert(!backing.cells_claimed);
@@ -1355,26 +1537,27 @@ pub const Env = enum(usize) {
         return @fromBackingInt(@intCast(@intFromPtr(backing)));
     }
 
-    /// What the spelling of the word whose link is `id` is.
+    /// Returns the spelling kind of the word with cell id `id`.
     pub fn spelling(self: *const Env, id: CellId) intern.Spelling {
         return self.privateState().word_cells.at(@backingInt(id)).spelling;
     }
 
-    /// The root a word's root id denotes.
+    /// Returns the root that a scope id refers to.
     pub fn scopeOf(self: *const Env, id: ScopeId) Root {
         if (id == .none) return .core;
         return self.privateState().scopes.get(id).?.root;
     }
 
-    /// One lookup in core's directory. Core is immutable once frozen, and
-    /// written only by the bootstrap fiber before then.
+    /// Starts one lookup in core's directory. No lock is needed: core is never
+    /// modified after it is frozen, and before that only the bootstrap fiber
+    /// writes it.
     pub fn coreLookup(self: *const Env, name: intern.BindingName) CoreMap.RawLookupCursor {
         return self.privateState().core.rawLookup(name);
     }
 
-    /// Whether `name` is a public core word: what a definition of the same
-    /// name in another root shadows for the code written there. One probe of
-    /// core's frozen directory.
+    /// Whether `name` is a public core word. A definition of the same name in
+    /// another root shadows the core word for code written in that root. This
+    /// is one probe of core's frozen directory.
     pub fn isPublicCoreName(self: *const Env, name: intern.BindingName) bool {
         var cursor = self.coreLookup(name);
         while (true) switch (cursor.advance()) {
@@ -1383,22 +1566,25 @@ pub const Env = enum(usize) {
         };
     }
 
-    /// Core's names, for enumeration.
+    /// Returns a cursor over core's entries.
     pub fn coreEntries(self: *const Env) CoreMap.RawEntryCursor {
         return self.privateState().core.rawEntries();
     }
 
-    /// The reserved locals backend, bindable without a lookup in any scope.
+    /// The reserved words that implement locals. They can be bound without a
+    /// lookup in any scope.
     pub fn localsWords(self: *const Env) intern.LocalsWords {
         return self.privateState().locals_words;
     }
 
-    /// The words idiom recognition compares, by interned name.
+    /// The interned names of the words that idiom recognition compares
+    /// against.
     pub fn idiomNames(self: *const Env) *const idioms.Names {
         return &self.privateState().idiom_names;
     }
 
-    /// A fresh Env together with the one capability that may build its core.
+    /// Creates an `Env` together with the one capability that can build its
+    /// core.
     pub fn initBuilding(host_owner: *heap.HostOwner) error{OutOfMemory}!struct { Env, BuildingEnv } {
         const environment = try init(host_owner);
         return .{ environment, BuildingEnv.init(environment) };
@@ -1410,8 +1596,8 @@ comptime {
     heap.requireOpaqueMutation(BuildingEnv);
 }
 
-/// Typestate capability for the only phase in which core publication is
-/// legal. `finish` consumes the capability and freezes the core.
+/// A typestate capability that exists only while publishing into core is
+/// allowed. `finish` consumes the capability and freezes core.
 pub const BuildingEnv = enum(usize) {
     invalid = 0,
     _,
@@ -1425,8 +1611,9 @@ pub const BuildingEnv = enum(usize) {
         return @fromBackingInt(@backingInt(self));
     }
 
-    /// Only the static factory can pair authored metadata with its validated
-    /// effect builder. Runtime installation never accepts an unchecked word.
+    /// A builtin word that was checked at compile time. Only this factory can
+    /// pair a word's written metadata with its validated effect, so
+    /// installation at run time never accepts a word that was not checked.
     const StaticBuiltin = opaque {
         const Data = struct {
             definition: BuiltinWord,
@@ -1459,7 +1646,9 @@ pub const BuildingEnv = enum(usize) {
                 null;
             defer if (effect_value) |item| releases.releaseValue(item);
             const created = try Definition.create(allocator, .{ .builtin = definition.primitive }, .{
-                // assertStaticBuiltin checked this text against the same grammar.
+                // `assertStaticBuiltin` already checked this effect text
+                // against the same grammar at compile time, so parsing
+                // cannot fail.
                 .effect = if (effect_value) |item| ValidatedEffect.parse(item.list).? else null,
                 .doc = documentation(document_value.list).?,
                 .root = .core,
@@ -1474,10 +1663,13 @@ pub const BuildingEnv = enum(usize) {
         }
     };
 
+    /// Installs one builtin word into core.
     pub fn installBuiltin(self: *BuildingEnv, comptime definition: BuiltinWord) error{OutOfMemory}!void {
         return StaticBuiltin.init(definition).install(self);
     }
 
+    /// Installs builtin words into core. Duplicate names are rejected at
+    /// compile time.
     pub fn installBuiltins(self: *BuildingEnv, comptime definitions: []const BuiltinWord) error{OutOfMemory}!void {
         const descriptors = comptime blk: {
             @setEvalBranchQuota(100_000);
@@ -1497,20 +1689,22 @@ pub const BuildingEnv = enum(usize) {
         }
     }
 
-    /// The Env under construction, for the bootstrap Fiber that evaluates the
-    /// prelude against it. It grants no core publication; that stays here.
+    /// Returns the `Env` under construction, for the bootstrap fiber that
+    /// evaluates the prelude in it. The returned `Env` cannot publish into
+    /// core; only this capability can.
     pub fn runtime(self: *const BuildingEnv) Env {
         return self.target();
     }
 
-    /// What the bootstrap Fiber publishes the prelude's definitions with
-    /// while it evaluates them in core. It refuses once core is frozen.
+    /// Returns the capability that the bootstrap fiber uses to publish the
+    /// prelude's definitions into core while it evaluates them. The
+    /// capability fails once core is frozen.
     pub fn corePublisher(self: *BuildingEnv) CorePublisher {
         var environment = self.target();
         return .init(environment.privateState());
     }
 
-    /// Freezes core.
+    /// Freezes core and invalidates this capability.
     pub fn finish(self: *BuildingEnv) void {
         var environment = self.target();
         environment.privateState().core_frozen = true;
@@ -1518,12 +1712,17 @@ pub const BuildingEnv = enum(usize) {
     }
 };
 
+/// Checks at compile time that `name` is a valid builtin name: a valid symbol
+/// segment that is not reserved.
 pub fn assertStaticNamespace(comptime name: []const u8) void {
     if (intern.isReservedBytes(name) or !lexer.validSymbolSegment(name)) {
         @compileError("invalid builtin namespace name: " ++ name);
     }
 }
 
+/// Checks at compile time that `name` is a valid embedded module name: one or
+/// more segments separated by dots, where each segment is a valid symbol
+/// segment that is not reserved.
 pub fn assertStaticModuleName(comptime name: []const u8) void {
     @setEvalBranchQuota(10_000);
     if (name.len == 0) @compileError("embedded module name must be nonempty");
@@ -1558,7 +1757,7 @@ test "env: a module name keeps one scope id, issued monotonically" {
         var spelling: [24]u8 = undefined;
         const name = try intern.internModuleName(try std.fmt.bufPrint(&spelling, "scope-probe-{d}", .{index}));
         const scope = try container.moduleScope(name);
-        // A name keeps the id it was first issued.
+        // Asking again for the same name returns the id it received first.
         try std.testing.expectEqual(scope, try container.moduleScope(name));
         try std.testing.expectEqual(name, scope.name);
         const id = scope.id;
@@ -1578,7 +1777,8 @@ test "env: a root and name link to one cell below the flag bits" {
     defer container.deinit();
 
     const session = container.linker(container.sessionScopeId());
-    // Enough names to spill past the first shelves of the table.
+    // Use enough names to fill the first shelves of the table and start
+    // later ones.
     var names: [1000]u32 = undefined;
     for (&names, 0..) |*name, index| {
         var spelled: [16]u8 = undefined;
@@ -1599,7 +1799,7 @@ test "env: a root and name link to one cell below the flag bits" {
         try std.testing.expectEqual(container.sessionScopeId(), written.root);
         try std.testing.expectEqual(name, written.name);
     }
-    // Another root writes the same name somewhere else.
+    // The same name written in a different root gets a different cell.
     const other_root = try container.linker(container.coreScopeId()).link(names[0]);
     try std.testing.expect(other_root > previous);
     try std.testing.expectEqual(container.coreScopeId(), container.place(@fromBackingInt(other_root)).root);
