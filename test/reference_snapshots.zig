@@ -820,7 +820,7 @@ test "promoted Zig CLI behavior matches the reference snapshot" {
         \\exit: 0
         \\stdout:
         \\(... value name -- :
-        \\ "Bind `name` to `value` in the current scope. Accepts an optional annotation below `value` as metadata on the binding.")
+        \\ "Bind `name` to `value` in the current namespace. Accepts an optional annotation below `value` as metadata on the binding.")
         \\(swap wrap swap def)
         \\stderr:
         \\<empty>
@@ -1153,7 +1153,12 @@ fn expectTranscript(expected: []const u8, actual: []const u8) !void {
     while (true) {
         const literal_end = std.mem.indexOf(u8, expected_rest, any_digits) orelse expected_rest.len;
         const literal = expected_rest[0..literal_end];
-        if (!std.mem.startsWith(u8, actual_rest, literal)) break;
+        if (!std.mem.startsWith(u8, actual_rest, literal)) {
+            const common = std.mem.indexOfDiff(u8, actual_rest, literal) orelse literal.len;
+            actual_rest = actual_rest[common..];
+            expected_rest = expected_rest[common..];
+            break;
+        }
         actual_rest = actual_rest[literal.len..];
         expected_rest = expected_rest[literal_end..];
         if (expected_rest.len == 0) {
