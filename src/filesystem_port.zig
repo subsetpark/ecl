@@ -55,9 +55,9 @@ pub fn backendSupported() bool {
 
 /// The bounded transfer quantum for reads, writes, and copies.
 pub const transfer_quantum: usize = 64 * 1024;
-/// Directory entries observed per driver advance.
+/// The maximum number of directory entries that one driver advance reads.
 pub const listing_batch_entries: usize = 256;
-/// Directory name bytes observed per driver advance.
+/// The maximum number of directory name bytes that one driver advance reads.
 pub const listing_batch_bytes: usize = 64 * 1024;
 
 const OwnedRoot = struct {
@@ -66,8 +66,9 @@ const OwnedRoot = struct {
     dir: std.Io.Dir,
 };
 
-/// Session-owned authority. Fibers never receive this owner; they receive the
-/// opaque `external.FilesystemAccess` and the narrow functions below.
+/// The Session's filesystem authority. Fibers never receive this owner.
+/// Instead, they receive the opaque `external.FilesystemAccess` and use the
+/// narrow functions below.
 pub const FilesystemOwner = struct {
     host: *const heap.HostCleanup,
     io: std.Io,
@@ -75,8 +76,8 @@ pub const FilesystemOwner = struct {
     limits: Limits,
     /// Guards `live` and the admission queue.
     mutex: std.Io.Mutex = .init,
-    /// Slots held by admitted operations, including ones handed to a queued
-    /// operation that has not yet resumed.
+    /// The number of admission permits that admitted operations hold,
+    /// including permits handed to a queued operation that has not yet resumed.
     live: usize = 0,
     queue_first: ?*Admission = null,
     queue_last: ?*Admission = null,
@@ -161,8 +162,9 @@ pub const FilesystemOwner = struct {
         return @ptrCast(self);
     }
 
-    /// A newcomer takes a free slot only when nobody is queued, so a slot
-    /// freed while others wait cannot be overtaken.
+    /// Admits `request` or queues it. A new request takes a free permit only when
+    /// no request is queued, so a new request can never take a permit ahead of a
+    /// request that is already waiting.
     fn admitLocked(self: *FilesystemOwner, request: *Admission) void {
         if (self.queue_first == null and self.live < self.limits.max_live_operations) {
             self.live += 1;
@@ -183,10 +185,11 @@ pub const FilesystemOwner = struct {
         request.next = null;
     }
 
-    /// A released slot passes to the oldest queued request without becoming
-    /// free. The wake runs under the lock, as `external.WaitList` does:
-    /// delivery never cancels a registration inline.
-    fn releaseSlotLocked(self: *FilesystemOwner) void {
+    /// Releases one permit. When a request is queued, the permit passes directly
+    /// to the oldest queued request and never becomes free. The wake runs under
+    /// the lock, as it does in `external.WaitList`, because delivering a wake
+    /// never cancels a registration inline.
+    fn releasePermitLocked(self: *FilesystemOwner) void {
         const head = self.queue_first orelse {
             std.debug.assert(self.live != 0);
             self.live -= 1;
@@ -210,8 +213,9 @@ fn validateLimits(limits: Limits) InitError!void {
     if (limits.max_transfer_bytes > std.math.maxInt(usize)) return error.InvalidConfig;
 }
 
-/// A root name is spelled as an ECL symbol by programs, so it must be a
-/// printable, delimiter-free, valid-UTF-8 atom.
+/// Whether `name` is a valid filesystem root name. Programs write a root name
+/// as an ECL symbol, so it must be valid UTF-8, printable, and free of
+/// delimiters.
 pub fn validRootName(name: []const u8) bool {
     if (name.len == 0 or !std.unicode.utf8ValidateSlice(name)) return false;
     for (name) |byte| {
@@ -225,23 +229,27 @@ fn ownerFromAccess(access_value: *external.FilesystemAccess) *FilesystemOwner {
     return @ptrCast(@alignCast(access_value));
 }
 
-/// Consumes an acquired advisory lock on both success and failure.
+/// Creates a lock resource for `file`, which holds an acquired advisory lock.
+/// This function takes ownership of `file` on success and on failure.
 pub fn adoptLock(access_value: *external.FilesystemAccess, scope: *@import("scheduler.zig").TaskScope, file: std.Io.File) error{ OutOfMemory, ScopeClosing }!@import("value.zig").Value {
     return @import("directory_resource.zig").adoptLock(access_value, scope, file);
 }
 
-/// Borrow allocator and identity metadata from the operational issuer.
+/// Returns the issuer identity, which holds the allocator and the identity
+/// counter for resources, without a new reference.
 pub fn resourceIssuer(access_value: *external.FilesystemAccess) *@import("resource_issuer.zig").Identity {
     return ownerFromAccess(access_value).directory_issuer;
 }
 
-/// Queue backend cleanup in the issuing Session's bounded retirement domain.
+/// Queues the backend cleanup of `resource` in the issuing Session's release
+/// domain, which performs it in bounded steps.
 pub fn retireHandle(access_value: *external.FilesystemAccess, resource: anytype, node: *heap.ReleaseDomain.Retirement) void {
     heap.hostDomain(ownerFromAccess(access_value).host).retire(resource, node);
 }
 
-/// Explicit host paths establish a new root; subsequent access is confined
-/// beneath its descriptor. No relative path acquires ambient authority.
+/// Opens an absolute host path as a new filesystem root. Later access is
+/// confined beneath the returned directory handle. A relative path is
+/// refused, so no path gains authority from the process's working directory.
 pub fn openHostDirectory(access_value: *external.FilesystemAccess, path: []const u8) union(enum) { directory: std.Io.Dir, failed: Reason } {
     const owner = ownerFromAccess(access_value);
     if (path.len == 0 or path.len > owner.limits.max_resolved_path_bytes or !std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null)
@@ -249,8 +257,9 @@ pub fn openHostDirectory(access_value: *external.FilesystemAccess, path: []const
     return .{ .directory = std.Io.Dir.cwd().openDir(owner.io, path, .{ .iterate = true }) catch |err| return .{ .failed = reasonForError(err) } };
 }
 
-/// A borrowed, factory-issued root identity. Its descriptor remains owned by
-/// the Session filesystem owner throughout admitted operation cleanup.
+/// A borrowed handle to a configured filesystem root. The Session's filesystem
+/// owner keeps owning the root's descriptor until every admitted operation has
+/// been cleaned up.
 pub const RootHandle = opaque {
     fn state(self: *RootHandle) *OwnedRoot {
         return @ptrCast(@alignCast(self));
@@ -275,8 +284,10 @@ pub fn findRoot(access_value: *external.FilesystemAccess, symbol: u32) ?*RootHan
     return null;
 }
 
-/// A tagged selection contains only already authenticated root capabilities.
-/// Consuming deinit releases an independently leased directory resource.
+/// The filesystem root that an operation uses: either a configured root or a
+/// leased directory resource. Both variants hold only roots whose authority
+/// has already been checked. `deinit` releases the lease of a directory
+/// resource.
 pub const RootSelection = union(enum) {
     named: *RootHandle,
     resource: *@import("directory_resource.zig").Lease,
@@ -310,9 +321,9 @@ pub fn hostIo(access_value: *external.FilesystemAccess) std.Io {
 }
 
 /// One operation's place in the Session's live-operation limit. Requests past
-/// the limit wait in arrival order, and a released slot passes directly to the
+/// the limit wait in arrival order, and a released permit passes directly to the
 /// oldest waiter. Only host work that runs to completion without waiting on
-/// another operation holds a slot, so a holder never waits on a waiter and the
+/// another operation holds a permit, so a holder never waits on a waiter and the
 /// queue cannot deadlock.
 ///
 /// The queue links into this value, so it must stay at one address from its
@@ -332,7 +343,8 @@ pub const Admission = struct {
         queued: external.ReadinessSource,
     };
 
-    /// Requests admission on first call and observes the request afterwards.
+    /// Requests admission on the first call, and reports the request's state
+    /// on later calls.
     pub fn poll(self: *Admission, access_value: *external.FilesystemAccess) Poll {
         const owner = ownerFromAccess(access_value);
         std.debug.assert(self.owner == null or self.owner == owner);
@@ -347,8 +359,9 @@ pub const Admission = struct {
         };
     }
 
-    /// Leaves the queue or hands the slot on. Idempotent; every holder calls
-    /// it from terminal cleanup, and earlier when it stops needing the slot.
+    /// Leaves the queue, or passes the held permit on. Calling it more than once
+    /// is safe. Every holder calls it during final cleanup, and may call it
+    /// earlier when it no longer needs the permit.
     pub fn release(self: *Admission) void {
         const owner = self.owner orelse return;
         std.Io.Threaded.mutexLockUncancelable(&owner.mutex);
@@ -357,7 +370,7 @@ pub const Admission = struct {
         switch (self.state) {
             .idle => {},
             .queued => owner.unlinkLocked(self),
-            .admitted => owner.releaseSlotLocked(),
+            .admitted => owner.releasePermitLocked(),
         }
         self.state = .idle;
     }
@@ -541,10 +554,11 @@ pub const Resolved = union(enum) {
 };
 
 pub const ResolveMode = enum {
-    /// Follow a final symlink within the root; the result identifies the object
-    /// the link chain reaches.
+    /// Follow a symlink in the final component, within the root. The result
+    /// identifies the object that the chain of links reaches.
     follow_final,
-    /// Return the final entry unfollowed, so the operation acts on the link.
+    /// Return the final entry without following it, so that the operation
+    /// acts on the link itself.
     no_follow_final,
 };
 
@@ -556,10 +570,10 @@ pub const StepProgress = union(enum) {
 
 pub const ResolverInitError = error{ OutOfMemory, PathTooLong };
 
-/// The resolver's remaining input, charged against one byte budget. The
-/// initial path pays into the budget at construction and every spliced link
-/// target pays before it replaces the text, so no resolver ever holds bytes
-/// the host limit did not admit.
+/// The resolver's remaining input, which is charged against one byte budget.
+/// The initial path is charged when the resolver is constructed, and each
+/// spliced link target is charged before it replaces the text. As a result, a
+/// resolver never holds more bytes than the host limit allows.
 const BoundedPath = struct {
     allocator: std.mem.Allocator,
     bytes: []u8,
@@ -584,8 +598,9 @@ const BoundedPath = struct {
 
     const SpliceOutcome = enum { spliced, limit };
 
-    /// Replaces the text from `component_end` onward with `target/rest`,
-    /// charging the target's length; refuses when the budget is exhausted.
+    /// Replaces the text from `component_end` onward with `target/rest`, and
+    /// charges the target's length. Returns `limit` without changing anything
+    /// when the budget cannot cover the target.
     fn splice(self: *BoundedPath, target: []const u8, component_end: usize) error{OutOfMemory}!SpliceOutcome {
         const total = std.math.add(usize, self.charged, target.len) catch return .limit;
         if (total > self.limit) return .limit;
@@ -602,9 +617,10 @@ const BoundedPath = struct {
     }
 };
 
-/// Resumable descriptor-relative resolution. `path` holds the remaining,
-/// budgeted path text, into which symlink targets are spliced; `stack` holds
-/// a borrowed root and a chunked stack of owned parent descriptors.
+/// A resumable path resolver that opens each component relative to its parent
+/// descriptor. Its state holds the remaining path text, which is charged
+/// against a budget and into which symlink targets are spliced. The state also
+/// holds the borrowed root and a chunked stack of owned parent descriptors.
 pub const Resolver = struct {
     state: *ResolverState,
 
@@ -622,16 +638,18 @@ pub const Resolver = struct {
         self.state.createParents();
     }
 
-    /// Consumes this resolver and transfers every remaining descriptor to
-    /// bounded retirement. No allocation is needed on cancellation or failure.
+    /// Destroys this resolver by handing its state, and every remaining
+    /// descriptor, to `releases` for retirement in bounded steps. This does not
+    /// allocate, so it works on cancellation and on failure.
     pub fn retire(self: *Resolver, releases: *heap.ReleaseDomain) void {
         releases.retire(self.state, &self.state.retirement);
         // SAFETY: retirement consumes this handle; it must not be used again.
         self.* = undefined;
     }
 
-    /// Blocking disposal requires the host's cleanup authority; evaluated
-    /// code can only enqueue retirement through its worker-visible domain.
+    /// Destroys this resolver and drains the release domain, which blocks.
+    /// Only a holder of the host's cleanup authority can call this function.
+    /// Evaluated code can only queue retirement through `retire`.
     pub fn deinit(self: *Resolver, host: *const heap.HostCleanup) void {
         self.retire(heap.hostDomain(host));
         host.drain();
@@ -650,8 +668,8 @@ const ResolverState = struct {
     expansions: usize = 0,
     create_missing: bool = false,
 
-    /// `error.PathTooLong` reports a path over the resolver byte limit before
-    /// any handle is opened.
+    /// Creates the resolver state. It returns `error.PathTooLong` for a path
+    /// longer than the resolver byte limit, before it opens any handle.
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -684,8 +702,9 @@ const ResolverState = struct {
         return true;
     }
 
-    /// Create absent intermediate directories, retaining the same descriptor
-    /// containment and symlink validation as ordinary resolution.
+    /// Makes the resolver create missing intermediate directories. Creation
+    /// keeps the same descriptor confinement and symlink checks as ordinary
+    /// resolution.
     pub fn createParents(self: *ResolverState) void {
         self.create_missing = true;
     }
@@ -694,12 +713,14 @@ const ResolverState = struct {
         return if (self.stack.topPtr()) |dir| dir.* else self.root;
     }
 
-    /// Removes the innermost owned handle; the root remains borrowed.
+    /// Removes and returns the innermost owned handle, or returns the root,
+    /// which stays borrowed, when no owned handle remains.
     fn takeTop(self: *ResolverState) ParentHandle {
         return if (self.stack.pop()) |dir| .{ .dir = dir, .owned = true } else .{ .dir = self.root, .owned = false };
     }
 
-    /// Performs at most one metadata or open syscall.
+    /// Performs one resolution step, which makes at most one metadata or open
+    /// syscall.
     pub fn step(self: *ResolverState) error{OutOfMemory}!StepProgress {
         const pending = self.path.bytes;
         while (self.path.index < pending.len and pending[self.path.index] == '/')
@@ -796,8 +817,10 @@ pub const OpenOutcome = union(enum) {
     failed: Reason,
 };
 
-/// Exclusive creation never truncates an existing file. An existing entry is
-/// opened without following links, then validated through the descriptor.
+/// Opens or creates the lock file `name` in `parent`. The file is created
+/// exclusively, so an existing file is never truncated. An existing entry is
+/// opened without following links, and then checked through its descriptor
+/// to be a regular file.
 pub fn openLockFile(io: std.Io, parent: std.Io.Dir, name: []const u8) OpenOutcome {
     const file = parent.createFile(io, name, .{ .exclusive = true, .truncate = false, .read = true }) catch |err| switch (err) {
         error.PathAlreadyExists => parent.openFile(io, name, .{ .mode = .read_write, .follow_symlinks = false, .allow_directory = false }) catch |open_err| return .{ .failed = reasonForError(open_err) },
@@ -812,8 +835,9 @@ pub fn openLockFile(io: std.Io, parent: std.Io.Dir, name: []const u8) OpenOutcom
     }
 }
 
-/// Opens the final entry for reading without following a symlink; an entry
-/// that became a link since resolution is a race failure, not a follow.
+/// Opens the final entry for reading without following a symlink. If the
+/// entry became a link after resolution, the open fails as a race; it does not
+/// follow the link.
 pub fn openRegularForRead(io: std.Io, parent: std.Io.Dir, name: []const u8) OpenOutcome {
     const file = parent.openFile(io, name, .{
         .follow_symlinks = false,
@@ -931,7 +955,8 @@ pub const StagedFile = struct {
         return .{ .failed = .limit };
     }
 
-    /// Closes the handle before publication; contents are complete.
+    /// Closes the handle before publication. The caller must have written the
+    /// complete contents.
     pub fn closeHandle(self: *StagedFile) void {
         if (self.file) |file| file.close(self.io);
         self.file = null;
@@ -941,7 +966,7 @@ pub const StagedFile = struct {
     /// a crash after publication cannot leave an empty file under the final
     /// name. Directory-entry durability is not promised: `std.Io.Dir` has no
     /// sync, and the words guarantee atomic visibility, not persistence.
-    fn seal(self: *StagedFile) ?Reason {
+    fn syncAndClose(self: *StagedFile) ?Reason {
         if (self.file) |file| file.sync(self.io) catch |err| return reasonForError(err);
         self.closeHandle();
         return null;
@@ -950,16 +975,17 @@ pub const StagedFile = struct {
     /// Publishes without replacing an existing destination. On success the
     /// staging name is consumed and nothing remains to dispose.
     pub fn commitNoReplace(self: *StagedFile, final_name: []const u8) ?Reason {
-        if (self.seal()) |reason| return reason;
+        if (self.syncAndClose()) |reason| return reason;
         renameNoReplace(self.io, self.parent, &self.name, self.parent, final_name) catch |err|
             return reasonForError(err);
         return null;
     }
 
-    /// Atomically publish complete derived metadata, whether or not it existed.
-    /// Failure leaves the old entry intact and this staging file owned by the caller.
+    /// Atomically publishes the staged file under `final_name`, replacing any
+    /// existing entry. This is used for complete derived metadata. On failure,
+    /// the old entry is intact and the caller still owns this staging file.
     pub fn commitReplace(self: *StagedFile, final_name: []const u8) ?Reason {
-        if (self.seal()) |reason| return reason;
+        if (self.syncAndClose()) |reason| return reason;
         self.parent.rename(&self.name, self.parent, final_name, self.io) catch |err|
             return reasonForError(err);
         return null;
@@ -969,7 +995,7 @@ pub const StagedFile = struct {
     /// The displaced entry now sits under the staging name and must be
     /// disposed by the caller.
     pub fn commitExchange(self: *StagedFile, final_name: []const u8) ?Reason {
-        if (self.seal()) |reason| return reason;
+        if (self.syncAndClose()) |reason| return reason;
         renameExchange(self.io, self.parent, &self.name, self.parent, final_name) catch |err|
             return reasonForError(err);
         self.displaced = true;
@@ -998,16 +1024,19 @@ fn fillStagingName(io: std.Io, name: *[24]u8) void {
     @memcpy(name[8..24], &hex);
 }
 
-/// A private sibling staging directory name for tree publication.
+/// Writes a fresh private staging directory name, used to publish a directory
+/// tree next to its destination, into `buffer` and returns it.
 pub fn stagingDirectoryName(io: std.Io, buffer: *[24]u8) []const u8 {
     fillStagingName(io, buffer);
     return buffer;
 }
 
-/// Destructive, allocation-free tree emptying. Flattening each selected child
-/// into the root avoids a depth-sized descriptor or allocation stack. This is
-/// also usable during rollback when no allocator can make further progress.
-/// The caller retains the root's parent and removes the root after completion.
+/// A cursor that deletes everything inside a directory tree without
+/// allocating. It moves the contents of each selected child up into the root,
+/// so it never needs a stack of descriptors or allocations that grows with the
+/// tree's depth. Because it does not allocate, rollback can use it even when
+/// no allocation can succeed. The caller keeps the root's parent and removes
+/// the root itself after the cursor completes.
 pub const TreeRemoval = struct {
     io: std.Io,
     root: std.Io.Dir,
@@ -1019,7 +1048,8 @@ pub const TreeRemoval = struct {
         length: usize,
     } = null,
 
-    /// Consumes the open, iterable root directory.
+    /// Creates the cursor. It takes ownership of `root`, which must be open
+    /// and iterable.
     pub fn init(io: std.Io, root: std.Io.Dir) TreeRemoval {
         return .{ .io = io, .root = root, .iterator = root.iterate() };
     }
@@ -1094,8 +1124,9 @@ const darwin = struct {
     const RENAME_EXCL: c_uint = 0x00000004;
 };
 
-/// Atomic no-clobber rename. Unsupported hosts fail rather than degrade to a
-/// check-then-rename sequence.
+/// Renames atomically, and fails if the destination exists. On a host that
+/// does not support this, the function fails instead of falling back to a
+/// check followed by a rename.
 pub fn renameNoReplace(
     io: std.Io,
     old_parent: std.Io.Dir,
@@ -1263,7 +1294,7 @@ test "filesystem config rejects relative roots, duplicate names, and zero limits
     try std.testing.expect(findRoot(owner.access(), try intern.intern("other")) == null);
 }
 
-test "admission queues in arrival order and hands released slots to the oldest waiter" {
+test "admission queues in arrival order and hands released permits to the oldest waiter" {
     var cleanup = heap.HostOwner.init(std.testing.allocator);
     defer cleanup.cleanup().drain();
     var scratch = std.testing.tmpDir(.{});

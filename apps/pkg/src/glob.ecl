@@ -1,5 +1,6 @@
 ### module pkg.glob
-# Package source selection. Every dynamic-programming cell is ordinary ECL work.
+# Package source selection. Every entry of the dynamic-programming table is
+# computed by ordinary ECL code.
 (
  ### defp initial-step
  (row token star? -- row : "Only leading wildcard tokens can match empty input.")

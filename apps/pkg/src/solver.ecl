@@ -155,7 +155,7 @@
   raise) `raise-hash-conflict defp
 
  ### defp requirement-cycle
- (active node -- : "Raise a cycle error carrying its sorted distinct package names.")
+ (active node -- : "Raise a cycle error that holds its sorted distinct package names.")
  (|active node|
   active active node find drop
   node append

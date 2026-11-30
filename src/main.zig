@@ -1,7 +1,25 @@
+//! The `ecl` command, which is the only host of a Session.
+//!
+//! `entry` reads the startup directory and the environment entries once, and
+//! every command that starts a Session passes the same `Startup` value to it,
+//! so all Sessions of one command run against the same host inputs. Project
+//! root discovery starts at that startup directory.
+//!
+//! Each command that evaluates source creates one `CliRuntime`. The runtime
+//! holds the writer buffers, the writers, the filesystem root storage, and the
+//! Session, because the Session holds pointers into the other fields until it
+//! is destroyed. When Session construction fails, the runtime holds no live
+//! Session.
+//!
+//! The command constructs the line editor only when standard input is a
+//! terminal and no arguments were given. Every other mode (a script, `-e`,
+//! source text, or standard input that is not a terminal) runs its source as
+//! one submission through the same `Session.runUnit` that the REPL uses.
 const std = @import("std");
 const ecl = @import("ecl-internal");
-/// `HostConfigReported` means Session construction rejected its host
-/// configuration and `CliRuntime.init` has already printed the reason.
+/// The errors of the command-line entry point. `HostConfigReported` means that
+/// Session construction rejected its host configuration, and that
+/// `CliRuntime.init` has already printed the reason.
 const AppError = error{ OutOfMemory, Io, HostConfigReported };
 const help =
     \\ecl — a homoiconic concatenative array calculator
@@ -42,18 +60,19 @@ const Startup = struct {
     process: std.process.Init,
     cwd: []const u8,
     environ: []const ecl.machine.Environ.Entry,
-    /// The project root an installed application runs in, in place of the
-    /// caller's project and `ECL_PATH`.
+    /// The project root that an installed application runs in. When it is
+    /// set, it replaces the caller's project and `ECL_PATH`.
     module_root: ?[]const u8 = null,
-    /// Set by `configuredWorkers`, which every command that starts a Session
-    /// passes through first.
+    /// The number of scheduler workers. `configuredWorkers` sets it, and every
+    /// command that starts a Session calls `configuredWorkers` first.
     worker_count: usize = 1,
 };
 
-// Debug builds otherwise inherit `std.start`'s checked allocator, which unwinds
-// seven frames of DWARF on every allocation. On macOS that dominates any run of
-// the installed package application, so the CLI keeps the checks but records
-// only the allocation traces `-Dalloc-trace-frames` asks for.
+// Without this, Debug builds use the checked allocator from `std.start`, which
+// unwinds seven DWARF frames on every allocation. On macOS that cost dominates
+// any run of an installed package application. Therefore the CLI keeps the
+// checks, but records only as many allocation trace frames as
+// `-Dalloc-trace-frames` requests.
 const own_debug_allocator = @import("builtin").mode == .debug;
 const alloc_trace_frames = @import("alloc_options").trace_frames;
 
@@ -156,8 +175,8 @@ fn installedApplication(init: Startup, name: []const u8, arguments: []const []co
     const prefix = std.fs.path.dirname(bin) orelse return null;
     const app_dir = try std.fs.path.join(allocator, &.{ prefix, "share", "ecl", "apps", name });
     defer allocator.free(app_dir);
-    // An installed application is a directory holding `main.ecl`, which
-    // finds its modules in that directory alone.
+    // An installed application is a directory that contains `main.ecl`. The
+    // application finds its modules only in that directory.
     const entry_path = try std.fs.path.join(allocator, &.{ app_dir, "main.ecl" });
     defer allocator.free(entry_path);
     const source = std.Io.Dir.cwd().readFileAlloc(init.process.io, entry_path, allocator, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
@@ -199,8 +218,10 @@ fn validateRunner(name: []const u8) AppError!bool {
     return true;
 }
 
-/// Initialized at its final address: writers borrow these buffers, and the
-/// Session borrows the writers and roots until teardown. Do not move after init.
+/// The runtime state of one CLI command. It must be initialized at its final
+/// address, and it must not be moved after `init`, because the writers hold
+/// pointers to these buffers, and the Session holds pointers to the writers
+/// and to the filesystem roots until teardown.
 const CliRuntime = struct {
     output_buffer: [4096]u8,
     diagnostic_buffer: [4096]u8,
@@ -282,8 +303,9 @@ fn testCommand(init: Startup, arguments: []const []const u8) AppError!u8 {
     );
 
     const configured = try configuredWorkers(init) orelse return 2;
-    // SAFETY: init fills borrowed storage and the Session before use; only a
-    // successful init installs the teardown defer, and cli stays at this address.
+    // SAFETY: init fills the buffers, the writers, and the Session before any
+    // use. Only a successful init installs the teardown defer, and cli stays at
+    // this address.
     var cli: CliRuntime = undefined;
     try cli.init(configured, trailing, .data, .language_tests);
     defer cli.deinit();
@@ -322,8 +344,9 @@ fn testCommand(init: Startup, arguments: []const []const u8) AppError!u8 {
 fn cwdRoot(initial_cwd: []const u8) ecl.Filesystem.Root {
     return .{ .name = "cwd", .absolute_path = initial_cwd };
 }
-/// One immutable view of the process environment, borrowed from the arena so
-/// the Session can copy it once at init.
+/// Returns an immutable view of the process environment. The entry array is
+/// allocated in the process arena, and its entries refer to the strings of the
+/// environment map. The Session copies the view once during init.
 fn environSnapshot(init: std.process.Init) AppError![]const ecl.machine.Environ.Entry {
     const names = init.environ_map.keys();
     const values = init.environ_map.values();
@@ -333,15 +356,17 @@ fn environSnapshot(init: std.process.Init) AppError![]const ecl.machine.Environ.
         variable.* = .{ .name = name, .value = value };
     return entries;
 }
-/// `init` with the worker count ECL_WORKERS asks for, or one per CPU. Null
-/// after reporting a value that is not a positive base-10 integer.
+/// Returns `init` with the worker count that ECL_WORKERS requests, or with one
+/// worker per CPU when ECL_WORKERS is unset. Returns null after it reports a
+/// value that is not a positive base-10 integer.
 fn configuredWorkers(init: Startup) AppError!?Startup {
     var configured = init;
     const raw = init.process.environ_map.get("ECL_WORKERS") orelse {
         configured.worker_count = @max(@as(usize, 1), std.Thread.getCpuCount() catch 1);
         return configured;
     };
-    // `parseInt` alone would also accept a sign and digit separators.
+    // This check is needed because `parseInt` alone also accepts a sign and
+    // digit separators.
     const digits = std.mem.indexOfNone(u8, raw, "0123456789") == null;
     configured.worker_count = if (digits) std.fmt.parseInt(usize, raw, 10) catch 0 else 0;
     if (configured.worker_count == 0) {
@@ -475,8 +500,9 @@ fn executeSource(
     print_stack: bool,
     standard_input: ecl.machine.StandardInput.Availability,
 ) AppError!u8 {
-    // SAFETY: init fills borrowed storage and the Session before use; only a
-    // successful init installs the teardown defer, and cli stays at this address.
+    // SAFETY: init fills the buffers, the writers, and the Session before any
+    // use. Only a successful init installs the teardown defer, and cli stays at
+    // this address.
     var cli: CliRuntime = undefined;
     try cli.init(init, arguments, standard_input, .evaluate);
     defer cli.deinit();
@@ -502,8 +528,9 @@ fn executeSource(
     }
 }
 fn repl(init: Startup) AppError!u8 {
-    // SAFETY: init fills borrowed storage and the Session before use; only a
-    // successful init installs the teardown defer, and cli stays at this address.
+    // SAFETY: init fills the buffers, the writers, and the Session before any
+    // use. Only a successful init installs the teardown defer, and cli stays at
+    // this address.
     var cli: CliRuntime = undefined;
     try cli.init(init, &.{}, .program_source, .evaluate);
     defer cli.deinit();
@@ -639,8 +666,9 @@ fn printSessionError(
     defer init.process.gpa.free(rendered);
     session.writeDiagnosticsLine(rendered) catch return error.Io;
 }
-/// Diagnostics can quote host-supplied names, so terminal control bytes are
-/// shown as `\xNN` rather than handed to the terminal.
+/// Writes `bytes` to standard error with terminal control bytes shown as
+/// `\xNN`. Diagnostics can quote names that the host supplied, so the control
+/// bytes must not reach the terminal.
 fn writeEscapedFile(io: std.Io, bytes: []const u8) AppError!void {
     var buffer: [4096]u8 = undefined;
     var file_writer = std.Io.File.stderr().writerStreaming(io, &buffer);

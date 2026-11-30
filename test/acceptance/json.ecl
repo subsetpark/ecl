@@ -1,5 +1,5 @@
-# DoD-25: RFC 8259 mapping and round-trip over a corpus with nested objects and
-# arrays, null, the booleans, integral and non-integral numbers.
+# RFC 8259 mapping and round-trip over a corpus with nested objects and
+# arrays, null, the booleans, and integral and non-integral numbers.
 `cwd "test/acceptance/json-corpus.json" fs.read-text `corpus set
 
 corpus json.parse `value set
@@ -38,7 +38,7 @@ value json.emit corpus match? io.pp
 (`foo json.emit) @attempt `err at `kind at io.pp
 ("a" first json.emit) @attempt `err at `kind at io.pp
 
-# Malformed and empty input are `parse.
+# Malformed and empty input raise `parse.
 ("" json.parse) @attempt `err at `kind at io.pp
 ("{\"a\":}" json.parse) @attempt `err at `kind at io.pp
 ("1 2" json.parse) @attempt `err at `kind at io.pp

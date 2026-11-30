@@ -1,4 +1,6 @@
-//! Dependency-free scalar-safe line editing and bounded physical-line history.
+//! A line editor with no external dependencies. Every edit keeps the cursor
+//! on a scalar boundary. The editor also keeps a bounded history of physical
+//! lines.
 const std = @import("std");
 const builtin = @import("builtin");
 const console = @import("console.zig");
@@ -17,8 +19,9 @@ const OwnedLineBacking = struct {
     bytes: []u8,
 };
 
-/// Nominal line ownership returned by `Editor.readLine`. `bytes` borrows until
-/// deinit and no editor or terminal resource is retained by the result.
+/// An owned line that `Editor.readLine` returns. The slice that `bytes`
+/// returns is valid until `deinit`. The line holds no editor or terminal
+/// resource.
 pub const OwnedLine = enum(usize) {
     consumed = 0,
     _,
@@ -49,10 +52,10 @@ const EditBufferBacking = struct {
     cursor: usize = 0,
 };
 
-/// The editable line. The representation is an opaque handle rather than a
-/// struct with a private field type, because Zig's inferred struct literals
-/// let external code build the latter directly and hand itself a cursor that
-/// no splice ever produced.
+/// The editable line. It is an opaque handle instead of a struct with a
+/// private field type. The reason is that Zig's inferred struct literals let
+/// external code build such a struct directly, and so give itself a cursor
+/// position that no splice produced.
 pub const EditBuffer = enum(usize) {
     _,
 
@@ -77,9 +80,10 @@ pub const EditBuffer = enum(usize) {
     pub fn cursorIndex(self: EditBuffer) usize {
         return self.state().cursor;
     }
-    /// The buffer as text either side of the cursor. This is the only place
-    /// both facts are known, so it is the only place a view is minted; nothing
-    /// downstream receives an offset it could pair with the wrong bytes.
+    /// Returns the buffer as the text on each side of the cursor. Only this
+    /// type knows both the bytes and the cursor, so this is the only function
+    /// that creates a `DisplayView`. As a result, no later code receives an
+    /// offset that it could pair with the wrong bytes.
     pub fn displayView(self: EditBuffer) console.DisplayView {
         const owned = self.state();
         return .{
@@ -173,18 +177,20 @@ pub const EditBuffer = enum(usize) {
         owned.text.remove(start, end);
         owned.cursor = scalarAligned(owned.text.items(), start);
     }
-    /// The only operation that changes bytes, and the only place the line
-    /// limit is decided. Validation belongs here rather than at the call
-    /// sites because whether a replacement fits depends on the range it
-    /// replaces: checking earlier rejects overwriting a full buffer with a
-    /// single byte.
+    /// Replaces the bytes from `start` to `end` with `sources`. This is the
+    /// only operation that changes bytes, and the only place that enforces the
+    /// line limit. The check belongs here and not at the call sites, because
+    /// whether a replacement fits depends on the range that it replaces. For
+    /// example, a check made earlier would refuse to overwrite a full buffer
+    /// with a single byte.
     ///
-    /// The storage owns every source before it writes, so `sources` may be
-    /// slices of the very bytes being replaced. The cursor is then re-derived
-    /// from the result rather than computed, because a replacement can form a
-    /// scalar across either seam — inserting a lead byte in front of a
-    /// stranded continuation byte is the short example — and arithmetic would
-    /// land inside it.
+    /// The text buffer copies every source before it writes, so `sources` may
+    /// be slices of the bytes being replaced. After the splice, the cursor is
+    /// recomputed from the resulting bytes instead of by arithmetic. The reason
+    /// is that a replacement can form a scalar across either edge of the
+    /// replaced range. For example, inserting a lead byte in front of a
+    /// continuation byte that had no lead byte forms one scalar, and an
+    /// arithmetic cursor position would land inside it.
     fn splice(
         self: EditBuffer,
         start: usize,
@@ -201,9 +207,10 @@ pub const EditBuffer = enum(usize) {
     }
 };
 
-/// Snap `position` forward out of the interior of a scalar. A scalar is at
-/// most four bytes and starts at a lead byte, so at most three probes decide
-/// it, and no two decodable scalars can both contain the position.
+/// Returns `position`, moved forward to the end of the scalar when it lies
+/// inside a scalar. A scalar is at most four bytes long and starts at a lead
+/// byte. Therefore at most three probes are needed, and no two decodable
+/// scalars can both contain the position.
 fn scalarAligned(bytes: []const u8, position: usize) usize {
     var back: usize = 1;
     while (back != 4 and back <= position) : (back += 1) {
@@ -401,10 +408,12 @@ pub const Editor = struct {
     pub fn takeHistoryWarning(self: *Editor) ?[]const u8 {
         return self.history.takeWarning();
     }
-    /// `pending` is the reader's own lexical state at the end of the
-    /// submission so far. The editor is handed the conclusion rather than the
-    /// bytes: it cannot re-derive lexical state, and asking a question about
-    /// the submission costs the current line rather than everything typed before it.
+    /// Reads one line from the terminal. `pending` holds the submission so far
+    /// together with the reader's lexical state at its end. The editor uses
+    /// that state instead of scanning the bytes, for two reasons. First, the
+    /// editor cannot compute lexical state itself. Second, a query about the
+    /// submission then costs only the current line, and not everything typed
+    /// before it.
     pub fn readLine(
         self: *Editor,
         terminal: session.EditorTerminal,
@@ -413,8 +422,9 @@ pub const Editor = struct {
         pending: reader.PendingSubmission,
     ) ReadError!ReadResult {
         // Single-row editing needs a measured row and a terminal that can be
-        // put into raw mode. Without either, the canonical reader is the
-        // only defined behaviour; no row width is guessed.
+        // put into raw mode. If either one is missing, the editor uses the
+        // canonical reader, because that is the only defined behaviour. The
+        // editor never guesses a row width.
         if (comptime raw_supported) if (terminal.row()) |_| {
             var guard = RawModeGuard.enter() catch return error.TerminalFailure;
             errdefer if (guard.restore()) |_| {} else |_| {};
@@ -634,10 +644,11 @@ pub const Editor = struct {
         terminal.writeCandidates(items) catch return error.WriteFailed;
         try refresh(terminal, prompt, buffer);
     }
-    /// The partial name the cursor is sitting on, or null when nothing may be
-    /// completed there. The reader's own tokenizer answers, resuming from the
-    /// submission's checkpoint over only the current line, so completion neither
-    /// re-derives lexical state nor rescans everything typed before it.
+    /// Returns the partial name that ends at the cursor, or null when nothing
+    /// can be completed there. The reader's tokenizer decides, starting from
+    /// the submission's checkpoint and scanning only the current line. As a
+    /// result, completion neither computes lexical state itself nor scans
+    /// everything typed before the current line again.
     fn completionPrefix(buffer: EditBuffer, pending: reader.PendingSubmission) ?[]const u8 {
         const cursor = buffer.cursorIndex();
         const start = switch (pending.contextAfter(buffer.bytes()[0..cursor])) {
@@ -662,9 +673,9 @@ fn commonPrefix(left: []const u8, right: []const u8) usize {
     return index;
 }
 
-/// The editor hands the terminal its raw bytes and a cursor offset. Which
-/// bytes fit, how they are escaped, and where the cursor column ends up are
-/// all decided on the other side of this call.
+/// Redraws the prompt row. The editor passes the terminal its raw bytes and the
+/// cursor position. The console decides which bytes fit, how they are escaped,
+/// and where the cursor column ends up.
 fn refresh(
     terminal: session.EditorTerminal,
     prompt: console.Prompt,

@@ -1,9 +1,9 @@
-//! Module lifecycle: optional source annotations,
-//! namespaced lookup, the `core` qualifier, `execute`, auto-loading, hot
-//! reload, including reload racing calls and the memory bound across
-//! construct/reload churn. Tests carrying
-//! the `concurrency: ` prefix enter `test-workers` (1 and 8) and `test-tsan`
-//! through build-file name routing; the rest run in the ordinary suite.
+//! Module lifecycle: optional source annotations, namespaced lookup, the
+//! `core` qualifier, `execute`, auto-loading, and hot reload. The hot reload
+//! cases include reloads that race calls, and the memory bound across many
+//! cycles of construction and reload. The build file routes tests whose names
+//! start with `concurrency: ` into `test-workers` (at 1 and 8 workers) and
+//! `test-tsan`. The other tests run in the ordinary suite.
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
 const test_heap = @import("test_heap.zig");
@@ -93,9 +93,9 @@ fn expectErrorContains(runtime: *session.Session, source: []const u8, needles: [
     };
 }
 
-/// Run one source and assert the values it left, then drain them: the
-/// session stack persists across submissions, so every assertion here starts
-/// from an empty stack and leaves one behind.
+/// Runs one source, checks the values it left, and then pops them. The session
+/// stack persists across submissions, so every assertion here starts with an
+/// empty stack and leaves an empty stack behind.
 fn expectStack(runtime: *session.Session, source: []const u8, expected: []const u8) !void {
     try expectOk(runtime, source);
     {
@@ -127,8 +127,8 @@ test "definitions: module def and defp accept all four annotation forms" {
         "10 forms.bare 10 forms.effected 10 forms.documented 12 forms.complete 10 forms.via-private",
         "11 20 7 3 21",
     );
-    // Reflection preserves exactly which annotation portions were supplied;
-    // documentation is also available separately through `doc`.
+    // Reflection preserves exactly which parts of the annotation were
+    // supplied. The documentation is also available separately through `doc`.
     try expectOk(&runtime, "`forms.bare see `forms.effected see " ++
         "`forms.documented see `forms.complete see");
     try std.testing.expectEqualStrings(
@@ -140,15 +140,17 @@ test "definitions: module def and defp accept all four annotation forms" {
     );
     try expectStack(&runtime, "`forms.documented doc", "\"Subtract three.\"");
     try expectErrorContains(&runtime, "`forms.bare doc", &.{ "kind domain", "documentation" });
-    // A supplied effect stays a live cross-home contract; omitting one adds
-    // no inferred check, so a word leaving two values crosses unimpeded.
+    // A supplied effect is still checked when a call crosses the module
+    // boundary. Omitting the effect adds no inferred check, so a word that
+    // leaves two values crosses the boundary without an error.
     try expectErrorContains(
         &runtime,
         "(( -- n ) (1 2) `two def) `liar @defm liar.two",
         &.{ "kind contract", "word liar.two", "declared (0 -- 1)" },
     );
     try expectStack(&runtime, "((1 2) `two def) `quiet @defm quiet.two", "1 2");
-    // Malformed recognized annotations remain 'domain in a module root.
+    // A malformed annotation that is recognized as one still raises 'domain
+    // in a module root.
     try expectErrorContains(
         &runtime,
         "(( : ) (3) `bad def) `broken @defm",
@@ -163,8 +165,8 @@ test "definitions: set and setp publish exact captures without synthesized metad
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{ .output = &output.writer }), .default, .evaluate);
     defer runtime.deinit();
-    // The equivalence is exact in the body and in the absent metadata: both
-    // spellings expose the same capture body.
+    // The equivalence is exact, both in the body and in the missing metadata:
+    // both spellings expose the same capture body.
     try expectStack(
         &runtime,
         "42 `answer set 42 wrap `spelled def answer spelled match?",
@@ -173,8 +175,8 @@ test "definitions: set and setp publish exact captures without synthesized metad
     try expectOk(&runtime, "`answer see `spelled see");
     try std.testing.expectEqualStrings("[42]\n[42]\n", output.written());
     try expectErrorContains(&runtime, "`answer doc", &.{ "kind domain", "documentation" });
-    // `setp` carries the same simplification into a module root, where the
-    // published constant needs no effect declaration to register.
+    // `setp` behaves the same way in a module root, where the published
+    // constant needs no effect declaration in order to register.
     try expectOk(&runtime, "(7 `x set 8 `h setp (h) `peek def) `m @defm");
     try expectStack(&runtime, "m.x m.peek", "7 8");
     output.clearRetainingCapacity();
@@ -195,12 +197,12 @@ test "modules: *module* reports the running module's name" {
             "left.name right.name",
         "left right",
     );
-    // An imported word runs as its module, so it reports that module's
-    // name rather than the scope that imported it.
+    // An imported word runs as its module, so it reports that module's name
+    // rather than the root that imported it.
     try expectStack(&runtime, "`left (name) import name", "left");
 
-    // A module's code runs as that module wherever it runs: under `@attempt`
-    // and in a task the module spawns alike.
+    // A module's code runs as that module wherever it runs: both under
+    // `@attempt` and in a task that the module spawns.
     try expectStack(
         &runtime,
         "(((*module*) @attempt `ok at first) `attempted def " ++
@@ -208,8 +210,8 @@ test "modules: *module* reports the running module's name" {
             "nested.attempted nested.spawned",
         "nested nested",
     );
-    // The root has no home and therefore no module name to manufacture, and
-    // neither does a task spawned there.
+    // Session code does not run as any module, so it has no module name to
+    // report, and neither does a task spawned from session code.
     try expectErrorContains(&runtime, "(*module*) @spawn task.await `err at raise", &.{
         "kind domain",
         "registered module",
@@ -218,8 +220,9 @@ test "modules: *module* reports the running module's name" {
         "kind domain",
         "registered module",
     });
-    // A construction body already knows the name it is being built under:
-    // `*module*` answers, and the value it leaves is what the body refuses.
+    // A construction body already knows the name that it is being built under:
+    // `*module*` returns that name, and the construction then refuses the body
+    // because it leaves that value on the stack.
     try expectErrorContains(&runtime, "(*module*) `building @defm", &.{
         "kind domain",
         "left 1 value",
@@ -277,13 +280,13 @@ test "modules: core qualifier reaches shadowed core words and is never a registr
     try expectStack(&runtime, "shadow.host.indices", "[1 2]");
     try expectStack(&runtime, "7 shadow.host.where", "shadowed");
     try expectErrorContains(&runtime, "core.no-such-binding", &.{ "kind undefined-word", "scope core" });
-    // Core is a scope, not a registration: nothing may publish under its
-    // name as a module, and a name imported from it resolves as `core.x`.
+    // Core is a root, not a registration. Nothing may publish a module under
+    // its name, and a name imported from core resolves as `core.x` does.
     try expectErrorContains(&runtime, "() `core @defm", &.{ "kind domain", "reserved for the core qualifier" });
     try expectStack(&runtime, "`core (swap) import 1 2 swap", "2 1");
     try expectErrorContains(&runtime, "`core (no-such-binding) import no-such-binding", &.{ "kind undefined-word", "scope core" });
-    // The reservation is the whole name, not a segment: a dotted name under it
-    // registers, resolves, and qualifies like any other module.
+    // The reservation covers the whole name, not a segment. A dotted name under
+    // `core` registers, resolves, and qualifies like any other module.
     try expectOk(&runtime, "((1) `f def) `core.utils @defm");
     try expectStack(&runtime, "core.utils.f `core.utils `f qualify execute", "1 1");
     try expectStack(&runtime, "1 core.dup", "1 1");
@@ -347,22 +350,22 @@ test "concurrency: repeated construct reload cycles keep live memory bounded" {
         // retain nothing more.
         const small = "[1] 20 take (pop " ++ churn_cycle ++ ") for";
         const large = "[1] 200 take (pop " ++ churn_cycle ++ ") for";
-        // Images replaced within one turn are reclaimed when it ends, so the
-        // larger batch has more code alive at once. Warm with it: the index
-        // of source positions keeps its pages at their high-water mark.
+        // Images replaced within one turn are reclaimed when the turn ends, so
+        // the larger batch has more code alive at once. The test warms up with
+        // the larger batch, because the index of source positions keeps its
+        // pages at their high-water mark.
         try expectStack(&runtime, large, "");
         const before_small = counting.total_requested_bytes;
         try expectStack(&runtime, small, "");
         const after_small = counting.total_requested_bytes;
         try expectStack(&runtime, large, "");
         const after_large = counting.total_requested_bytes;
-        // Both batches are sampled live, so retirement landing between two
-        // reads can leave the second below the first. A smaller footprint is
-        // not a regression, but unsigned subtraction turned it into an
-        // integer-overflow panic rather than a verdict, which is how this
-        // read as a failure on one CI run and passed on the next with the
-        // same code. Saturate, and report what was seen when the bound is
-        // actually exceeded so a recurrence arrives with its numbers.
+        // Both batches are sampled while the runtime is live, so a retirement
+        // that happens between two reads can leave the second reading below
+        // the first. A smaller footprint is not a regression, but an unsigned
+        // subtraction would turn it into an integer-overflow panic. Therefore
+        // the subtraction saturates. When the bound is exceeded, the test
+        // prints the readings, so that a failure reports its numbers.
         const small_growth = after_small -| before_small;
         const large_growth = after_large -| after_small;
         std.testing.expect(large_growth <= small_growth + 4096) catch |err| {
@@ -382,23 +385,24 @@ test "concurrency: applying an escaped quotation races reload" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // A quotation that escaped `racer` refers to the module by name, and
-    // spawned tasks apply it while a concurrent `@defm` replaces the
-    // registration: each task resolves the escaped word in whichever
-    // registration is current when it reaches it.
+    // A quotation that left `racer` refers to the module by name. Spawned
+    // tasks apply it while a concurrent `@defm` replaces the registration, so
+    // each task resolves the word in whichever registration is current when
+    // the task reaches it.
     //
-    // Its name places it in the `concurrency:` tier so it runs under ThreadSanitizer and
-    // at eight workers. The assertions are deliberately weak: failures stay
-    // inside the envelope and the runtime keeps progressing; TSan and the
-    // allocator are what should speak here.
+    // The test's name places it in the `concurrency:` tier, so it runs under
+    // ThreadSanitizer and at eight workers. The assertions are deliberately
+    // weak: they check only that failures stay inside the result values and
+    // that the runtime keeps making progress. TSan and the allocator are the
+    // checks that matter here.
     try expectOk(&runtime, "((1) `k def ((k)) `q def) `racer @defm racer.q `held set");
     try expectOk(&runtime, "[1] 24 take (pop ((held apply) @attempt) @spawn) each " ++
         "((2) `k def ((k)) `q def) `racer @defm " ++
         "(task.await) each pop");
 }
 
-// The `concurrency:` prefix is load-bearing: the TSan and 8-worker tiers
-// select on it.
+// The `concurrency:` prefix is required, because the TSan and 8-worker tiers
+// select tests by it.
 
 test "concurrency: escaped quotations follow a concurrent reload" {
     var counting: std.heap.DebugAllocator(.{ .enable_memory_limit = true, .stack_trace_frames = test_heap.stack_trace_frames }) = .init;
@@ -408,17 +412,16 @@ test "concurrency: escaped quotations follow a concurrent reload" {
         defer runtime_inputs.deinit();
         var runtime = try session.Session.init(allocator, &.{}, runtime_inputs.inputs(.{}), .{ .worker_pool = 4 }, .evaluate);
         defer runtime.deinit();
-        // The quotation escapes its module, and its words refer to the
-        // module by name. Tasks apply it while a reload replaces the
-        // registration, so each runs the old word or the new one; the
-        // allocator checks that nothing the reload published or retired
-        // leaks.
+        // The quotation leaves its module, and its words refer to the module
+        // by name. Tasks apply it while a reload replaces the registration, so
+        // each task runs the old word or the new one. The allocator checks
+        // that nothing that the reload published or retired leaks.
         try expectOk(
             &runtime,
             "((1) `k def ((k)) `q def) `goner @defm goner.q `gone set",
         );
-        // Every task completes with one of the two definitions' results; a
-        // failure inside any of them leaves a 0 here.
+        // Every task completes with the result of one of the two definitions.
+        // A failure inside any task leaves a 0 here.
         try expectStack(
             &runtime,
             "[1] 64 take (pop ((gone apply) @attempt) @spawn) each " ++
@@ -440,16 +443,16 @@ test "concurrency: a reload that drops a word leaves escaped quotations undefine
         defer runtime_inputs.deinit();
         var runtime = try session.Session.init(allocator, &.{}, runtime_inputs.inputs(.{}), .{ .worker_pool = 4 }, .evaluate);
         defer runtime.deinit();
-        // The reload drops `k`, while tasks are still applying a quotation
-        // that calls it: each task reaches the word before the reload or
-        // fails on it after.
+        // The reload removes `k` while tasks are still applying a quotation
+        // that calls it. Each task either reaches the word before the reload,
+        // or fails on it after the reload.
         try expectOk(
             &runtime,
             "((1) `k def ((k)) `q def) `reloaded @defm reloaded.q `held set",
         );
         // Every task completes, and its attempt holds either the old word's
-        // result or the undefined-word error for `k`; any other failure
-        // leaves a 0 here.
+        // result or the undefined-word error for `k`. Any other failure leaves
+        // a 0 here.
         try expectStack(
             &runtime,
             "[1] 64 take (pop ((held apply) @attempt) @spawn) each " ++
@@ -458,8 +461,8 @@ test "concurrency: a reload that drops a word leaves escaped quotations undefine
                 "(`err at dup `kind at `undefined-word match? swap `word at `k match? and) if) all?",
             "1",
         );
-        // The replacement is what callers now reach, and the escaped
-        // quotation's word has no definition in it.
+        // Callers now reach the replacement, and the replacement has no
+        // definition for the quotation's word.
         try expectStack(&runtime, "reloaded.j", "2");
         try expectErrorContains(&runtime, "held apply", &.{ "kind undefined-word", "word k", "scope module" });
     }

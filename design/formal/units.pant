@@ -32,7 +32,7 @@ context Nesting.
 >
 > `Begin unit` starts a unit with no parent.
 > Submissions and unit constructors differ in how they expose the eventual
-> outcome; those policies do not change unit execution semantics. A unit that
+> outcome, but those policies do not change how a unit executes. A unit that
 > running code opens inside another unit, such as `@attempt`, `@load`, and module
 > construction, begins through `Begin nested unit`.
 Units ~> Begin unit.
@@ -62,9 +62,9 @@ Unit.
 {Units} unit-failed? unit: Unit => Bool.
 {Units} unit-stack unit: Unit, unit-succeeded? unit => Value.
 {Units} unit-error unit: Unit, unit-failed? unit => Value.
-> Nesting is fixed when a unit begins. A unit without a parent is a
-> submission's or a task's; its failure is observed by the Session or through
-> `task.await`, never by another unit.
+> Nesting is fixed when a unit begins. A unit without a parent belongs to a
+> submission or to a task. Its failure is reported to the Session or returned
+> through `task.await`, and it is never reported to another unit.
 {Nesting} unit-nested? unit: Unit => Bool.
 {Nesting} unit-parent unit: Unit => Unit.
 {Nesting} unit-reifying? unit: Unit => Bool.
@@ -77,7 +77,7 @@ unit-succeeded? unit -> ~unit-failed? unit.
 > A successfully completed unit exposes a list: its result stack.
 unit-succeeded? unit -> value-type (unit-stack unit) = list-type.
 
-> A failed unit carries an error value and exposes no stack.
+> A failed unit holds an error value and exposes no stack.
 unit-failed? unit -> error-value? (unit-error unit).
 
 > Only a unit that has begun is nested, inside another unit that has begun.
@@ -108,8 +108,8 @@ where
 
 > `Complete unit successfully` accepts the result produced by the omitted
 > evaluator, makes the active unit terminal, and retains that result as the
-> unit's result stack. The evaluator supplies the result; it is not chosen by
-> the ECL operation that launched the unit.
+> unit's result stack. The evaluator supplies the result, and the ECL
+> operation that launched the unit does not choose it.
 Units ~> Complete unit successfully @ 
   unit: Unit, 
   result: Value, 
@@ -141,7 +141,7 @@ where
 > values satisfying the imported `error-value?` schema. Completion makes the
 > active unit terminal and records the error value. The evaluator's partial
 > stack is neither retained nor exposed. Every error kind follows this same
-> unit transition; causes and concrete error data are outside the model.
+> unit transition. Causes and concrete error data are outside the model.
 Units ~> Complete unit with failure @ 
   unit: Unit, 
   error: Value, 
@@ -166,12 +166,13 @@ where
 
 > `Begin nested unit` opens a unit inside an active parent unit. Units nest
 > strictly: a parent cannot become terminal while a unit nested in it is
-> active. A reifying nested unit, as `@attempt` opens, turns its failure into
-> data its parent continues with. Any other nested failure propagates, so its
-> parent cannot succeed. Cancellation is never reified: a nested unit failed
-> by a cancellation error prevents its parent's success whatever boundary
-> opened it, so cancellation fails every unit of the cancelled task or root
-> from the innermost out.
+> active. A reifying nested unit, such as the one that `@attempt` opens, turns
+> its failure into data that its parent continues with. Any other nested
+> failure propagates, so its parent cannot succeed. Cancellation is never
+> reified: a nested unit that failed with a cancellation error prevents its
+> parent's success, whichever boundary opened it. As a result, cancellation
+> fails every unit of the cancelled task or root unit, from the innermost unit
+> outward.
 Units, Nesting ~> Begin nested unit @ parent: Unit, unit-active? parent.
 ---
 > Beginning a nested unit is beginning a unit that also records its parent.

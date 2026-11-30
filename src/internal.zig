@@ -1,8 +1,8 @@
-//! First-party aggregation for the executable and build-only verification tools.
+//! Collects the interpreter's files into one module for the executable and
+//! for the verification tools that only the build uses.
 //!
-//! Cross-file Zig declarations are public where the implementation graph needs
-//! them, but this module is created privately by build.zig and is not the
-//! package-facing API.
+//! Declarations that other files use are public. However, build.zig creates
+//! this module privately, so it is not an API for other packages.
 pub const runtime_fixture = @import("tests/runtime_fixture.zig");
 pub const version = "0.1.0";
 pub const value = @import("value.zig");

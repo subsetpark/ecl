@@ -1,4 +1,4 @@
-//! Heap allocation and precise atomic reference counting.
+//! Heap allocation, and precise reference counting with atomic counts.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -11,13 +11,14 @@ pub const DictHandle = value.DictHandle;
 pub const TaskHandle = value.TaskHandle;
 pub const PortHandle = value.PortHandle;
 pub const HeapKind = value.HeapKind;
-/// A read capability over one list's unboxed payload.
+/// A read capability for the unboxed elements of one list.
 ///
-/// Acquiring it retains the owning root for the reader's whole lifetime, which
-/// is the structural reason a typed loop can hold a slice across a suspension:
-/// the list cannot be retired underneath it, and no caller correlates a raw
-/// pointer, an allocator, and a release domain by hand. `slice` is bounded by
-/// the header length, unlike the capacity-sliced payload accessors above.
+/// The reader holds a reference to the list for its whole lifetime. For this
+/// reason a typed loop can keep a slice of the elements while its fiber
+/// yields: the list cannot be retired while the reader exists, and no caller
+/// has to keep a raw pointer, an allocator, and a release domain consistent
+/// by hand. `slice` is limited to the list's length, unlike the payload
+/// accessors that return the whole capacity.
 pub fn LeafReader(comptime kind_value: HeapKind) type {
     requireLeafRepresentation(kind_value, "LeafReader");
     const Element = LeafElement(kind_value);
@@ -25,19 +26,22 @@ pub fn LeafReader(comptime kind_value: HeapKind) type {
         const Self = @This();
         pub const Item = Element;
 
-        /// The retained root. Null only after `release`, which is the one
-        /// transition that consumes this capability's reference.
+        /// The list that the reader holds a reference to. It is null only
+        /// after `release`, which is the only operation that gives up this
+        /// reference.
         root: ?*ListHandle,
 
-        /// Retains `handle`; the caller keeps its own reference. The reader
-        /// owns a second one until `release`, on every path including failure.
+        /// Creates a reader that takes a new reference to `handle`. The
+        /// caller keeps its own reference. The reader owns its reference
+        /// until `release`, on every path, including failure.
         pub fn acquire(handle: *ListHandle) Self {
             std.debug.assert(listKind(handle) == kind_value);
             incRef(handle);
             return .{ .root = handle };
         }
 
-        /// Takes over a reference the caller owns instead of retaining one.
+        /// Creates a reader that takes ownership of a reference that the
+        /// caller owns, instead of taking a new reference.
         pub fn adopt(handle: *ListHandle) Self {
             std.debug.assert(listKind(handle) == kind_value);
             return .{ .root = handle };
@@ -53,25 +57,27 @@ pub fn LeafReader(comptime kind_value: HeapKind) type {
             return @intCast(listLength(self.root.?));
         }
 
-        /// Consumes the retained reference through the release domain, so
-        /// reclamation stays bounded work outside any publication lock.
+        /// Releases the reader's reference through the release domain, so
+        /// that reclamation runs as bounded work outside any publication
+        /// lock.
         pub fn release(self: *Self, releases: *ReleaseDomain) void {
             if (self.root) |root| releases.releaseHeader(root);
             self.root = null;
         }
 
-        /// The `heap.Owned` disposal protocol, so a driver can hold a reader as
-        /// an owned field and have cancellation retire it with everything else.
+        /// Implements the `heap.Owned` disposal protocol, so that a driver can
+        /// hold a reader as an owned field, and cancellation retires the
+        /// reader together with the driver's other fields.
         pub fn retire(self: *Self, releases: *ReleaseDomain) void {
             self.release(releases);
         }
     };
 }
 
-/// A typed leaf's elements, borrowed: valid only while the caller holds a
-/// reference to `handle`, and never retained past that reference. A kernel
-/// that finishes within its call reads its operands here instead of
-/// acquiring a reader it would release before returning.
+/// Returns the elements of a typed leaf, borrowed. The slice is valid only
+/// while the caller holds a reference to `handle`. A kernel that finishes
+/// within one call reads its operands through this function, instead of
+/// acquiring a reader that it would release before returning.
 pub fn leafElements(comptime kind_value: HeapKind, handle: *ListHandle) []const LeafElement(kind_value) {
     requireLeafRepresentation(kind_value, "leafElements");
     std.debug.assert(listKind(handle) == kind_value);
@@ -79,15 +85,18 @@ pub fn leafElements(comptime kind_value: HeapKind, handle: *ListHandle) []const 
     return items[0..@intCast(listLength(handle))];
 }
 
-/// A write capability over one freshly allocated typed output buffer.
+/// A write capability for one newly allocated typed output buffer.
 ///
-/// It owns its allocation, exposes only bounded ranges, and publishes through
-/// exactly one consuming `finish`. The buffer aliases no input and nothing
-/// reads it before publication, so a producer may write a range before it
-/// knows whether that block faulted: a faulted operation retires the writer
-/// unpublished. A reused input buffer is a `UniqueLeafAdoption` instead, whose
-/// ranges hold operands until each position is stored, because those operands
-/// are the evidence a replay rescans.
+/// The writer owns its allocation, gives access only to bounded ranges, and
+/// publishes the buffer through exactly one call to `finish`, which consumes
+/// the writer. The buffer shares no memory with any input, and nothing reads
+/// it before it is published. Therefore a producer may write a range before
+/// it knows whether that block faulted: an operation that faults retires the
+/// writer without publishing it.
+///
+/// A reused input buffer uses `UniqueLeafAdoption` instead. In that buffer,
+/// each position keeps its operand until the result is stored there, because
+/// a replay after a fault reads those operands again.
 pub fn LeafWriter(comptime kind_value: HeapKind) type {
     requireLeafRepresentation(kind_value, "LeafWriter");
     const Element = LeafElement(kind_value);
@@ -98,9 +107,9 @@ pub fn LeafWriter(comptime kind_value: HeapKind) type {
         builder: ?ListBuilder(kind_value),
         length: usize,
 
-        /// Allocates exactly `len_value` elements at full length: a typed
-        /// producer knows its result size before it fills anything. On failure
-        /// this capability owns nothing.
+        /// Allocates exactly `len_value` elements, with the length already
+        /// set to `len_value`, because a typed producer knows its result size
+        /// before it fills anything. On failure, the writer owns nothing.
         pub fn init(allocator: std.mem.Allocator, len_value: usize) error{OutOfMemory}!Self {
             return .{
                 .builder = try ListBuilder(kind_value).init(allocator, len_value, len_value),
@@ -112,39 +121,45 @@ pub fn LeafWriter(comptime kind_value: HeapKind) type {
             return self.length;
         }
 
-        /// Stores one bounded half-open range. Asserts containment rather than
-        /// clamping: an out-of-range store proves a bug in the owning loop.
+        /// Stores `source` at the half-open range that starts at `offset`. The
+        /// function asserts that the range is inside the buffer instead of
+        /// clamping it, because a store out of range is a bug in the loop that
+        /// owns the writer.
         pub fn writeRange(self: *Self, offset: usize, source: []const Element) void {
             std.debug.assert(offset + source.len <= self.length);
             if (source.len == 0) return;
             @memcpy(self.builder.?.items()[offset..][0..source.len], source);
         }
 
-        /// One bounded unpublished range, for producers that compute a block in
-        /// place. Asserts containment for the same reason `writeRange` does.
+        /// Returns one bounded range of the unpublished buffer, for a
+        /// producer that computes a block in place. The function asserts
+        /// that the range is inside the buffer, for the same reason as
+        /// `writeRange`.
         pub fn unpublishedRange(self: *Self, offset: usize, count: usize) []Element {
             std.debug.assert(offset + count <= self.length);
             return self.builder.?.items()[offset..][0..count];
         }
 
-        /// The fill counterpart, for producers whose block is one repeated
-        /// element and which therefore need no staging buffer at all.
+        /// Fills a range with one element. A producer whose block is one
+        /// repeated element uses this function, so it needs no staging
+        /// buffer.
         pub fn fillRange(self: *Self, offset: usize, count: usize, element: Element) void {
             std.debug.assert(offset + count <= self.length);
             if (count == 0) return;
             @memset(self.builder.?.items()[offset..][0..count], element);
         }
 
-        /// The one publishing transition. Consumes the capability: the caller
-        /// owns the returned value's only reference.
+        /// Publishes the buffer and consumes the writer. The caller owns the
+        /// only reference to the returned value.
         pub fn finish(self: *Self) Value {
             var builder = self.builder.?;
             self.builder = null;
             return .{ .list = builder.finish() };
         }
 
-        /// Abandonment. Consumes the capability and retires the partially
-        /// written buffer through the release domain; nothing is published.
+        /// Abandons the writer. It consumes the writer and retires the
+        /// partially written buffer through the release domain. Nothing is
+        /// published.
         pub fn retirePartial(self: *Self, releases: *ReleaseDomain) void {
             if (self.builder) |*builder| {
                 var owned = builder.*;
@@ -153,26 +168,32 @@ pub fn LeafWriter(comptime kind_value: HeapKind) type {
             self.builder = null;
         }
 
-        /// The `heap.Owned` disposal protocol: abandoning is what an owner does
-        /// with an unfinished writer.
+        /// Implements the `heap.Owned` disposal protocol. An owner disposes
+        /// of an unfinished writer by abandoning it.
         pub fn retire(self: *Self, releases: *ReleaseDomain) void {
             self.retirePartial(releases);
         }
     };
 }
 
-/// The unique-input reuse authority.
+/// The authority to reuse an input list's buffer for the result.
 ///
-/// Claiming it proves the list is solely owned and that its stored elements
-/// occupy the same bytes as the result's, so the result can take over the
-/// buffer by retag instead of by allocation. The authority is consumed exactly
-/// once — by `finish`, which republishes that same list as the result, or by
-/// `abandon`, which leaves the input's representation, length, and the
-/// caller's reference but not necessarily its elements. Only that reference
-/// can reach the input, and an abandoned operation has failed, so it is only
-/// ever released. Callers never see the header: the claim is the only door to
-/// in-place reuse, and a producer stores an element only once it has read every
-/// operand at that position and knows the result is fault-free.
+/// A successful claim proves two things: the caller holds every reference to
+/// the list, and the list's elements occupy the same number of bytes as the
+/// result's elements. Therefore the result can take over the buffer by
+/// changing the list's representation tag instead of allocating.
+///
+/// The authority is consumed exactly once, by one of two functions:
+///
+/// - `finish` publishes the same list as the result.
+/// - `abandon` leaves the input's representation, its length, and the
+///   caller's reference, but not necessarily its elements. Only that
+///   reference can reach the input, and an abandoned operation has failed,
+///   so the input is only ever released afterward.
+///
+/// Callers never see the header, so a claim is the only way to reuse a
+/// buffer in place. A producer stores an element only after it has read
+/// every operand at that position and knows that the result has no fault.
 pub fn UniqueLeafAdoption(comptime result_kind: HeapKind) type {
     requireLeafRepresentation(result_kind, "UniqueLeafAdoption");
     const Element = LeafElement(result_kind);
@@ -184,14 +205,17 @@ pub fn UniqueLeafAdoption(comptime result_kind: HeapKind) type {
         handle: *ListHandle,
         length: usize,
 
-        /// Null when anyone but the caller holds the list, when its element
-        /// width differs from the result's, or when it cannot hold `len_value`
-        /// elements. A null claim retains nothing and leaves the caller's
-        /// references untouched. The caller holds `references` owned
-        /// references to the list: one call's operands can be the same list,
-        /// and when every reference to it is the call's own, its buffer is
-        /// still the call's alone. The caller adopts one reference and
-        /// releases the others.
+        /// Claims the buffer of `handle`. Returns null if anyone except the
+        /// caller holds a reference to the list, if its element width differs
+        /// from the result's, or if it cannot hold `len_value` elements. A
+        /// null claim takes no reference and leaves the caller's references
+        /// unchanged.
+        ///
+        /// The caller owns `references` references to the list, because one
+        /// call's operands can be the same list. When every reference to the
+        /// list belongs to the call, the buffer still belongs to the call
+        /// alone. After a successful claim, the caller keeps one reference
+        /// for the result and releases the others.
         pub fn claimHeld(handle: *ListHandle, len_value: usize, references: u32) ?Self {
             const source_kind = listKind(handle);
             if (leafElementSize(source_kind) != leafElementSize(result_kind)) return null;
@@ -201,8 +225,9 @@ pub fn UniqueLeafAdoption(comptime result_kind: HeapKind) type {
             return .{ .claimed = unique, .handle = handle, .length = len_value };
         }
 
-        /// One bounded range of the buffer in the result representation, for
-        /// producers that write each position after reading its operands.
+        /// Returns one bounded range of the buffer in the result
+        /// representation, for a producer that writes each position after it
+        /// reads the operands at that position.
         pub fn inPlaceRange(self: *Self, offset: usize, count: usize) []Element {
             std.debug.assert(self.claimed != null);
             std.debug.assert(offset + count <= self.length);
@@ -214,13 +239,14 @@ pub fn UniqueLeafAdoption(comptime result_kind: HeapKind) type {
             std.debug.assert(offset + source.len <= self.length);
             if (source.len == 0) return;
             const items = payloadItems(Element, mutableHeader(self.handle));
-            // `source` may be this buffer's own later positions.
+            // `source` may overlap later positions of this same buffer.
             std.mem.copyForwards(Element, items[offset..][0..source.len], source);
         }
 
-        /// Consumes the authority and republishes the claimed list under the
+        /// Consumes the authority and publishes the claimed list in the
         /// result representation. The caller's existing reference becomes the
-        /// result's reference: it must not also release the input.
+        /// result's reference, so the caller must not also release the
+        /// input.
         pub fn finish(self: *Self) Value {
             const claimed = self.claimed.?;
             self.claimed = null;
@@ -230,17 +256,18 @@ pub fn UniqueLeafAdoption(comptime result_kind: HeapKind) type {
         }
 
         /// Consumes the authority without publishing. The input keeps its
-        /// representation, its length, and the caller's reference; positions a
-        /// producer already stored hold results.
+        /// representation, its length, and the caller's reference. The
+        /// positions that a producer already stored hold results.
         pub fn abandon(self: *Self) void {
             self.claimed = null;
         }
     };
 }
 
-/// Retag a solely-owned list. Legal only between representations whose
-/// elements occupy the same bytes, because the list's block is freed with a
-/// length recomputed from the element size the kind specifies.
+/// Changes the representation tag of a list that has only one owner. The
+/// change is allowed only between representations whose elements occupy the
+/// same number of bytes, because the list's block is freed with a length
+/// that is computed again from the element size of the kind.
 fn setUniqueListKind(list_header: *UniqueList, kind_value: HeapKind) void {
     const header: *UniqueHeader = @ptrCast(@alignCast(list_header));
     std.debug.assert(leafElementSize(uniqueImpl(header).kind()) == leafElementSize(kind_value));
@@ -252,8 +279,8 @@ test "leaf capabilities keep roots alive publish once and reuse only unique buff
     var cleanup = testing.Cleanup.init(allocator);
     defer cleanup.deinit();
 
-    // A reader outliving its caller's reference is the whole point of the
-    // capability: the root stays retained until the reader releases it.
+    // The purpose of the reader is to outlive its caller's reference: the
+    // reader keeps its reference to the list until it releases it.
     var source = try ListBuilder(.leaf_i64).init(allocator, 3, 3);
     @memcpy(source.items(), &[_]i64{ 7, 8, 9 });
     const numbers = source.finish();
@@ -280,8 +307,9 @@ test "leaf capabilities keep roots alive publish once and reuse only unique buff
     abandoned.writeRange(0, &.{1});
     abandoned.retirePartial(cleanup.domain());
 
-    // Reuse: same-width claims succeed on a solely-owned list, and the retag
-    // republishes that same list rather than allocating a second one.
+    // Reuse: a claim with the same element width succeeds on a list with
+    // one owner, and changing the tag publishes that same list instead of
+    // allocating a second one.
     var reusable = try ListBuilder(.leaf_i64).init(allocator, 2, 2);
     @memcpy(reusable.items(), &[_]i64{ 4, 5 });
     const reused_input = reusable.finish();
@@ -295,7 +323,8 @@ test "leaf capabilities keep roots alive publish once and reuse only unique buff
     defer reused_reader.release(cleanup.domain());
     try std.testing.expectEqualSlices(f64, &.{ 4.25, 5.25 }, reused_reader.slice());
 
-    // A shared list refuses the claim, and so does a width change.
+    // A claim on a shared list fails, and so does a claim that changes the
+    // element width.
     var shared_builder = try ListBuilder(.leaf_i64).init(allocator, 1, 1);
     @memcpy(shared_builder.items(), &[_]i64{6});
     const shared = shared_builder.finish();
@@ -342,8 +371,9 @@ test "leaf capabilities exhaust allocation failures" {
     );
 }
 
-/// A stand-in for one scheduler-owned external cell. The heap observes only
-/// the final reference release; it cannot reach process state or OS handles.
+/// A stand-in for one external resource object that the scheduler owns. The
+/// heap only calls its release function when the last reference is
+/// released. The heap cannot reach process state or OS handles.
 const ProbePort = struct {
     releases: usize = 0,
 
@@ -351,7 +381,8 @@ const ProbePort = struct {
         self.releases += 1;
     }
 
-    // A probe holds no scope membership, so there is nothing to move.
+    // A probe is not a member of any task scope, so there is nothing to
+    // move.
     pub fn prepareScopeTransfer(_: *ProbePort, _: *ScopeIdentity, _: *ScopeIdentity) PortTransferError!void {
         return error.Closed;
     }
@@ -490,8 +521,9 @@ test "port exchange transfer consumes its prepared authority once" {
 
 pub const DictPayload = value.DictPayload;
 
-/// Capabilities are nominal opaque pointers with the same address as Header.
-/// Only this module can issue them without an explicit unsafe cast.
+/// Capabilities are distinct opaque pointer types with the same address as
+/// the `Header`. Only this module can create them without an explicit unsafe
+/// cast.
 const InitializingList = opaque {};
 const InitializingDict = opaque {};
 const InitializingTask = opaque {};
@@ -570,43 +602,43 @@ pub const TaskStorage = struct {
     destroy: *const fn (std.mem.Allocator, *anyopaque) ?Value,
 };
 
-/// A port value owns one reference to an opaque external cell. The cell's
-/// semantic owner supplies `releasePort`; the heap never observes its backend
-/// state or confuses value-reference lifetime with live-resource lifetime.
-/// Why a port refused to change owning scope.
+/// The reason that a port could not move to another task scope.
 pub const PortTransferError = error{
     OutOfMemory,
-    /// The destination scope is closing, so it cannot accept the resource.
+    /// The destination task scope is closing, so it cannot accept the
+    /// resource.
     ScopeClosing,
-    /// The scope given as the current owner does not hold this port.
+    /// The task scope given as the current owner does not hold this port.
     NotOwner,
     /// The port is already closed, so there is no live resource to move.
     Closed,
-    /// A move of this port is already prepared and not yet finished, so a
-    /// second one would strand the first destination's membership.
+    /// A move of this port is already prepared and not yet finished. A
+    /// second move would leave the first destination with a membership that
+    /// is never finished or removed.
     Busy,
 };
 
-/// Consuming authority to finish one prepared change of owning scope, handed
-/// out only by `preparePortTransfer` and only once the destination already
-/// holds the resource. Holding one is the sole way to commit or abandon that
-/// move, so no caller can commit a move it did not prepare, and consuming the
-/// token makes a second commit or abort inert. Scope pointers are opaque
-/// here: the heap does not know what a task scope is.
+/// The authority to finish one prepared move of a port to another task
+/// scope. Only `preparePortTransfer` creates it, and only after the
+/// destination already holds the resource. This value is the only way to
+/// commit or abandon the move, so no caller can commit a move that it did not
+/// prepare. The first commit or abort consumes the value, so a second commit
+/// or abort does nothing. Task scope pointers are opaque here, because the
+/// heap does not know what a task scope is.
 pub const PortTransfer = struct {
     context: ?*anyopaque,
     commit_fn: *const fn (*anyopaque) void,
     abort_fn: *const fn (*anyopaque) void,
 
-    /// Make the move permanent: the destination scope owns the port and the
-    /// origin scope no longer does.
+    /// Makes the move permanent. The destination task scope owns the port,
+    /// and the origin task scope no longer does.
     pub fn commit(self: *PortTransfer) void {
         const context = self.context orelse return;
         self.context = null;
         self.commit_fn(context);
     }
 
-    /// Abandon the move, leaving the origin scope as the owner.
+    /// Abandons the move, and leaves the origin task scope as the owner.
     pub fn abort(self: *PortTransfer) void {
         const context = self.context orelse return;
         self.context = null;
@@ -614,6 +646,10 @@ pub const PortTransfer = struct {
     }
 };
 
+/// The storage of a port value. A port value owns one reference to an opaque
+/// external resource object. The object's owner supplies `releasePort`. The
+/// heap never reads the backend state, and it keeps the lifetime of the
+/// value's references separate from the lifetime of the live resource.
 const PortStorage = struct {
     identity: u64,
     payload: *anyopaque,
@@ -621,22 +657,24 @@ const PortStorage = struct {
     role: PortRole,
 };
 
-/// An address value owns one reference to an opaque mailbox. The mailbox
-/// supplies `releaseAddress`; the heap never observes its queue or phase.
+/// The storage of an address value. An address value owns one reference to
+/// an opaque mailbox. The mailbox supplies `releaseAddress`. The heap never
+/// reads the mailbox's queue or phase.
 const AddressStorage = struct {
     identity: u64,
     payload: *anyopaque,
     release: *const fn (*anyopaque) void,
 };
 
-/// A task scope's identity, for ownership comparisons only. Ports and
-/// resources compare it; none dereferences it.
+/// The identity of a task scope, used only to compare owners. Ports and
+/// resources compare it, and none of them dereferences it.
 pub const ScopeIdentity = opaque {};
 
 const PreparePortTransfer = *const fn (*anyopaque, *ScopeIdentity, *ScopeIdentity) PortTransferError!PortTransfer;
 
-/// Transfer authority exists exactly for owning roles. A borrowed capability
-/// cannot accidentally acquire it by supplying a backend transfer callback.
+/// The role of a port. Only the owning roles (`resource` and `exchange`) hold
+/// a transfer callback. Therefore a port with another role cannot gain the
+/// authority to move by supplying a backend transfer callback.
 const PortRole = union(value.PortVariant) {
     factory,
     operation_selector,
@@ -690,14 +728,14 @@ pub fn kind(header: *const Header) HeapKind {
     return headerImplConst(header).kind();
 }
 
-/// Session-local identity for one reader-built code value, stable for that
-/// value's lifetime. It is a shared key rather than a private field of any one
-/// consumer: `spans.SpanArchive` keys source spans on it, and `env`'s scope
-/// labels key the scope a quotation's text was written in on it. Zero is
-/// reserved for runtime-built and copy-on-write headers, so those remain
-/// naturally absent from the source archive — and a quotation built at run
-/// time by `cons` or `cat` has no identity, hence no span and
-/// no label, hence resolves where it is invoked.
+/// The identity of one code list that a reader built. It is unique within a
+/// Session and does not change during the list's lifetime. It is stored in
+/// the header as a shared key, not as a private field of one user:
+/// `spans.SpanArchive` uses it as the key of a list's source spans. Zero is
+/// reserved for headers built at run time and for copy-on-write headers, so
+/// those headers have no entry in the source archive. For example, a
+/// quotation that `cons` or `cat` builds at run time has no identity, and
+/// therefore no span.
 pub const CodeIdentity = enum(u32) { _ };
 pub const max_code_identity: u32 = std.math.maxInt(u24);
 pub const CodeProvenanceNamespace = enum(u64) { none = 0, _ };
@@ -708,8 +746,9 @@ const CodeIdentityIssuerState = struct {
 };
 var next_code_provenance_namespace: std.atomic.Value(u64) = .init(1);
 
-/// Archive-owned issuer for one provenance namespace. Construction receives
-/// only its numeric namespace; assignment requires the still-opaque issuer.
+/// The object that issues code identities for one provenance namespace. An
+/// archive owns it. List construction receives only the numeric namespace,
+/// and assigning an identity requires the opaque issuer itself.
 pub const CodeIdentityIssuer = opaque {
     pub fn init(allocator: std.mem.Allocator) error{OutOfMemory}!*CodeIdentityIssuer {
         var next = next_code_provenance_namespace.load(.monotonic);
@@ -778,9 +817,11 @@ pub fn codeIdentity(
     };
 }
 
-/// The caller holds the lock under which it inspected `handle` as unassigned
-/// in `issuer`'s namespace and claimed `identity` from that issuer. A header
-/// that cannot take the identity is a broken archive, in every build mode.
+/// Assigns `identity` to the header of `handle`. The caller must hold the
+/// lock under which it found that `handle` had no identity in `issuer`'s
+/// namespace, and under which it claimed `identity` from that issuer. If the
+/// header cannot take the identity, the archive is broken, and this function
+/// panics in every build mode.
 pub fn assignCodeIdentity(
     issuer: *const CodeIdentityIssuer,
     handle: *ListHandle,
@@ -871,8 +912,10 @@ fn setInitializingLength(header: *InitializingList, new_len: usize) void {
     initializingImpl(header).len = new_len;
 }
 
-/// Unique for a caller that owns exactly `references` of the object's
-/// references and so knows no one else can observe it.
+/// Returns the header as a unique header if the caller owns all of the
+/// object's references, and null otherwise. The caller owns `references` of
+/// them, so if the count equals `references`, no other code can read the
+/// object.
 fn claimHeldHeader(header: *Header, references: u32) ?*UniqueHeader {
     std.debug.assert(references != 0);
     if (headerImpl(header).rc.load(.acquire) != references) return null;
@@ -884,8 +927,9 @@ fn claimHeldList(handle: *ListHandle, references: u32) ?*UniqueList {
     return @ptrCast(@alignCast(unique));
 }
 
-/// Whether a reader made the list from source text. A list a program built
-/// as it ran has no source to speak of, and usually no second use.
+/// Whether a reader built the list from source text. A list that a program
+/// built while it ran has no source text, and it is usually not used a
+/// second time.
 pub fn readFromSource(handle: *ListHandle) bool {
     return objectConst(headerFromList(handle)).provenance_namespace != .none;
 }
@@ -949,10 +993,10 @@ fn allocListHeader(
     return @ptrCast(@alignCast(header));
 }
 
-/// The unboxed element each list representation stores. One mapping serves the
-/// builder, the typed read capability, and the typed write capabilities, so a
-/// representation cannot acquire a second element type by being reached through
-/// a different door.
+/// Returns the unboxed element type that each list representation stores.
+/// The builder, the typed read capability, and the typed write capabilities
+/// all use this one mapping. Therefore a representation cannot have a second
+/// element type when code reaches it through a different interface.
 pub fn LeafElement(comptime kind_value: HeapKind) type {
     return switch (kind_value) {
         .generic_spine => Value,
@@ -966,11 +1010,12 @@ pub fn LeafElement(comptime kind_value: HeapKind) type {
     };
 }
 
-/// Two representations are reuse-compatible when their elements occupy the same
-/// bytes: `leaf_u8`/`leaf_char1` and `leaf_i64`/`leaf_f64` are the
-/// compatible pairs. That is exactly when a
-/// unique input buffer can carry a result of the other kind by retag rather
-/// than by reallocation.
+/// Returns the size in bytes of one element of a representation. Two
+/// representations are compatible for reuse when their elements have the
+/// same size: the compatible pairs are `leaf_u8` with `leaf_char1`, and
+/// `leaf_i64` with `leaf_f64`. Exactly in that case, an input buffer with one
+/// owner can hold a result of the other kind after its tag changes, without
+/// a new allocation.
 pub fn leafElementSize(kind_value: HeapKind) usize {
     return switch (kind_value) {
         .generic_spine => @sizeOf(Value),
@@ -1055,9 +1100,10 @@ pub fn ListBuilder(comptime kind_value: HeapKind) type {
     };
 }
 
-/// Runtime-selected list construction is still a closed sum of typed
-/// builders. Each variant exposes only the element operations valid for that
-/// representation; no caller receives a raw initializing header.
+/// A list builder whose representation is chosen at run time. It is still a
+/// closed union of typed builders. Each variant provides only the element
+/// operations that are valid for its representation, and no caller receives
+/// a raw header that is still being initialized.
 pub const AnyListBuilder = union(enum) {
     generic: ListBuilder(.generic_spine),
     u8: ListBuilder(.leaf_u8),
@@ -1116,15 +1162,16 @@ pub const AnyListBuilder = union(enum) {
         }
     }
 
-    /// Stores a run of ASCII bytes as characters, one dispatch for the run.
+    /// Stores a run of ASCII bytes as characters, with one dispatch for the
+    /// whole run.
     pub fn writeAscii(self: *AnyListBuilder, index: usize, bytes: []const u8) void {
         switch (self.*) {
             .char1 => |*builder| @memcpy(builder.items()[index..][0..bytes.len], bytes),
-            .char2 => |*builder| for (bytes, builder.items()[index..][0..bytes.len]) |byte, *slot| {
-                slot.* = byte;
+            .char2 => |*builder| for (bytes, builder.items()[index..][0..bytes.len]) |byte, *target| {
+                target.* = byte;
             },
-            .char4 => |*builder| for (bytes, builder.items()[index..][0..bytes.len]) |byte, *slot| {
-                slot.* = byte;
+            .char4 => |*builder| for (bytes, builder.items()[index..][0..bytes.len]) |byte, *target| {
+                target.* = byte;
             },
             else => unreachable,
         }
@@ -1134,35 +1181,37 @@ pub const AnyListBuilder = union(enum) {
         self.writeValues(index, &.{item});
     }
 
-    /// Stores a run of values the caller has profiled as this builder's kind,
-    /// dispatching once for the run. A generic spine retains each value and
-    /// counts the run only once every cell in it is retained.
+    /// Stores a run of values that the caller has already checked to be of
+    /// this builder's kind, with one dispatch for the whole run. A generic
+    /// spine takes a reference to each value, and it adds the run to its
+    /// length only after it has taken a reference to every element in the
+    /// run.
     pub fn writeValues(self: *AnyListBuilder, index: usize, items: []const Value) void {
         switch (self.*) {
             .generic => |*builder| {
-                for (items, builder.items()[index..][0..items.len]) |item, *slot| {
+                for (items, builder.items()[index..][0..items.len]) |item, *target| {
                     retainValue(item);
-                    slot.* = item;
+                    target.* = item;
                 }
                 builder.setLen(index + items.len);
             },
-            .u8 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *slot| {
-                slot.* = @intCast(item.int);
+            .u8 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *target| {
+                target.* = @intCast(item.int);
             },
-            .i64 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *slot| {
-                slot.* = item.int;
+            .i64 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *target| {
+                target.* = item.int;
             },
-            .f64 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *slot| {
-                slot.* = item.float;
+            .f64 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *target| {
+                target.* = item.float;
             },
-            .char1 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *slot| {
-                slot.* = @intCast(item.char);
+            .char1 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *target| {
+                target.* = @intCast(item.char);
             },
-            .char2 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *slot| {
-                slot.* = @intCast(item.char);
+            .char2 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *target| {
+                target.* = @intCast(item.char);
             },
-            .char4 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *slot| {
-                slot.* = item.char;
+            .char4 => |*builder| for (items, builder.items()[index..][0..items.len]) |item, *target| {
+                target.* = item.char;
             },
         }
     }
@@ -1178,9 +1227,9 @@ fn allocDictHeader(
     return initializing;
 }
 
-/// Representation-specific construction capability for dictionary storage.
-/// Only `finish` can expose a DictHandle, and it requires the complete payload
-/// and optional index in one transition.
+/// The capability to construct the storage of a dict. Only `finish` can
+/// return a `DictHandle`, and it requires the complete payload and the
+/// optional index in one call.
 pub const DictBuilder = struct {
     header: ?*InitializingDict,
 
@@ -1235,8 +1284,10 @@ fn TaskDestroyAdapter(comptime Payload: type) type {
     };
 }
 
-/// Allocates and publishes task storage with a destructor derived from the
-/// concrete payload type. Raw payload casts cannot be paired at call sites.
+/// Allocates and publishes the storage of a task, with a destructor derived
+/// from the concrete payload type. Because the destructor is derived here,
+/// a call site cannot pair a payload with the wrong destructor through a raw
+/// cast.
 pub fn createTask(
     comptime Payload: type,
     allocator: std.mem.Allocator,
@@ -1310,6 +1361,7 @@ fn PortTransferAdapter(comptime Payload: type) type {
     };
 }
 
+/// Returns the prepare function of the transfer protocol for `Payload`.
 /// Every owning port kind must implement the complete transfer protocol.
 fn portPrepareTransfer(
     comptime Payload: type,
@@ -1319,14 +1371,16 @@ fn portPrepareTransfer(
             @compileError(@typeName(Payload) ++ " is a port payload and must declare " ++ step ++
                 "; every port kind has to answer whether it can change owning unit");
     }
-    // Each step's signature is checked by the adapter that takes its address:
-    // a payload whose steps do not match fails there, identifying the step.
+    // The adapter that takes each step's address checks the step's signature.
+    // If a payload's step does not match, compilation fails there, and the
+    // error identifies the step.
     return PortTransferAdapter(Payload).prepare;
 }
 
-/// Wraps one already-owned external-cell reference in an opaque port value.
-/// On failure the caller retains the reference; on success final value release
-/// calls `releasePort` exactly once.
+/// Wraps one reference to an external resource object, which the caller
+/// owns, in an opaque port value. On failure, the caller keeps the reference.
+/// On success, the release of the value's last reference calls `releasePort`
+/// exactly once.
 pub fn createOwnedPort(
     comptime Payload: type,
     comptime variant: OwningPortVariant,
@@ -1347,9 +1401,11 @@ pub fn createOwnedPort(
     return .{ .port = publishPort(initializing) };
 }
 
-/// Wraps one owned backend reference without granting scope ownership. Failure
-/// leaves the reference with the caller; final value release consumes it once.
-/// The backend retains its issuer or owner for the complete reference lifetime.
+/// Wraps one backend reference, which the caller owns, in a port value that
+/// no task scope owns. On failure, the caller keeps the reference. On
+/// success, the release of the value's last reference releases the backend
+/// reference exactly once. The backend keeps the object that issued it, or
+/// its owner, alive for as long as the reference exists.
 pub fn createBorrowedPort(
     comptime Payload: type,
     comptime variant: BorrowedPortVariant,
@@ -1372,9 +1428,10 @@ pub fn createBorrowedPort(
     return .{ .port = publishPort(initializing) };
 }
 
-/// Attach the port to `to` while leaving `from` as its owner, and return the
-/// authority to finish or abandon the move. The payload never leaves the
-/// heap: callers move ports without ever holding a backend pointer.
+/// Attaches the port to task scope `to` while `from` remains its owner, and
+/// returns the authority to finish or abandon the move. The payload never
+/// leaves the heap, so callers move ports without ever holding a pointer to
+/// the backend.
 pub fn preparePortTransfer(
     header: *const PortHandle,
     from: *ScopeIdentity,
@@ -1403,9 +1460,9 @@ pub fn addressIdentity(header: *const value.AddressHandle) u64 {
     return addressStorage(header).identity;
 }
 
-/// The mailbox an address designates, as an identity: two addresses of one
-/// mailbox compare equal through it, and nothing else about the mailbox
-/// is visible here.
+/// Returns the mailbox that an address refers to, as an identity only. Two
+/// addresses of one mailbox return the same pointer, and nothing else about
+/// the mailbox is visible here.
 pub fn addressTarget(header: *const value.AddressHandle) *anyopaque {
     return addressStorage(header).payload;
 }
@@ -1440,9 +1497,10 @@ fn AddressReleaseAdapter(comptime Payload: type) type {
     };
 }
 
-/// Wraps one already-owned mailbox reference in an opaque address value. On
-/// failure the caller retains the reference; on success the value's final
-/// release calls `releaseAddress` exactly once.
+/// Wraps one mailbox reference, which the caller owns, in an opaque address
+/// value. On failure, the caller keeps the reference. On success, the
+/// release of the value's last reference calls `releaseAddress` exactly
+/// once.
 pub fn createAddress(
     comptime Payload: type,
     allocator: std.mem.Allocator,
@@ -1462,20 +1520,23 @@ pub fn portVariant(header: *const PortHandle) value.PortVariant {
     return std.meta.activeTag(portStorage(header).role);
 }
 
-/// Validated typed projection for the backend that created a port. Matching
-/// the release adapter prevents an unrelated opaque port kind from being
-/// reinterpreted merely because both payloads erase to `anyopaque`.
+/// Returns the port's payload as the backend type that created it, or null
+/// if the port has a different role or backend. The function compares the
+/// release adapter, so that a port of an unrelated kind is not reinterpreted
+/// just because both payloads are stored as `anyopaque`.
 pub fn portPayload(comptime Payload: type, comptime variant: value.PortVariant, header: *const PortHandle) ?*Payload {
     const storage = portStorage(header);
     if (storage.role != variant or storage.release != PortReleaseAdapter(Payload).release) return null;
     return @ptrCast(@alignCast(storage.payload));
 }
 
-/// A list is one allocation: its payload follows its `Object` directly.
-/// Every list element fits the object's alignment, so the offset is the same
-/// for every kind, and capacity is fixed at allocation, so the block's length
-/// is recomputed from kind and capacity when it is freed. Same-width retags
-/// keep that length because element sizes match.
+/// The offset of a list's elements from the start of its `Object`. A list is
+/// one allocation, and its elements follow its `Object` directly. Every list
+/// element type fits the object's alignment, so the offset is the same for
+/// every kind. The capacity is fixed at allocation, so the block's length is
+/// computed again from the kind and the capacity when the block is freed. A
+/// tag change between kinds of the same element width keeps that length,
+/// because the element sizes are equal.
 const list_payload_offset = @sizeOf(Object);
 
 comptime {
@@ -1496,7 +1557,7 @@ fn allocListObject(comptime Element: type, allocator: std.mem.Allocator, capacit
 }
 
 fn freeListObject(comptime Element: type, allocator: std.mem.Allocator, obj: *Object) void {
-    // Allocation already proved this length does not overflow.
+    // Allocation already checked that this length does not overflow.
     const block_length = list_payload_offset + obj.capacity * @sizeOf(Element);
     const base: [*]align(@alignOf(Object)) u8 = @ptrCast(obj);
     allocator.free(base[0..block_length]);
@@ -1573,7 +1634,8 @@ pub fn retainValue(item: Value) void {
     }
 }
 
-/// Tests use the same explicit release authority as production owners.
+/// Test helpers. Tests use the same explicit release authority as
+/// production owners.
 pub const testing = if (builtin.is_test) struct {
     pub const Cleanup = struct {
         owner: HostOwner,
@@ -1600,11 +1662,11 @@ pub const testing = if (builtin.is_test) struct {
     };
 } else struct {};
 
-/// Opaque host ownership is issued by exactly one `HostOwner`. Root-owned
-/// objects derive allocation and retirement from this capability; blocking
-/// drain remains available only to host-side owners that retain it.
+/// The opaque host cleanup capability. Exactly one `HostOwner` issues it.
+/// Top-level runtime owners derive allocation and retirement from this
+/// capability. Only host-side owners that hold it can drain with blocking.
 pub const HostCleanup = opaque {
-    /// Drains only the reclamation domain that issued this capability.
+    /// Drains only the release domain that issued this capability.
     pub fn drain(self: *const HostCleanup) void {
         hostDomain(self).drainOwned();
     }
@@ -1614,9 +1676,10 @@ pub const HostCleanup = opaque {
     }
 };
 
-/// Root runtime owners store one opaque host capability and derive resources
-/// from it. A cached allocator or domain would make cross-owner pairing a
-/// writable struct state again.
+/// Checks at compile time that a top-level runtime owner stores exactly one
+/// opaque host capability, and derives its resources from it. If the owner
+/// also stored an allocator or a release domain, the struct could pair
+/// resources from different owners again.
 pub fn requireSingleHostCapability(comptime Root: type) void {
     if (!@hasField(Root, "host") or @FieldType(Root, "host") != *const HostCleanup)
         @compileError(@typeName(Root) ++ " must store exactly its opaque HostCleanup capability");
@@ -1644,10 +1707,11 @@ pub fn requireOpaqueHostRoot(comptime Handle: type, comptime State: type) void {
     requireSingleHostCapability(State);
 }
 
-/// A host-side opaque owner whose private state retains the one `HostOwner`
-/// needed for construction-time registration and final teardown. Unlike a
-/// worker facade, this handle may expose lifecycle operations; the owner
-/// pointer never crosses through a cleanup capability.
+/// Checks at compile time that `Handle` is an opaque host-side owner, whose
+/// private state holds the one `HostOwner` that construction-time
+/// registration and final teardown need. Unlike a worker facade, this handle
+/// may provide lifecycle operations. The owner pointer is never passed
+/// through a cleanup capability.
 pub fn requireOpaqueHostOwnerRoot(comptime Handle: type, comptime State: type) void {
     const handle_info = switch (@typeInfo(Handle)) {
         .@"enum" => |info| info,
@@ -1665,9 +1729,10 @@ pub fn requireOpaqueHostOwnerRoot(comptime Handle: type, comptime State: type) v
     requireSingleHostOwner(State);
 }
 
-/// Worker-visible scheduler authority is a non-owning facade. It may retain
-/// private allocator/domain execution resources, but it cannot contain host
-/// cleanup authority or expose lifecycle operations.
+/// Checks at compile time that `Handle` is a non-owning facade, which is the
+/// form of the scheduler authority that workers can use. Its state may hold
+/// a private allocator and release domain for execution, but it cannot hold
+/// host cleanup authority or provide lifecycle operations.
 pub fn requireOpaqueWorkerFacade(comptime Handle: type, comptime State: type) void {
     const handle_info = switch (@typeInfo(Handle)) {
         .@"enum" => |info| info,
@@ -1699,10 +1764,11 @@ pub fn requireOpaqueWorkerFacade(comptime Handle: type, comptime State: type) vo
     }
 }
 
-/// A mutation authority is structurally the same shape as an observation
-/// handle — pointer-sized, opaque, owning nothing — and differs only in the
-/// operations it grants. It gets its own spelling so a capability that
-/// publishes is never documented as one that merely observes.
+/// Checks at compile time that `Handle` is an opaque mutation handle. A
+/// mutation handle has the same form as a read-only handle: pointer-sized,
+/// opaque, and owning nothing. It differs only in the operations it
+/// provides. It has its own check, so that a capability that publishes is
+/// never documented as one that only reads.
 pub fn requireOpaqueMutation(comptime Handle: type) void {
     requireOpaqueHandle(Handle, "mutation");
 }
@@ -1725,8 +1791,10 @@ fn requireOpaqueHandle(comptime Handle: type, comptime role: []const u8) void {
         @compileError(@typeName(Handle) ++ " must not own or retire its target");
 }
 
-/// A session domain stores only its owner. Allocator and retirement access
-/// must remain derived methods so the correlated resources cannot diverge.
+/// Checks at compile time that a session-level state stores only its
+/// `HostOwner`. The allocator and the release domain must be obtained through
+/// methods of the owner, so that the two cannot come from different
+/// owners.
 pub fn requireSingleHostOwner(comptime State: type) void {
     if (!@hasField(State, "host_owner") or @FieldType(State, "host_owner") != *HostOwner)
         @compileError(@typeName(State) ++ " must store exactly one HostOwner pointer");
@@ -1742,14 +1810,28 @@ pub fn requireSingleHostOwner(comptime State: type) void {
     }
 }
 
-/// Allocator-scoped retirement queue. Dropping a value performs only the
-/// atomic ownership transition and an intrusive queue insertion; graph edges
-/// and payload frees are processed by bounded scheduler/root turns.
+/// The release domain of one allocator: the queue of objects waiting for
+/// retirement. Releasing the last reference to a value performs only the
+/// atomic decrement and an insertion into an intrusive queue. The scheduler
+/// and the host owner then release the object's children and free its
+/// storage in bounded steps.
+///
+/// At most one thread destroys queued owners at a time: the holder of the
+/// drain claim (`ExecutionClaim`, recorded in `execution`). A claim owns
+/// every queued descendant until its bounded step ends, so no other thread
+/// takes that work. A thread that finds no available claim returns to
+/// execution instead of waiting behind the drainer. The domain changes
+/// `execution` under `queue_mutex` and calls the wake callback after it
+/// releases that mutex. A scheduler worker checks `hasAvailable` under the
+/// scheduler's queue mutex before it waits, so new work either precedes that
+/// check or wakes the worker.
 pub const ReleaseDomain = struct {
-    /// Intrusive storage for non-Value runtime retirement. Owners embed one
-    /// node and expose `advanceRetirement(domain, allocator) bool`; the typed
-    /// adapter is the only erased callback seam. Returning false requeues the
-    /// same owner for a later bounded quantum.
+    /// An intrusive queue node for the retirement of a runtime object that
+    /// is not a `Value`. An owner embeds one node and declares
+    /// `advanceRetirement(domain, allocator) bool`. The typed adapter is the
+    /// only place where the callback's type is erased. If
+    /// `advanceRetirement` returns false, the domain queues the same owner
+    /// again for a later bounded step.
     pub const Retirement = struct {
         next: ?*Retirement = null,
         context: ?*anyopaque = null,
@@ -1763,14 +1845,15 @@ pub const ReleaseDomain = struct {
 
     pub const WakeReason = enum { retirement_available, backpressure_relieved };
 
-    /// The archive's O(1) notification that one code header it indexed is
-    /// being destroyed, so the directory slot holding that header's spans can
-    /// be cleared and its identity recycled.
+    /// The callback that tells an archive, in constant time, that a code
+    /// header it indexed is being destroyed. The archive then clears the
+    /// entry that holds that header's spans and reuses its identity.
     ///
-    /// It hangs off the release domain rather than off the header because both
-    /// belong to the same reclamation root, and a header carries only its
-    /// numeric namespace — not a way back to the issuer. The namespace travels
-    /// with the call so an archive can ignore anything that is not its own.
+    /// The callback is stored in the release domain, not in the header,
+    /// because the archive and the header belong to the same host owner, and
+    /// a header stores only its numeric namespace, not a pointer back to the
+    /// issuer. The namespace is passed with the call, so that an archive can
+    /// ignore any header that is not its own.
     const CodeRetirement = struct {
         context: *anyopaque,
         retire_fn: *const fn (*anyopaque, CodeProvenanceNamespace, CodeIdentity, *ListHandle) void,
@@ -1784,14 +1867,18 @@ pub const ReleaseDomain = struct {
     last: ?*Header = null,
     retirement_first: ?*Retirement = null,
     retirement_last: ?*Retirement = null,
-    // Includes the active drainer's owner, not just linked nodes. Continuation
-    // requeueing carries the same charge until that owner finishes.
+    // The number of owners waiting for retirement. It includes the owner
+    // that a claim is currently retiring, not only the queued nodes. An owner
+    // that is queued again as a continuation stays counted until it
+    // finishes.
     pending_owners: std.atomic.Value(usize) = .init(0),
     prefer_retirement: bool = false,
     wake: ?Wake = null,
-    /// Registration metadata is one state: a callback can exist only together
-    /// with the nonzero issuance that owns it, and a vacant slot remembers the
-    /// last issuance without leaving independently correlated fields behind.
+    /// The registration of the code retirement callback, as one tagged
+    /// state. A callback can exist only together with the nonzero issuance
+    /// that owns it. When nothing is attached, the state stores the last
+    /// issuance, without separate fields that would have to be kept
+    /// consistent.
     code_retirement: union(enum) {
         vacant: u64,
         attached: struct {
@@ -1804,8 +1891,9 @@ pub const ReleaseDomain = struct {
         return .{ .allocator = allocator };
     }
 
-    /// Inline because most released values are immediates, for which the
-    /// whole release is the tag test.
+    /// Releases one reference to `item`. The function is inline because most
+    /// released values are immediates, and for an immediate the whole
+    /// release is the tag test.
     pub inline fn releaseValue(self: *ReleaseDomain, item: Value) void {
         if (item.heapHeader()) |header| self.releaseHeader(header);
     }
@@ -1826,9 +1914,9 @@ pub const ReleaseDomain = struct {
         self.wake = null;
     }
 
-    /// Announces one destroyed code header to its archive. O(1), and reached
-    /// only from the single destruction site, immediately before the header's
-    /// storage goes away.
+    /// Tells the archive that one code header is being destroyed. It takes
+    /// constant time. The only caller is the one place where objects are
+    /// destroyed, immediately before the header's storage is freed.
     fn retireCodeIdentity(self: *ReleaseDomain, header: *Header) void {
         const hook = switch (self.code_retirement) {
             .vacant => return,
@@ -1865,10 +1953,12 @@ pub const ReleaseDomain = struct {
         std.debug.assert(old != 0);
         if (old != 1) return;
         _ = headerImpl(header).rc.load(.acquire);
-        // Destruction is deferred so that walking a graph never hides inside
-        // one release. An object that owns no references has no graph: its
-        // destruction is one constant step, so its final release performs it.
-        // It never enters the queue, so it has no intrusive node to serialize.
+        // Destruction is deferred, so that a single release never walks a
+        // whole object graph. An object that owns no references has no
+        // graph, and destroying it is one constant-time step. Therefore the
+        // release of its last reference destroys it directly. Such an object
+        // never enters the queue, so no access to its queue node needs to be
+        // serialized.
         if (ownsNoReferences(header)) {
             destroyObject(self.allocator, header);
             return;
@@ -1938,8 +2028,9 @@ pub const ReleaseDomain = struct {
         return self.first != null or self.retirement_first != null;
     }
 
-    /// Availability is distinct from backlog: an active claim owns all queued
-    /// descendants until its bounded turn ends.
+    /// Whether queued work is available to claim. Available work is not the
+    /// same as queued work, because an active claim owns all queued
+    /// descendants until its bounded step ends.
     pub fn hasAvailable(self: *ReleaseDomain) bool {
         std.Io.Threaded.mutexLockUncancelable(&self.queue_mutex);
         defer std.Io.Threaded.mutexUnlock(&self.queue_mutex);
@@ -1947,7 +2038,9 @@ pub const ReleaseDomain = struct {
     }
 
     pub const ExecutionClaim = opaque {
-        /// Consumes the claim, including when the budget leaves a continuation.
+        /// Advances retirement by at most `budget` steps, and consumes the
+        /// claim, even when work remains after the budget runs out. Returns
+        /// true if the queue is empty afterward.
         pub fn advance(self: *ExecutionClaim, budget: usize) bool {
             const domain: *ReleaseDomain = @ptrCast(@alignCast(self));
             std.debug.assert(budget != 0);
@@ -1970,10 +2063,12 @@ pub const ReleaseDomain = struct {
         return @ptrCast(self);
     }
 
-    /// Ordinary evaluation yields to reclamation at this backlog. This is an
-    /// admission watermark, not a live-heap byte limit: already-running slices
-    /// and retirement descendants may add their bounded work after it trips.
-    /// Cancellation and terminal work must remain eligible under pressure.
+    /// The backlog at which ordinary evaluation yields to reclamation. It is
+    /// a threshold for admitting new work, not a limit on live heap bytes:
+    /// steps that are already running, and descendants of objects being
+    /// retired, may add their bounded work after the threshold is reached.
+    /// Cancellation and terminal work must still be allowed to run while
+    /// the threshold is exceeded.
     const backlog_watermark = 256;
 
     pub fn evaluationBackpressured(self: *ReleaseDomain) bool {
@@ -1985,17 +2080,20 @@ pub const ReleaseDomain = struct {
         if (previous == backlog_watermark) self.notifyWork(.backpressure_relieved);
     }
 
-    /// Returns true when the queue is empty after at most `budget` object-edge
-    /// transitions. Multiple workers may help, but payload destruction is
-    /// serialized so every intrusive node has one active owner.
+    /// Advances retirement by at most `budget` steps, where each step
+    /// releases one child of an object. Returns true if the queue is empty
+    /// afterward. Several workers may call this function, but they destroy
+    /// payloads one at a time, so that every intrusive node has one active
+    /// owner. A caller waits while another caller holds the claim.
     pub fn advance(self: *ReleaseDomain, budget: usize) bool {
         std.debug.assert(budget != 0);
         std.Io.Threaded.mutexLockUncancelable(&self.queue_mutex);
         while (self.execution == .claimed)
             self.claim_released.waitUncancelable(std.Io.Threaded.global_single_threaded.io(), &self.queue_mutex);
-        // Nothing is queued, so there is no turn to take: every enqueue moves
-        // `.empty` to `.available` under this mutex. Polling an idle domain
-        // then costs one lock instead of a claim, a second lock, and a wake.
+        // Nothing is queued, so there is nothing to claim. Every enqueue
+        // changes `.empty` to `.available` under this mutex. Therefore a
+        // check of an idle domain costs one lock, instead of a claim, a
+        // second lock, and a wake.
         if (self.execution == .empty) {
             std.Io.Threaded.mutexUnlock(&self.queue_mutex);
             return true;
@@ -2006,17 +2104,21 @@ pub const ReleaseDomain = struct {
         return owned.advance(budget);
     }
 
-    /// Scheduler-facing nonblocking turn. A second worker never queues behind
-    /// the active retirement owner; it remains available for runnable work.
+    /// Advances retirement without blocking, for the scheduler. Returns null
+    /// if another worker holds the claim and work is pending. A second worker
+    /// never waits for the worker that holds the claim, so it remains
+    /// available for fibers that are ready to run.
     pub fn tryAdvance(self: *ReleaseDomain, budget: usize) ?bool {
         std.debug.assert(budget != 0);
         const owned = self.claim() orelse return if (self.pending_owners.load(.acquire) == 0) true else null;
         return owned.advance(budget);
     }
 
-    /// Every edge transition spends one unit of `budget`. A popped object stays
-    /// with this claim until it is destroyed or the budget runs out, rather
-    /// than being requeued after each edge; the queues alternate per object.
+    /// Advances retirement while the caller holds the claim. Each release of
+    /// one child spends one unit of `budget`. An object taken from the queue
+    /// stays with this claim until it is destroyed or the budget runs out,
+    /// instead of being queued again after each child. The two queues take
+    /// turns, one object at a time.
     fn advanceLocked(self: *ReleaseDomain, budget: usize) bool {
         var remaining = budget;
         while (remaining != 0) {
@@ -2202,8 +2304,8 @@ test "retirement pressure charges active owners and continuations across quanta"
         var first_pressure: ?bool = null;
         const probes = try std.testing.allocator.alloc(Probe, 4096);
         defer std.testing.allocator.free(probes);
-        // Keep owner storage alive through every retirement exit, including
-        // a failed assertion.
+        // The owner's storage must stay alive through every way that
+        // retirement can end, including a failed assertion.
         defer owner.cleanup().drain();
         var admitted: usize = 0;
         while (!domain.evaluationBackpressured() and admitted < probes.len) : (admitted += 1) {
@@ -2220,9 +2322,10 @@ test "retirement pressure charges active owners and continuations across quanta"
     }
 }
 
-/// Host-side ownership of a retirement domain and its blocking-cleanup seal.
-/// The owner is kept outside every scheduler-attached type; workers receive
-/// only `domain()`, while shutdown code may additionally borrow `cleanup()`.
+/// The host-side owner of a release domain and of the capability to drain it
+/// with blocking. No type that the scheduler holds contains the owner.
+/// Workers receive only `domain()`, while shutdown code may also use
+/// `cleanup()`.
 pub const HostOwner = struct {
     cleanup_seal: u8 = 0,
     releases: ReleaseDomain,
@@ -2239,24 +2342,27 @@ pub const HostOwner = struct {
         return @ptrCast(&self.cleanup_seal);
     }
 
-    /// Registers the archive that owns this root's code provenance, and is the
-    /// receipt required to unregister it.
+    /// The receipt for the registration of the archive that owns this host
+    /// owner's code provenance. The receipt is required to unregister the
+    /// archive.
     ///
-    /// A receipt identifies one *issuance* independently of any owner address, so a copied or
-    /// stale one cannot detach the registration that replaced it. It is
-    /// host-side on purpose: workers hold `ReleaseDomain`, which has no
-    /// registration surface at all, and both operations belong to the quiescent
-    /// construction and teardown phases where the host owner is the only thing
-    /// running.
+    /// A receipt identifies one *issuance*, independently of any owner
+    /// address, so a copied or stale receipt cannot detach a later
+    /// registration. The operations are on the host owner deliberately:
+    /// workers hold a `ReleaseDomain`, which has no registration operations
+    /// at all, and both operations run only during construction and
+    /// teardown, when the host owner is the only code running.
     pub const CodeRetirementRegistration = enum(u64) {
         released = 0,
         _,
     };
 
-    /// Attaching is what turns lineage storage from history-proportional into
-    /// live-proportional: without it, every identity ever issued keeps its
-    /// directory slot for the archive's whole life. Null means this root already
-    /// has a code provenance owner and is refused in every build mode.
+    /// Attaches the archive `owner` as this host owner's code provenance
+    /// owner. Attaching makes the archive's storage proportional to the live
+    /// code lists instead of to every list ever created. Without it, every
+    /// identity ever issued would keep its archive entry for the archive's
+    /// whole life. Returns null if this host owner already has a code
+    /// provenance owner, in every build mode.
     pub fn attachCodeRetirement(
         self: *HostOwner,
         owner: anytype,
@@ -2284,10 +2390,10 @@ pub const HostOwner = struct {
         return @fromBackingInt(@intCast(issuance));
     }
 
-    /// Detached before the archive's directory is torn down; headers retiring
-    /// after this point simply keep their slots, which are about to be freed
-    /// wholesale. Consumes the receipt, and does nothing for one that does not
-    /// identify the current issuance.
+    /// Detaches the archive. The archive calls this before it frees its
+    /// entries. Headers retired after this point keep their entries, which
+    /// are about to be freed all at once. Consumes the receipt, and does
+    /// nothing if the receipt does not identify the current issuance.
     pub fn detachCodeRetirement(
         self: *HostOwner,
         registration: *CodeRetirementRegistration,
@@ -2349,9 +2455,9 @@ fn RetirementWakeAdapters(comptime Owner: type) type {
     };
 }
 
-/// A movable ownership capability. The optional payload is the state: an
-/// empty capability has transferred or retired its value and cannot drop it a
-/// second time.
+/// A movable owned value. The optional payload is the state: an empty
+/// `OwnedValue` has already moved or retired its value, so it cannot release
+/// the value a second time.
 pub const OwnedValue = struct {
     domain: *ReleaseDomain,
     item: ?Value,
@@ -2376,37 +2482,45 @@ pub const OwnedValue = struct {
     }
 };
 
-/// Exhaustive destruction policy for scheduler-owned driver objects.
+/// The destruction policy of a driver that the scheduler owns. Every driver
+/// declares exactly one policy, because cancellation must be able to release
+/// any continuation by walking its owned fields, without reconstructing which
+/// phase the continuation had reached.
 ///
-/// Field-owned drivers have no destructor hook: their `Owned` fields are the
-/// complete ownership declaration. Bounded-retirement drivers are enqueued by
-/// the shared adapter. Self-owned drivers are address-stable aggregates whose
-/// teardown must coordinate internal borrows before the allocation is freed.
+/// - `fields`: the driver has no destructor. Its `Owned` fields declare
+///   everything it owns.
+/// - `bounded_retirement`: the shared adapter queues the driver for
+///   retirement in the release domain.
+/// - `self_owned`: the driver must not move after it is constructed. Its
+///   teardown must release the borrowed pointers between its parts before
+///   its allocation is freed.
 pub const DriverOwnership = enum {
     fields,
     bounded_retirement,
     self_owned,
 };
 
-/// Explicit protocol selected by a structured `Owned(T)` payload. Requiring
-/// the type to choose prevents adding a second teardown method from silently
-/// changing cancellation behavior.
+/// The disposal protocol that the payload type of an `Owned(T)` selects. A
+/// type that has both methods must choose one, so that adding a second
+/// teardown method cannot silently change how cancellation disposes of the
+/// type.
 pub const OwnedDisposal = enum {
     retire,
     deinit,
 };
 
-/// Field-level ownership marker for runtime continuations. Unlike
-/// `OwnedValue`, this capability does not carry a reclamation root: the
-/// enclosing owner supplies that root when its fields are derivedly retired.
+/// A field-level ownership marker for the state of continuations. Unlike
+/// `OwnedValue`, this marker does not store a release domain. The enclosing
+/// owner supplies the release domain when it retires its fields.
 pub fn Owned(comptime T: type) type {
     return struct {
         const Self = @This();
         pub const owned_payload = T;
 
-        // A flag beside the payload rather than `?T`: assigning `null` to an
-        // optional of a large `T` lowers to a memset of the whole payload,
-        // and per-element cursors are emptied once per element.
+        // The marker uses a flag next to the payload instead of `?T`,
+        // because assigning `null` to an optional of a large `T` compiles to
+        // a memset of the whole payload, and cursors that work per element
+        // are emptied once per element.
         // SAFETY: `item` is read only while `present` is set.
         item: T,
         present: bool,
@@ -2543,12 +2657,13 @@ fn isOwnedMarker(comptime T: type) bool {
     };
 }
 
-/// Retire every explicitly owned field. Each payload's disposal must be
-/// self-contained: it may inspect its own state, but it must never dereference
-/// a sibling field of the enclosing owner. Declaration order therefore has no
-/// lifetime meaning; the reverse walk below is only a deterministic cleanup
-/// order. Bare fields are observational state, and ownership is never inferred
-/// from a field name or from a destructor body.
+/// Retires every field that is explicitly marked as owned. The disposal of
+/// each payload must be self-contained: it may read its own state, but it
+/// must never dereference another field of the enclosing owner. Therefore
+/// the order of declaration does not affect lifetimes, and the reverse order
+/// below only makes cleanup deterministic. A field without an `Owned`
+/// marker is not owned. Ownership is never inferred from a field's name or
+/// from a destructor's body.
 fn deinitOwnedFields(
     releases: *ReleaseDomain,
     allocator: std.mem.Allocator,
@@ -2612,11 +2727,12 @@ pub fn validateDriverOwnership(comptime Driver: type) DriverOwnership {
     return ownership;
 }
 
-/// Retire a fully initialized driver's owned fields without freeing the
-/// storage holding them — either because the allocation that would have held
-/// it failed, or because it never had one and lives in the unit's inline slot.
-/// Self-owned drivers are deliberately excluded because their representation
-/// is only valid after address-stable construction.
+/// Retires the owned fields of a fully initialized driver without freeing the
+/// storage that holds them. This happens in two cases: the allocation that
+/// would have held the driver failed, or the driver never had an allocation
+/// and is stored inline in the unit. Self-owned drivers are deliberately
+/// excluded, because their representation is valid only after they are
+/// constructed at their final address.
 pub fn deinitDriverFields(
     releases: *ReleaseDomain,
     allocator: std.mem.Allocator,
@@ -2629,8 +2745,8 @@ pub fn deinitDriverFields(
     }
 }
 
-/// Destroy a scheduler-owned driver through its exhaustive type policy. No
-/// adapter chooses a destructor by method-name convention.
+/// Destroys a driver that the scheduler owns, through the policy that its
+/// type declares. No adapter chooses a destructor from a method's name.
 pub fn destroyDriver(
     releases: *ReleaseDomain,
     allocator: std.mem.Allocator,
@@ -2647,10 +2763,11 @@ pub fn destroyDriver(
     }
 }
 
-/// A list with `inline_capacity` slots of its own, so the common small case
-/// allocates nothing; a list that outgrows them moves to the heap once and
-/// stays there until it is deinitialized. The filler keeps the unused slots
-/// defined. Ownership of the items is the holder's: this is storage only.
+/// A list that stores up to `inline_capacity` items inline, so that the
+/// common small case allocates nothing. A list that grows larger moves to the
+/// heap once, and stays there until it is deinitialized. `filler` keeps the
+/// unused inline positions defined. The holder owns the items, because this
+/// type is only storage.
 pub fn InlineList(comptime T: type, comptime inline_capacity: usize, comptime filler: T) type {
     return struct {
         const Self = @This();
@@ -2700,9 +2817,10 @@ pub fn InlineList(comptime T: type, comptime inline_capacity: usize, comptime fi
     };
 }
 
-/// Exact-capacity, non-relocating ownership for a partially initialized value
-/// sequence. Abandonment retires one heap root; it never loops over the
-/// initialized prefix on the caller's stack.
+/// Owned storage for a sequence of values that is partly initialized. Its
+/// capacity is exact, and its values never move. Abandoning the buffer
+/// retires one heap list. It never loops over the initialized values on the
+/// caller's stack.
 pub const OwnedValueBuffer = union(enum) {
     building: struct {
         domain: *ReleaseDomain,
@@ -2755,8 +2873,9 @@ pub const OwnedValueBuffer = union(enum) {
         self.appendOwned(item);
     }
 
-    /// Replaces one initialized slot, consuming the replacement and retiring
-    /// the buffer's former value through its own reclamation domain.
+    /// Replaces one initialized position. The buffer takes ownership of
+    /// `item`, and releases the former value through the buffer's release
+    /// domain.
     pub fn replaceOwned(self: *OwnedValueBuffer, index: usize, item: Value) void {
         switch (self.*) {
             .building => |*building| {
@@ -2799,10 +2918,12 @@ pub const OwnedValueBuffer = union(enum) {
     }
 };
 
-/// Non-relocating ownership for an unknown number of values. Fixed-size heap
-/// chunks form a backwards generic-spine chain, so abandonment retires one
-/// root and the release domain walks every prior chunk within its normal
-/// budget. Metadata may keep borrowed copies of the values independently.
+/// Owned storage for an unknown number of values, which never move. The
+/// values are stored in fixed-size heap chunks, and each chunk is a generic
+/// spine that refers to the previous chunk. Therefore abandoning the chain
+/// retires one list, and the release domain then walks every earlier chunk
+/// within its normal budget. Other metadata may keep borrowed copies of the
+/// values.
 pub const OwnedValueChain = union(enum) {
     building: struct {
         domain: *ReleaseDomain,
@@ -2819,7 +2940,8 @@ pub const OwnedValueChain = union(enum) {
         } };
     }
 
-    /// Consumes `item` on both success and allocation failure.
+    /// Appends `item`. Takes ownership of `item` on success and on
+    /// allocation failure.
     pub fn appendOwned(self: *OwnedValueChain, item: Value) error{OutOfMemory}!void {
         switch (self.*) {
             .building => |*building| {
@@ -2858,8 +2980,10 @@ pub const OwnedValueChain = union(enum) {
     }
 };
 
-/// A leaf list holds unboxed elements and no references, and one without code
-/// provenance has no retirement hook, so destroying it is a single step.
+/// Whether the object holds no references and needs no retirement hook. A
+/// leaf list holds unboxed elements and no references, and a leaf list
+/// without code provenance has no retirement hook. Therefore destroying such
+/// a list is a single step.
 fn ownsNoReferences(header: *const Header) bool {
     return switch (kind(header)) {
         .leaf_u8, .leaf_i64, .leaf_f64, .leaf_char1, .leaf_char2, .leaf_char4 => objectConst(header).provenance_namespace == .none,

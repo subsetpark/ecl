@@ -1,9 +1,13 @@
-//! A code list rewritten so that the quotation literals its combinators apply
-//! run in place. A fiber flattens a list the first time it runs it at a site
-//! and remembers the result for one publication. The flattened list is what
-//! the machine then runs; this record says where each of its forms came from
-//! and what each of its guards protects, so nothing a program observes
-//! depends on which list ran.
+//! Flattening, which rewrites a code list so that the quotation literals that
+//! its combinators apply run in place. A fiber flattens a list the first time
+//! it runs the list at an execution site, and it caches the result for one
+//! publication. The machine then runs the flattened list. The `Flattened`
+//! record states where each of the flattened list's forms came from and what
+//! each of its guards protects, so failures, call sites, and traces do not
+//! depend on which list ran. The one difference that a program can detect is
+//! that a flattened cleave, spread, `above`, or `below` fails with `domain`
+//! when a publication occurs between its quotations
+//! (`Fiber.recheckFlattened`), as a cleave that runs by its summaries does.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -18,88 +22,95 @@ const Header = value.ListHandle;
 const Fiber = machine.Fiber;
 const place = stack_summary.place;
 
-/// Where one form of a flattened list was written: the quotation and its
-/// position there. A form the rewrite inserted has the position of the word
-/// whose phrase it belongs to.
+/// Where one form of a flattened list was written: the quotation and the
+/// form's position in it. A form that the rewrite inserted has the position of
+/// the word whose phrase it belongs to.
 pub const Origin = struct {
     code: *Header,
     index: u32,
-    /// Some list of the word this form runs in has forms after it: the
-    /// form's own, or one whose combinator applied the quotation it is in,
-    /// out to the body of the innermost inlined word, or to the whole list
-    /// when there is none. When none does, the evaluations that would have
-    /// run those lists are exhausted here.
+    /// Whether some list of the word that this form runs in has forms after
+    /// this form. The lists considered are the form's own list and each list
+    /// whose combinator applied the quotation that contains the form, out to
+    /// the body of the innermost inlined word, or out to the whole list when
+    /// no word is inlined. When this is false, the evaluations that would
+    /// have run those lists have no forms left at this point.
     continues: bool,
-    /// The innermost inlined word this form runs in, by its place in the
-    /// record's chain, or `no_word`.
+    /// The innermost inlined word that this form runs in, as an index into
+    /// the record's chain, or `no_word`.
     word: u16 = no_word,
 };
 
 pub const no_word: u16 = std.math.maxInt(u16);
 
-/// A source word whose body the rewrite put in place of a call to it: what
-/// its activation would have said, had the call been made.
+/// A source word whose body the rewrite put in place of a call to it. The
+/// record holds the trace information that the word's activation would have
+/// recorded if the call had been made.
 pub const Inlined = struct {
     word: intern.TraceWord,
     attribution: env.Attribution,
-    /// Where the word was called, as written.
+    /// The code list, as written, that holds the call.
     code: *Header,
     index: u32,
-    /// The inlined word the call is in, or `no_word`.
+    /// The inlined word that the call is in, or `no_word`.
     outer: u16,
     /// Whether the lists of that outer word, or of the whole list, have
     /// forms after the call.
     call_continues: bool,
 };
 
-/// What the guard at the start of a flattened phrase protects, and what to
-/// run in the phrase's place when it does not hold.
+/// The conditions that the guard at the start of a flattened phrase checks,
+/// and what to run in the phrase's place when they do not hold.
 pub const Guard = struct {
-    /// Values the expansion takes for itself, which must be in reach.
+    /// The number of values that the expansion takes from the stack, which
+    /// must be above the floor.
     needed: u16,
-    /// The phrase is an application or a call in tail position, which the
-    /// original would have given the evaluation's tail authority.
+    /// Whether the phrase is an application or a call in tail position, to
+    /// which the original list would have given the evaluation's tail
+    /// authority.
     tail: bool,
-    /// The forms of the expansion, which follow the guard.
+    /// The number of forms in the expansion, which follow the guard.
     skip: u32,
-    /// The forms that push the phrase's operands, as written, in the
-    /// record's `operands`.
+    /// The start, in the record's `operands`, of the forms that push the
+    /// phrase's operands as written.
     operands_start: u32,
     operands_len: u32,
     /// The word's occurrence, as written.
     word: value.Symbol,
 };
 
-/// One flattened list. It lives for as long as the fiber's table holds it or
-/// anything else holds its code: an evaluation running the list holds the
-/// code, so the record outlives every evaluation that could ask about it.
+/// One flattened list. The record lives for as long as the fiber's table
+/// holds it, or for as long as anything else holds its code. An evaluation
+/// that runs the list holds the code, so the record outlives every evaluation
+/// that could look it up.
 pub const Flattened = struct {
-    /// The list the machine runs. Held.
+    /// The list that the machine runs. The record holds a reference to it.
     code: *Header,
-    /// The list as written, which every origin's quotation is part of. Held.
+    /// The list as written, which contains every origin's quotation. The
+    /// record holds a reference to it.
     original: *Header,
-    /// What an evaluation of the original would have held.
+    /// The owner that an evaluation of the original list would have held.
     owner: env.Owner = .static,
-    /// One per form of `code`.
+    /// The origins, one per form of `code`.
     origins: []Origin,
     guards: []Guard,
-    /// The operand forms the guards run, borrowed from the lists this record
-    /// holds.
+    /// The operand forms that the guards run, borrowed from the lists that
+    /// this record holds.
     operands: []value.Value,
     /// The source words inlined into the list.
     chain: []Inlined,
-    /// The bodies of those words. Held.
+    /// The bodies of those words. The record holds a reference to each.
     bodies: []*Header,
-    /// The publication it was built in.
+    /// The publication that the record was built in.
     publication: u64,
-    /// The root the original ran in when it was flattened.
-    scope: env.ScopeId,
-    /// The lowest height of the fiber's evaluations at which one began
-    /// running this list: the evaluation and everything it leads to, the
-    /// frames it suspends beneath and the call sites recorded from it, stand
-    /// at that height or above.
+    /// The root that the original list ran in when it was flattened.
+    root: env.RootId,
+    /// The lowest frame height at which one of the fiber's evaluations began
+    /// running this list. That evaluation and everything it leads to,
+    /// including the frames it suspends beneath and the call sites recorded
+    /// from it, are at that height or above.
     lowest: usize = std.math.maxInt(usize),
-    /// The next record waiting for the fiber to come back beneath it.
+    /// The next record on the waiting chain, which waits for the fiber's
+    /// height to fall beneath that record's `lowest`.
     retired: ?*Flattened = null,
 
     fn destroy(self: *Flattened, allocator: std.mem.Allocator, releases: *heap.ReleaseDomain) void {
@@ -115,58 +126,75 @@ pub const Flattened = struct {
         allocator.destroy(self);
     }
 
-    /// Keeps what an evaluation of the original holds, the first time one is
-    /// asked for: a word's body keeps its definition.
+    /// Retains the owner that an evaluation of the original list holds, the
+    /// first time a non-static owner is passed. For example, a word's body
+    /// retains its definition.
     pub fn hold(self: *Flattened, owner: env.Owner) void {
         if (self.owner != .static or owner == .static) return;
         owner.retain();
         self.owner = owner;
     }
 
-    /// Notes an evaluation beginning to run this list at `height`.
+    /// Records that an evaluation begins to run this list at `height`.
     pub fn enter(self: *Flattened, height: usize) void {
         self.lowest = @min(self.lowest, height);
     }
 };
 
-/// What a fiber has made of the code lists it ran, all in one publication.
+/// The fiber's cache of flattened lists for the code lists it ran, all made
+/// in one publication.
 ///
-/// One entry per place and a fixed number of places. Within a publication a
-/// place keeps the first list that took it: a second list that lands there
-/// runs as written. So records leave the table only when the publication
-/// moves. One that may still be running then waits on a chain until the
-/// fiber's evaluations have come back beneath the lowest height it was
-/// entered at, when nothing can still refer to it. That is a fact about the
-/// fiber's own stack, so when a record is retired does not depend on when
-/// anything else lets go. The chain is bounded too: while it is full the
-/// table takes no new publication, and lists run as written. So the fiber
-/// holds a constant number of records however long it runs at one height,
-/// and every operation here, releasing them all included, is bounded by
-/// that constant.
+/// What the cache holds: a table with a fixed number of buckets and one record
+/// per bucket, and a chain of records that wait to be destroyed.
+///
+/// Who writes and reads it: only the owning fiber.
+///
+/// Why the number of records is bounded:
+///
+/// 1. Within a publication, a bucket keeps the first list that took it. A
+///    second list whose probe finds no free bucket runs as written. Therefore
+///    records leave the table only when the publication changes.
+/// 2. When the publication changes, a record that may still be running moves
+///    to the waiting chain. It waits there until the fiber's evaluations
+///    have returned beneath the lowest height at which the record was
+///    entered, because after that nothing can still refer to it. That
+///    condition depends only on the fiber's own frame stack, so the time at
+///    which a record is destroyed does not depend on when other code
+///    releases anything.
+/// 3. The chain is bounded too. While moving to a new publication would
+///    overfill the chain, the table does not move to the new publication,
+///    and lists run as written.
+///
+/// As a result, the fiber holds a constant number of records however long
+/// it runs at one height, and every operation here, including releasing all
+/// of the records, is bounded by that constant.
 pub const Cache = struct {
     const capacity = 128;
-    /// The most records that may wait at once.
+    /// The largest number of records that may wait at once.
     const max_waiting = 128;
 
-    /// The records by the list each was made from, as written, which the
-    /// record holds: so the address stays that list's.
+    /// The records, keyed by the list as written that each was made from.
+    /// Each record holds a reference to that list, so the address cannot be
+    /// reused by another list.
     entries: []?*Flattened = &.{},
-    /// The publication every present entry was made in.
+    /// The publication that every present entry was made in.
     publication: u64 = 0,
-    /// Records by the flattened code they own, one per place: an evaluation
-    /// asks at each guard, so the answer must not cost a search. A record
-    /// that lost its place to another is found by the search and takes the
-    /// place back.
+    /// The records, keyed by the flattened code that each owns, with one
+    /// record per bucket. An evaluation looks up the record at each guard, so
+    /// the lookup must not require a search. A record that lost its bucket to
+    /// another record is found by `search`, which puts it back in the bucket.
     by_code: [capacity]?*Flattened = @splat(null),
-    /// The record last asked for: one evaluation's guards ask for the same
-    /// one, so most asks end here.
+    /// The record that was looked up last. One evaluation's guards look up
+    /// the same record, so most lookups end here.
     last: ?*Flattened = null,
     waiting: ?*Flattened = null,
     waiting_count: usize = 0,
-    /// Lists found to have nothing to flatten in `plain_publication`, by
-    /// address alone and not held. An address that has passed to another
-    /// list answers for it too, and so may a list at another site; either
-    /// way a list runs as written, which is always right.
+    /// Lists found to have nothing to flatten in `plain_publication`, keyed
+    /// by address alone. The table does not hold references to them. If an
+    /// address is reused by another list, the entry applies to that list
+    /// too, and an entry may also apply to the same list at another execution
+    /// site. In either case the list runs as written, which is always
+    /// correct.
     plain: []?*const Header = &.{},
     plain_publication: u64 = 0,
 
@@ -177,7 +205,7 @@ pub const Cache = struct {
         return self.plain_publication == publication and self.plain.len != 0 and self.plain[place(code, plain_capacity)] == code;
     }
 
-    /// Notes that `code` has nothing to flatten in `publication`.
+    /// Records that `code` has nothing to flatten in `publication`.
     pub fn notePlain(self: *Cache, allocator: std.mem.Allocator, code: *const Header, publication: u64) error{OutOfMemory}!void {
         try stack_summary.ensurePlaces(?*const Header, allocator, &self.plain, plain_capacity, null);
         if (self.plain_publication != publication) {
@@ -187,11 +215,11 @@ pub const Cache = struct {
         self.plain[place(code, plain_capacity)] = code;
     }
 
-    /// The place the record made from `code` holds in the table, or the
-    /// first empty one on its probe: null only when the table is full of
-    /// other lists. Where a list lands depends on its address, so a collision
-    /// moves it along rather than refusing it, and what the table admits
-    /// depends on the count of lists alone.
+    /// Returns the bucket that holds the record made from `code`, or the first
+    /// empty bucket on its probe sequence. Returns null only when the table is
+    /// full of other lists. The starting bucket depends on the list's address,
+    /// so a collision moves the list along rather than refusing it, and
+    /// whether the table accepts a list depends only on the number of lists.
     fn entryFor(entries: []?*Flattened, code: *const Header) ?*?*Flattened {
         var index = place(code, capacity);
         for (0..capacity) |_| {
@@ -203,17 +231,19 @@ pub const Cache = struct {
         return null;
     }
 
-    /// What the fiber made of `code` at `site` in `publication`: null when
-    /// it has not looked, or made nothing of it there.
+    /// Returns the record that the fiber made from `code` at `site` in
+    /// `publication`. Returns null when the fiber has not examined the list,
+    /// or made no record from it at that site.
     pub inline fn find(self: *const Cache, code: *const Header, site: machine.ExecutionSite, publication: u64) ?*Flattened {
         if (self.publication != publication or self.entries.len == 0) return null;
         const flattened = (entryFor(self.entries, code) orelse return null).* orelse return null;
-        if (flattened.scope != site) return null;
+        if (flattened.root != site) return null;
         return flattened;
     }
 
-    /// The record that owns the flattened list `code`, if it is one. The
-    /// search is over the table's places and the waiting chain, both bounded.
+    /// Returns the record that owns the flattened list `code`, or null when
+    /// `code` is not a flattened list. The search covers the table's buckets
+    /// and the waiting chain, which are both bounded.
     pub inline fn record(self: *Cache, code: *const Header) ?*Flattened {
         if (self.last) |flattened| if (flattened.code == code) return flattened;
         const found = self.search(code);
@@ -222,22 +252,22 @@ pub const Cache = struct {
     }
 
     fn search(self: *Cache, code: *const Header) ?*Flattened {
-        const slot = &self.by_code[place(code, capacity)];
-        if (slot.*) |flattened| if (flattened.code == code) return flattened;
+        const bucket = &self.by_code[place(code, capacity)];
+        if (bucket.*) |flattened| if (flattened.code == code) return flattened;
         for (self.entries) |entry| if (entry) |flattened| if (flattened.code == code) {
-            slot.* = flattened;
+            bucket.* = flattened;
             return flattened;
         };
         var waiting = self.waiting;
         while (waiting) |flattened| : (waiting = flattened.retired) if (flattened.code == code) {
-            slot.* = flattened;
+            bucket.* = flattened;
             return flattened;
         };
         return null;
     }
 
-    /// `record` for a caller that may not write: it reads the same places and
-    /// remembers nothing.
+    /// Performs the same lookup as `record` for a caller that may not write.
+    /// This function reads the same buckets and updates nothing.
     pub fn recordOf(self: *const Cache, code: *const Header) ?*const Flattened {
         if (self.by_code[place(code, capacity)]) |flattened| if (flattened.code == code) return flattened;
         for (self.entries) |entry| if (entry) |flattened| if (flattened.code == code) return flattened;
@@ -246,10 +276,10 @@ pub const Cache = struct {
         return null;
     }
 
-    /// Whether the table can take a record for `code` in `publication`, with
-    /// the fiber's evaluations at `height`. It cannot when another list has
-    /// the place, or when moving to a new publication would set more records
-    /// waiting than the chain may hold.
+    /// Whether the table can accept a record for `code` in `publication`,
+    /// with the fiber's evaluations at `height`. The table cannot accept it
+    /// when the probe finds no free bucket, or when moving to a new publication
+    /// would put more records on the waiting chain than it may hold.
     pub fn admits(
         self: *Cache,
         allocator: std.mem.Allocator,
@@ -274,8 +304,8 @@ pub const Cache = struct {
         return entry.* == null;
     }
 
-    /// Records `made`, which the table then owns. The caller has asked
-    /// `admits` for the list it was made from, in its publication.
+    /// Stores `made`, which the table then owns. The caller must have called
+    /// `admits` for the list that `made` was made from, in its publication.
     pub fn remember(self: *Cache, made: *Flattened) void {
         std.debug.assert(self.publication == made.publication);
         const entry = entryFor(self.entries, made.original).?;
@@ -284,7 +314,7 @@ pub const Cache = struct {
         entry.* = made;
     }
 
-    /// Empties a place, putting its record on the waiting chain.
+    /// Empties a bucket and puts its record on the waiting chain.
     fn vacate(self: *Cache, entry: *?*Flattened) void {
         const flattened = entry.* orelse return;
         flattened.retired = self.waiting;
@@ -293,8 +323,8 @@ pub const Cache = struct {
         entry.* = null;
     }
 
-    /// Retires every waiting record the fiber, now at `height`, has come
-    /// back beneath. The chain is bounded, so the walk is.
+    /// Destroys every waiting record whose `lowest` is above `height`, the
+    /// fiber's current height. The chain is bounded, so the walk is bounded.
     pub fn sweep(self: *Cache, allocator: std.mem.Allocator, releases: *heap.ReleaseDomain, height: usize) void {
         var link = &self.waiting;
         while (link.*) |flattened| {
@@ -304,16 +334,16 @@ pub const Cache = struct {
             }
             link.* = flattened.retired;
             self.waiting_count -= 1;
-            const slot = &self.by_code[place(flattened.code, capacity)];
-            if (slot.* == flattened) slot.* = null;
+            const bucket = &self.by_code[place(flattened.code, capacity)];
+            if (bucket.* == flattened) bucket.* = null;
             if (self.last == flattened) self.last = null;
             flattened.destroy(allocator, releases);
         }
     }
 
-    /// Releases everything. The fiber's evaluations are gone by now, so no
-    /// record is still running. The table holds at most `capacity` records
-    /// and the chain at most `max_waiting`.
+    /// Releases everything. The fiber's evaluations have ended by the time
+    /// this is called, so no record is still running. The table holds at
+    /// most `capacity` records, and the chain holds at most `max_waiting`.
     pub fn deinit(self: *Cache, allocator: std.mem.Allocator, releases: *heap.ReleaseDomain) void {
         for (self.entries) |*entry| self.vacate(entry);
         while (self.waiting) |flattened| {
@@ -326,27 +356,30 @@ pub const Cache = struct {
     }
 };
 
-/// A list longer than this runs as written, so looking at a list is bounded
-/// by a constant rather than by the program.
+/// The longest list that is flattened. A longer list runs as written, so
+/// examining a list is bounded by a constant rather than by the size of the
+/// program.
 const max_forms = stack_summary.read_bounds.max_forms;
-/// The most forms a flattened list holds.
+/// The largest number of forms that a flattened list holds.
 const max_flat = 512;
-/// The most phrases one list has flattened in it.
+/// The largest number of phrases that are flattened in one list.
 const max_guards = 64;
-/// How far a rewrite descends through quotation literals.
+/// The greatest depth to which a rewrite descends through quotation
+/// literals.
 const max_depth = 8;
-/// Forms one rewrite may visit across the quotations it descends into.
+/// The number of forms that one rewrite may visit across the quotations
+/// it descends into.
 const max_visited = stack_summary.read_bounds.max_visited;
 
-/// The flattened form of `code` run at `site`, or null when it runs as
-/// written: nothing in it is a combinator applied to quotation literals, it
-/// is past a bound, or core is still being built. The answer is remembered
-/// either way.
+/// Returns the flattened form of `code` run at `site`, or null when the
+/// list runs as written. A list runs as written when nothing in it is a
+/// combinator applied to quotation literals, when it exceeds a bound, or
+/// when core is still being built. The result is cached in either case.
 pub inline fn of(fiber: *Fiber, site: machine.ExecutionSite, code: *Header) error{OutOfMemory}!?*Flattened {
     const length = code.length();
     if (length < 2 or length > max_forms) return null;
-    // A list built as the program runs is a new list each time, which the
-    // table could only look at and forget.
+    // A list built while the program runs is a new list each time, so
+    // caching it would be useless.
     if (!heap.readFromSource(code)) return null;
     const publication = fiber.currentPublication();
     if (fiber.flattened.isPlain(code, publication)) return null;
@@ -354,13 +387,14 @@ pub inline fn of(fiber: *Fiber, site: machine.ExecutionSite, code: *Header) erro
     return make(fiber, site, code, publication);
 }
 
-/// Looks at a list the table has no answer for, and records the answer.
+/// Examines a list that the cache has no result for, and caches the
+/// result.
 noinline fn make(fiber: *Fiber, site: machine.ExecutionSite, code: *Header, publication: u64) error{OutOfMemory}!?*Flattened {
-    // Core's directory changes without a publication while it is built, and
-    // a publication is all that outdates a flattened list.
+    // Core's directory changes without a publication while core is being
+    // built, and only a publication makes a flattened list out of date.
     if (fiber.inherited.phase == .bootstrap) return null;
-    // A list the table has no room for runs as written, and is not looked
-    // at again in this publication.
+    // A list that the table has no room for runs as written, and it is
+    // not examined again in this publication.
     if (!try fiber.flattened.admits(fiber.allocator, fiber.releases, code, publication, fiber.height())) {
         try fiber.flattened.notePlain(fiber.allocator, code, publication);
         return null;
@@ -368,15 +402,16 @@ noinline fn make(fiber: *Fiber, site: machine.ExecutionSite, code: *Header, publ
     var rewrite: Rewrite = .{ .fiber = fiber };
     defer rewrite.deinit();
     const whole = try rewrite.body(code, &.{}, site, 0, .{ .continues = false, .tail = true, .word = no_word });
-    // Words resolved under different publications say nothing together, and
-    // the table has moved on from the publication it admitted this list in.
+    // Results for words resolved under different publications cannot be
+    // combined, and the table has moved on from the publication in which it
+    // accepted this list.
     if (fiber.currentPublication() != publication) return null;
     if (!whole or rewrite.guard_count == 0) {
         try fiber.flattened.notePlain(fiber.allocator, code, publication);
         return null;
     }
     const flattened = try rewrite.finish(code, site, publication);
-    // Resolving words may have taken the table to another publication.
+    // Resolving words may have moved the table to another publication.
     if (!try fiber.flattened.admits(fiber.allocator, fiber.releases, code, publication, fiber.height())) {
         flattened.destroy(fiber.allocator, fiber.releases);
         return null;
@@ -385,16 +420,17 @@ noinline fn make(fiber: *Fiber, site: machine.ExecutionSite, code: *Header, publ
     return flattened;
 }
 
-/// What a quotation a phrase applies consumes and leaves: its remembered
-/// summary, or a read under a rewrite's own bounds when there is none, which
-/// a quotation longer than a summary is kept for needs.
+/// Returns what a quotation that a phrase applies consumes and leaves. The
+/// result is the quotation's cached summary when there is one. Otherwise the
+/// quotation is read under the rewrite's own bounds, which a quotation
+/// longer than `stack_summary.of` accepts needs.
 fn counted(fiber: *Fiber, quotation: *Header) error{OutOfMemory}!?stack_summary.Summary {
     if (try stack_summary.of(fiber, quotation)) |summary| return summary;
     return stack_summary.read(fiber, quotation);
 }
 
-/// One rewrite in progress: the forms of the flattened list so far, where
-/// each came from, and the tables of the phrases flattened into it.
+/// One rewrite in progress: the forms of the flattened list so far, the
+/// origin of each form, and the tables of the phrases flattened into it.
 const Rewrite = struct {
     fiber: *Fiber,
     // SAFETY: only the first `count` entries are read.
@@ -410,14 +446,15 @@ const Rewrite = struct {
     operand_count: usize = 0,
     // SAFETY: only the first `chain_count` entries of each are read.
     chain: [max_inlined]Inlined = undefined,
-    /// The bodies of the inlined words, each held from the moment it is
-    /// entered: the fiber's resolution of the word is all that otherwise
-    /// keeps it, and resolving the body's own words may let that go.
+    /// The bodies of the inlined words. The rewrite holds a reference to
+    /// each body from the moment it is entered, because otherwise only the
+    /// fiber's resolution of the word keeps the body alive, and resolving
+    /// the body's own words may release that resolution.
     // SAFETY: as `chain`.
     bodies: [max_inlined]*Header = undefined,
     chain_count: usize = 0,
-    /// The bodies being inlined now, outermost first: a word that reaches
-    /// itself is called, not inlined again.
+    /// The bodies being inlined now, outermost first. A word that reaches
+    /// itself is called rather than inlined again.
     // SAFETY: only the first `inlining_count` entries are read.
     inlining: [max_depth + 1]*Header = undefined,
     inlining_count: usize = 0,
@@ -426,7 +463,7 @@ const Rewrite = struct {
     const Value = value.Value;
     const max_operands = 128;
     const max_inlined = 16;
-    /// Pushing forms one phrase can be waiting on.
+    /// The largest number of pushing forms that can wait for one phrase.
     const max_pending = 16;
 
     const Mark = struct { count: usize, guard_count: usize, operand_count: usize, chain_count: usize };
@@ -443,14 +480,14 @@ const Rewrite = struct {
         self.chain_count = to.chain_count;
     }
 
-    /// Lets go of the inlined bodies a rewrite still holds: all of them,
-    /// unless `finish` handed them to a record.
+    /// Releases the inlined bodies that the rewrite still holds. That is all
+    /// of them, unless `finish` passed them to a record.
     fn deinit(self: *Rewrite) void {
         for (self.bodies[0..self.chain_count]) |held| self.fiber.releases.releaseHeader(held);
         self.chain_count = 0;
     }
 
-    /// Appends one form. False when the flattened list is full.
+    /// Appends one form. Returns false when the flattened list is full.
     fn emit(self: *Rewrite, form: Value, origin: Origin) bool {
         if (self.count == max_flat) return false;
         self.forms[self.count] = form;
@@ -459,22 +496,22 @@ const Rewrite = struct {
         return true;
     }
 
-    /// Appends a lowered operation the rewrite inserts for the phrase whose
-    /// word stands at `at`.
+    /// Appends a lowered operation that the rewrite inserts for the phrase
+    /// whose word is at `at`.
     fn operation(self: *Rewrite, name: u32, operand: u32, at: Origin) bool {
-        return self.emit(.{ .symbol = .{ .name = name, .slot = env.localOperandSlot(operand) } }, at);
+        return self.emit(.{ .symbol = .{ .name = name, .link = env.localOperandLink(operand) } }, at);
     }
 
-    /// What a list being appended stands in.
+    /// The context of a list that is being appended.
     const Within = struct {
-        /// A list of the same word, which it was applied from, has forms
-        /// after the application.
+        /// Whether a list of the same word, from which this list was applied,
+        /// has forms after the application.
         continues: bool,
-        /// Its last form is in tail position of the whole list, through
-        /// applications and calls only: a tail application there is owed
-        /// the evaluation's tail authority.
+        /// Whether the list's last form is in tail position of the whole
+        /// list, through applications and calls only. A tail application at
+        /// that position must receive the evaluation's tail authority.
         tail: bool,
-        /// The innermost inlined word it runs in.
+        /// The innermost inlined word that the list runs in.
         word: u16,
 
         fn origin(self: Within, code: *Header, index: usize, length: usize) Origin {
@@ -482,8 +519,8 @@ const Rewrite = struct {
         }
     };
 
-    /// A form that pushes a quotation literal, not yet appended: the next
-    /// word may apply it.
+    /// A form that pushes a quotation literal and is not yet appended,
+    /// because the next word may apply it.
     const Item = struct { form: Value, origin: Origin, literal: *Header };
 
     const Pending = struct {
@@ -492,9 +529,9 @@ const Rewrite = struct {
         count: usize = 0,
     };
 
-    /// The locals a list has bound, as far as they are known to be
-    /// quotation literals. Stored as the runtime stores them, the top value
-    /// first, so a read counts back from the end.
+    /// The locals that a list has bound, where they are known to be
+    /// quotation literals. The locals are stored the way the runtime stores
+    /// them, with the top value first, so a read counts back from the end.
     const Locals = struct {
         const capacity = 16;
         held: [capacity]?*Header = @splat(null),
@@ -502,16 +539,16 @@ const Rewrite = struct {
 
         fn bind(self: *Locals, count: usize, top: []const ?*Header) void {
             for (0..count) |taken| {
-                const slot = self.bound + taken;
-                if (slot < capacity) self.held[slot] = if (taken < top.len) top[top.len - 1 - taken] else null;
+                const position = self.bound + taken;
+                if (position < capacity) self.held[position] = if (taken < top.len) top[top.len - 1 - taken] else null;
             }
             self.bound += count;
         }
 
         fn read(self: *const Locals, index: usize) ?*Header {
             if (index >= self.bound) return null;
-            const slot = self.bound - 1 - index;
-            return if (slot < capacity) self.held[slot] else null;
+            const position = self.bound - 1 - index;
+            return if (position < capacity) self.held[position] else null;
         }
 
         fn drop(self: *Locals, count: usize) void {
@@ -520,17 +557,17 @@ const Rewrite = struct {
 
         /// Forgets what every local holds. A read counts back from the
         /// newest binding, so code that might leave a local of its own bound
-        /// changes which one a read means.
+        /// changes which local a read refers to.
         fn forget(self: *Locals) void {
             self.held = @splat(null);
         }
     };
 
-    /// Appends the forms of `code` as it runs at `site`, each phrase in it
-    /// flattened where it can be. `prefix` holds pushing forms that precede
-    /// it: the arguments of the call a word's body is inlined at. False when
-    /// a bound was reached, which leaves the forms appended so far for the
-    /// caller to discard.
+    /// Appends the forms of `code` as it runs at `site`, and flattens each
+    /// phrase in it where possible. `prefix` holds the pushing forms that
+    /// precede the code, which are the arguments of the call at which a word's
+    /// body is inlined. Returns false when a bound was reached, and the caller
+    /// must then discard the forms appended so far.
     fn body(self: *Rewrite, code: *Header, prefix: []const Item, site: machine.ExecutionSite, depth: usize, within: Within) error{OutOfMemory}!bool {
         const length: usize = @intCast(code.length());
         self.visited += length;
@@ -543,20 +580,20 @@ const Rewrite = struct {
             pending.count += 1;
         }
         var locals: Locals = .{};
-        // The literals just appended, which a binding that follows at once
-        // takes: nothing has run since they were pushed.
+        // The literals just appended. A binding that follows immediately
+        // takes them, because nothing has run since they were pushed.
         var top: [max_pending]?*Header = @splat(null);
         var top_count: usize = 0;
         for (0..length) |index| {
             const form = list.atUnchecked(whole, index);
             const origin = within.origin(code, index, length);
-            // Only a literal that reaches its word directly is expanded:
-            // anything between would have seen it as a value.
+            // Only a literal that reaches its word directly is expanded,
+            // because any form in between would have used it as a value.
             const pushed: ?*Header = switch (form) {
                 .list => |literal| literal,
                 .symbol => |reference| pushed: {
-                    if (env.isQuoted(reference.slot) or reference.name != words.get) break :pushed null;
-                    const operand = env.localOperand(reference.slot) orelse break :pushed null;
+                    if (env.isQuoted(reference.link) or reference.name != words.get) break :pushed null;
+                    const operand = env.localOperand(reference.link) orelse break :pushed null;
                     break :pushed locals.read(operand);
                 },
                 else => null,
@@ -567,7 +604,7 @@ const Rewrite = struct {
                 pending.count += 1;
                 continue;
             }
-            const called = form == .symbol and !env.isQuoted(form.symbol.slot) and env.localOperand(form.symbol.slot) == null;
+            const called = form == .symbol and !env.isQuoted(form.symbol.link) and env.localOperand(form.symbol.link) == null;
             if (called and pending.count != 0) {
                 if (try self.phrase(&pending, form.symbol, origin, site, depth, within, index + 1 == length)) |neutral| {
                     if (!neutral) locals.forget();
@@ -576,7 +613,7 @@ const Rewrite = struct {
                 }
             }
             if (!self.flush(&pending, &top, &top_count)) return false;
-            if (form == .symbol and !env.isQuoted(form.symbol.slot)) if (env.localOperand(form.symbol.slot)) |operand| {
+            if (form == .symbol and !env.isQuoted(form.symbol.link)) if (env.localOperand(form.symbol.link)) |operand| {
                 if (form.symbol.name == words.load) locals.bind(operand, top[0..top_count]);
                 if (form.symbol.name == words.drop) locals.drop(operand);
             };
@@ -588,8 +625,8 @@ const Rewrite = struct {
         return self.flush(&pending, &top, &top_count);
     }
 
-    /// Appends the pending forms as values like any other, and remembers
-    /// which literals they left on top.
+    /// Appends the pending forms as ordinary values, and records which
+    /// literals they left on top.
     fn flush(self: *Rewrite, pending: *Pending, top: *[max_pending]?*Header, top_count: *usize) bool {
         for (pending.items[0..pending.count], 0..) |item, index| {
             if (!self.emit(item.form, item.origin)) return false;
@@ -605,7 +642,7 @@ const Rewrite = struct {
         dip,
         above,
         below,
-        /// This many quotations, each a form of its own.
+        /// The given number of quotations, each a separate form.
         cleave: usize,
         spread: usize,
         /// One literal list of quotations.
@@ -613,11 +650,12 @@ const Rewrite = struct {
         spread_list,
     };
 
-    /// Flattens the phrase of `word`, which stands after the pending forms:
-    /// appends the pending forms it does not apply, then its guard and
-    /// expansion, and empties `pending`. Null when the phrase stays as
-    /// written, with nothing appended and `pending` as it was. Otherwise
-    /// whether the phrase is known to leave no local bound.
+    /// Flattens the phrase of `word`, which follows the pending forms. The
+    /// function appends the pending forms that the word does not apply, then
+    /// the guard and the expansion, and then empties `pending`. Returns null
+    /// when the phrase stays as written, in which case nothing is appended and
+    /// `pending` is unchanged. Otherwise returns whether the phrase is known to
+    /// leave no local bound.
     fn phrase(
         self: *Rewrite,
         pending: *Pending,
@@ -648,8 +686,8 @@ const Rewrite = struct {
                 } else return null,
             },
         };
-        // The forms that push the phrase's operands: its quotations, or the
-        // one list of them.
+        // The forms that push the phrase's operands: either its quotations,
+        // or the one list that holds them.
         const operand_forms: usize = switch (shape) {
             .apply, .dip, .above, .below, .cleave_list, .spread_list => 1,
             .cleave, .spread => |count| count,
@@ -660,10 +698,10 @@ const Rewrite = struct {
         const applied = pending.items[kept..pending.count];
         const words = self.fiber.environment.localsWords();
         // A quotation with a summary leaves no local bound. `dip` holds its
-        // protected value in a local across its quotation, so it needs that;
-        // a cleave or spread has it of every quotation already.
-        // A measured word needs what its quotation consumes, which a summary
-        // says before the quotation runs.
+        // protected value in a local across its quotation, so `dip` needs that
+        // guarantee. A cleave or a spread already has it for every quotation.
+        // A measured word needs to know what its quotation consumes, and a
+        // summary states that before the quotation runs.
         const applied_summary: ?stack_summary.Summary = switch (shape) {
             .apply, .dip, .above, .below => try counted(self.fiber, applied[0].literal),
             .cleave, .spread, .cleave_list, .spread_list => null,
@@ -673,10 +711,12 @@ const Rewrite = struct {
             .cleave, .spread, .cleave_list, .spread_list => true,
         };
         if (shape != .apply and !neutral) return null;
-        // A quotation applied as a value binds its locals as no word's body,
-        // and one short of values fails as that. Run in place it would be
-        // part of whatever body the list is, so the guard must keep it from
-        // ever being short: by its summary, or not at all.
+        // A quotation applied as a value binds its locals outside any word's
+        // body, and a quotation that is short of values fails as such a
+        // quotation. If it ran in place, it would be part of the body that
+        // the list belongs to. Therefore the guard must ensure that it is never short
+        // of values, using its summary. Without a summary, it is not
+        // flattened.
         const binds = switch (shape) {
             .apply, .dip => bindsLocals(self.fiber, applied[0].literal),
             .above, .below, .cleave, .spread, .cleave_list, .spread_list => false,
@@ -695,8 +735,8 @@ const Rewrite = struct {
                     if (!try self.body(applied[0].literal, &.{}, site, depth + 1, .{ .continues = at.continues, .tail = last, .word = within.word })) break :expanded false;
                     break :apply bound_inputs;
                 },
-                // Bind the protected value, run the quotation beneath where
-                // it stood, and put it back.
+                // Bind the protected value, run the quotation on the values
+                // beneath it, and push the protected value back.
                 .dip => dip: {
                     if (!self.operation(words.load, 1, at)) break :expanded false;
                     if (!try self.body(applied[0].literal, &.{}, site, depth + 1, inside)) break :expanded false;
@@ -704,10 +744,10 @@ const Rewrite = struct {
                     if (!self.operation(words.drop, 1, at)) break :expanded false;
                     break :dip 1 + bound_inputs;
                 },
-                // Bind what the quotation consumes, run it over a copy, and
-                // put the originals back above its results or below them.
-                // The count is the summary's, so the publication is checked
-                // once the quotation has run, as a cleave checks it.
+                // Bind the values that the quotation consumes, run it over a
+                // copy, and push the originals back above or below its results.
+                // The count comes from the summary, so the publication is
+                // checked after the quotation has run, as a cleave checks it.
                 .above, .below => measured: {
                     const consumed = applied_summary.?.consumed;
                     if (consumed != 0 and !self.operation(words.load, consumed, at)) break :expanded false;
@@ -759,7 +799,7 @@ const Rewrite = struct {
             break :expanded true;
         };
         if (!expanded) {
-            // Past a bound: the phrase stays as written.
+            // A bound was reached, so the phrase stays as written.
             self.rewind(start);
             return null;
         }
@@ -767,23 +807,23 @@ const Rewrite = struct {
         return neutral;
     }
 
-    /// Whether a list binds locals itself, as distinct from the quotations
-    /// in it.
+    /// Whether a list binds locals itself, as opposed to the quotations in
+    /// it.
     fn bindsLocals(fiber: *Fiber, code: *Header) bool {
-        // A list too long to look at is taken to bind.
+        // A list that is too long to examine is assumed to bind locals.
         if (code.length() > max_forms) return true;
         const load = fiber.environment.localsWords().load;
         const whole: Value = .{ .list = code };
         for (0..@intCast(code.length())) |index| switch (list.atUnchecked(whole, index)) {
-            .symbol => |reference| if (reference.name == load and !env.isQuoted(reference.slot) and env.localOperand(reference.slot) != null) return true,
+            .symbol => |reference| if (reference.name == load and !env.isQuoted(reference.link) and env.localOperand(reference.link) != null) return true,
             else => {},
         };
         return false;
     }
 
-    /// Appends a guard for the phrase whose word stands at `at`, whose
-    /// operands `applied` pushes. Returns its row, to be filled in once the
-    /// expansion is known, or null past a bound.
+    /// Appends a guard for the phrase whose word is at `at` and whose
+    /// operands `applied` pushes. Returns the guard's row, which the caller
+    /// fills in once the expansion is known, or null when a bound is reached.
     fn guard(self: *Rewrite, at: Origin, applied: []const Item) ?usize {
         if (self.guard_count == max_guards or applied.len > max_operands - self.operand_count) return null;
         const row = self.guard_count;
@@ -806,11 +846,15 @@ const Rewrite = struct {
     }
 
     /// Puts a source word's body in place of a call to it, with the pending
-    /// forms as the arguments it starts on. The call must be one nothing can
-    /// tell from its body run in place: the body runs where the caller does,
-    /// the word is reported as itself, it does not reach itself, and its
-    /// only binding of locals opens it, where the guard can stand for the
-    /// word's own check of its arity.
+    /// forms as the arguments that the body starts on. Running the body in
+    /// place must be indistinguishable from the call, so the call must meet
+    /// four conditions:
+    ///
+    /// 1. The body runs in the same execution site as the caller.
+    /// 2. The word is reported as itself.
+    /// 3. The word does not reach itself.
+    /// 4. The word's only binding of locals is its first form, where the guard
+    ///    can replace the word's own check of its arity.
     fn inline_(
         self: *Rewrite,
         pending: *Pending,
@@ -821,9 +865,10 @@ const Rewrite = struct {
         last: bool,
         source: machine.SummaryTarget.Source,
     ) error{OutOfMemory}!?bool {
-        if (source.home) |home| if (home.scope != site) return null;
+        if (source.root) |root| if (root.id != site) return null;
         if (source.attribution != .own) return null;
-        // A qualified word may have to be loaded where it is called.
+        // A qualified word may have to be loaded at the point where it is
+        // called.
         if (std.mem.indexOfScalar(u8, intern.get(word.name), '.') != null) return null;
         const length: usize = @intCast(source.code.length());
         if (length == 0 or length > max_forms) return null;
@@ -833,8 +878,8 @@ const Rewrite = struct {
         const whole: Value = .{ .list = source.code };
         var opening: usize = 0;
         for (0..length) |index| switch (list.atUnchecked(whole, index)) {
-            .symbol => |reference| if (!env.isQuoted(reference.slot) and reference.name == words.load) {
-                const operand = env.localOperand(reference.slot) orelse continue;
+            .symbol => |reference| if (!env.isQuoted(reference.link) and reference.name == words.load) {
+                const operand = env.localOperand(reference.link) orelse continue;
                 if (index != 0) return null;
                 opening = operand;
             },
@@ -861,8 +906,9 @@ const Rewrite = struct {
             self.inlining_count += 1;
             defer self.inlining_count -= 1;
             if (!try self.body(source.code, arguments, site, depth + 1, .{ .continues = false, .tail = last, .word = @intCast(entered) })) break :expanded false;
-            // The arguments are pushed inside the expansion, so the opening
-            // binding needs beneath the guard only what they do not supply.
+            // The arguments are pushed inside the expansion, so beneath the
+            // guard the opening binding needs only the values that the
+            // arguments do not supply.
             self.guards[row].needed = @intCast(opening -| arguments.len);
             self.guards[row].tail = last;
             self.guards[row].skip = @intCast(self.count - after_guard);
@@ -874,12 +920,12 @@ const Rewrite = struct {
             return null;
         }
         pending.count = 0;
-        // Whether the word leaves a local bound is its summary's to say.
+        // The word's summary decides whether the word leaves a local bound.
         return try stack_summary.wordHasSummary(self.fiber, word);
     }
 
-    /// The quotations of a cleave or spread, with what each consumes and
-    /// leaves by its summary.
+    /// The quotations of a cleave or a spread, with what each one consumes
+    /// and leaves according to its summary.
     const Quotations = struct {
         // SAFETY: only the first `count` of each are read.
         items: [combinators.max_counted]*Header = undefined,
@@ -895,10 +941,11 @@ const Rewrite = struct {
         }
     };
 
-    /// A cleave: bind the most any quotation consumes, then for each
-    /// quotation push its own inputs from the locals, run it where they
-    /// stand, and check the publication. Returns the values bound, or null
-    /// past a bound.
+    /// Appends the expansion of a cleave. The expansion first binds the
+    /// largest number of values that any quotation consumes. Then, for each
+    /// quotation, it pushes the quotation's own inputs from the locals, runs
+    /// the quotation on them, and checks the publication. Returns the number
+    /// of values bound, or null when a bound is reached.
     fn cleave(self: *Rewrite, quotations: *const Quotations, site: machine.ExecutionSite, depth: usize, at: Origin, inside: Within) error{OutOfMemory}!?usize {
         const words = self.fiber.environment.localsWords();
         var bound: u32 = 0;
@@ -917,10 +964,12 @@ const Rewrite = struct {
         return bound;
     }
 
-    /// A spread: the last quotation runs first, on the top of the stack.
-    /// Before each earlier one, the results so far are bound out of its way;
-    /// at the end they are pushed back in the quotations' order. Returns the
-    /// values the quotations consume together, or null past a bound.
+    /// Appends the expansion of a spread. The last quotation runs first, on
+    /// the top of the stack. Before each earlier quotation runs, the results
+    /// so far are bound to locals so they are out of its way. At the end, the
+    /// results are pushed back in the quotations' order. Returns the number of
+    /// values that the quotations consume together, or null when a bound is
+    /// reached.
     fn spread(self: *Rewrite, quotations: *const Quotations, site: machine.ExecutionSite, depth: usize, at: Origin, inside: Within) error{OutOfMemory}!?usize {
         const words = self.fiber.environment.localsWords();
         var needed: usize = 0;
@@ -936,8 +985,8 @@ const Rewrite = struct {
                 stashed += quotations.produced[index];
             }
         }
-        // The stash bound last, the second quotation's results, holds the
-        // lowest indices, deepest value first.
+        // The values bound last, which are the second quotation's results,
+        // have the lowest indices, with the deepest value first.
         for (0..stashed) |local| {
             if (!self.operation(words.get, @intCast(local), at)) return null;
         }
@@ -945,8 +994,8 @@ const Rewrite = struct {
         return needed;
     }
 
-    /// Builds the record: the flattened list, holding every value in it, and
-    /// the tables beside it.
+    /// Builds the record: the flattened list, which holds a reference to every
+    /// value in it, and the tables that describe it.
     fn finish(self: *Rewrite, original: *Header, site: machine.ExecutionSite, publication: u64) error{OutOfMemory}!*Flattened {
         const allocator = self.fiber.allocator;
         const origins = try allocator.dupe(Origin, self.origins[0..self.count]);
@@ -962,12 +1011,12 @@ const Rewrite = struct {
         const record = try allocator.create(Flattened);
         errdefer allocator.destroy(record);
         var builder = try heap.ListBuilder(.generic_spine).initCode(allocator, self.count, self.count, .none);
-        for (self.forms[0..self.count], builder.items()) |form, *slot| {
+        for (self.forms[0..self.count], builder.items()) |form, *target| {
             heap.retainValue(form);
-            slot.* = form;
+            target.* = form;
         }
         heap.incRef(original);
-        // The record takes over the holds on the inlined bodies.
+        // The record takes over the references to the inlined bodies.
         self.chain_count = 0;
         record.* = .{
             .code = builder.finish(),
@@ -978,7 +1027,7 @@ const Rewrite = struct {
             .chain = chain,
             .bodies = bodies,
             .publication = publication,
-            .scope = site,
+            .root = site,
         };
         return record;
     }

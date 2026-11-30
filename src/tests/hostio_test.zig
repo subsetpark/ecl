@@ -2,10 +2,10 @@
 //! it lives behind the `fs` capability and is covered by `filesystem_test`.
 //!
 //! Every case drives a whole Session over source strings only, so the
-//! traceless session heap is the right allocator (see `test_heap.zig`). The
-//! host services these words need — an `std.Io`, an environment snapshot, a
-//! standard-input mode—arrive through `session.RuntimeInputs`. No test-only accessor
-//! bypasses that boundary.
+//! traceless session heap is the right allocator (`test_heap.zig` explains
+//! why). The host services that these words need (an `std.Io`, an environment
+//! snapshot, and a standard-input mode) reach the Session through
+//! `session.RuntimeInputs`. No test-only accessor bypasses that boundary.
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
 const machine = @import("../machine.zig");
@@ -22,8 +22,8 @@ const Case = struct {
     standard_input: machine.StandardInput.Availability = .data,
 };
 
-/// One host-connected session for one case. Sessions are per-case so no
-/// assertion depends on the residue of the previous one.
+/// One host-connected session for one case. Each case has its own session, so
+/// that no assertion depends on state that a previous case left behind.
 fn expectStack(case: Case, expected: []const u8) !void {
     return expectStackWithOutput(case, expected, null);
 }
@@ -32,8 +32,8 @@ fn expectStackWithOutput(case: Case, expected: []const u8, expected_output: ?[]c
     return expectStackWithStreams(case, expected, expected_output, null);
 }
 
-/// Both host writers are captured per case; a null expectation leaves that
-/// stream unasserted.
+/// Both host writers are captured for each case. A null expectation leaves
+/// that stream unchecked.
 fn expectStackWithStreams(
     case: Case,
     expected: []const u8,
@@ -119,7 +119,8 @@ test "hostio: getenv returns the snapshot value and unset is an error" {
         .word = "getenv",
         .data = &.{.{ .name = "name", .expected = .{ .string = "ECL_TEST_ABSENT" } }},
     });
-    // Absence is absence: defaulting is the caller's explicit idiom.
+    // `getenv` raises an error for a missing variable. A caller that wants a
+    // default must supply one explicitly, for example with `result.or-default`.
     try expectStack(.{
         .source = "(\"ECL_TEST_ABSENT\" getenv) @attempt \"fallback\" result.or-default",
         .environ = environ,
@@ -140,11 +141,11 @@ test "hostio: getenv returns the snapshot value and unset is an error" {
 }
 
 test "hostio: stream.in is refused when stdin is the program source" {
-    // The mode gate is a Session capability, so it is observable without a
-    // child process: a session whose stdin is the program source has no
-    // input device. Reading the real stream needs a real pipe, so piped
-    // data, short reads, and stable EOF are proven against the binary in
-    // `test/e2e.zig`.
+    // The standard-input mode is a Session capability, so a test can check it
+    // without a child process: a session whose stdin is the program source has
+    // no input device. Reading the real stream needs a real pipe. Therefore
+    // `test/e2e.zig` tests piped data, short reads, and an EOF that persists
+    // across reads against the binary.
     try expectError(.{ .source = "stream.in", .standard_input = .program_source }, .{
         .name = "stdin is the program source",
         .source = "stream.in",
@@ -169,8 +170,8 @@ test "hostio: the standard devices are one value each" {
 }
 
 test "hostio: stream.out and stream.err write bytes, io.write encodes text" {
-    // Bytes go out as they are, including a NUL and a byte that is not
-    // UTF-8, and a list of byte lists is written as one contiguous run.
+    // Bytes are written unchanged, including a NUL and a byte that is not
+    // UTF-8. A list of byte lists is written as one contiguous run.
     try expectStackWithStreams(
         .{ .source = "stream.out [72 105] stream.write stream.out ([10] [0 255]) stream.write stream.err [69 10] stream.write 1" },
         "1",

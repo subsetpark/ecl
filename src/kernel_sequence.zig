@@ -1,4 +1,4 @@
-//! Sequence, search, and rectangular-shape kernels.
+//! Kernels for sequences, searches, and rectangular shapes.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -16,7 +16,8 @@ const Value = value.Value;
 const Fiber = support.Fiber;
 const MachineError = support.MachineError;
 
-/// The operation family lives in `kernel_support`, beside the others.
+/// The operation family. Like the other families, it is declared in
+/// `kernel_support`.
 const Op = support.SequenceOp;
 
 pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
@@ -107,11 +108,11 @@ fn ofPrimitive(fiber: *Fiber) MachineError!void {
     return indexInto(fiber, &collection, &index);
 }
 
-/// `at` and `of` share one kernel; the caller owns both operands and releases
-/// whichever this does not take.
+/// Implements `at` and `of`, which share one kernel. The caller owns both
+/// operands, and it releases any operand that this function does not take.
 fn indexInto(fiber: *Fiber, collection: *heap.OwnedValue, index: *heap.OwnedValue) MachineError!void {
-    // A typed index vector over a typed source is one gather: the result's
-    // representation is the source's, known before the first read.
+    // A typed index vector over a typed source is one gather. The result's
+    // representation is the source's, so it is known before the first read.
     if (index.borrow() == .list and
         (index.borrow().list.kind() == .leaf_u8 or index.borrow().list.kind() == .leaf_i64))
     {
@@ -132,11 +133,12 @@ fn indexInto(fiber: *Fiber, collection: *heap.OwnedValue, index: *heap.OwnedValu
             });
         }
     }
-    // A scalar index into a list is the cursor's own leaf case, reached in one
-    // step with no state to carry. `IndexCursor` allocates a frame stack and a
-    // driver to run exactly the four lines below, so its checks are reproduced
-    // here in full rather than approximated: same order, same error kinds,
-    // same messages.
+    // A scalar index into a list is the cursor's simplest leaf case: it
+    // completes in one step and has no state to keep. `IndexCursor` would
+    // allocate a frame stack and a driver to run exactly the four lines below.
+    // Its checks are therefore reproduced here in full rather than
+    // approximated, with the same order, the same error kinds, and the same
+    // messages.
     if (collection.borrow() == .list and index.borrow() == .int) {
         if (index.borrow().int < 0) return fiber.fail(.domain, "at index is negative");
         const position = std.math.cast(usize, index.borrow().int) orelse
@@ -145,11 +147,12 @@ fn indexInto(fiber: *Fiber, collection: *heap.OwnedValue, index: *heap.OwnedValu
             return fiber.fail(.domain, "at index is out of bounds");
         return fiber.pushBorrowed(list.atUnchecked(collection.borrow(), position));
     }
-    // A dict has one key to find and nothing to descend into, so it needs the
-    // find cursor and not the index cursor's frame stack -- which is sized by
-    // its widest frame and costs a chunk allocation per lookup to hold one
-    // entry. `dict.FindCursor` allocates nothing for a key without structure,
-    // and falls back to its own worklists for one that has some.
+    // A dictionary has one key to find and nothing to descend into, so it
+    // needs the find cursor and not the index cursor's frame stack. That frame
+    // stack is sized by its widest frame, and it would cost one chunk
+    // allocation per lookup to hold one entry. `dict.FindCursor` allocates
+    // nothing for a key without structure, and it uses its own worklists for a
+    // key that has structure.
     if (collection.borrow() == .dict) {
         const find = dict.FindCursor.initHeader(
             fiber.allocator,
@@ -188,8 +191,10 @@ const IndexDriver = struct {
     }
 };
 
-/// Integer selectors address whole cells, even when the cells have structure.
-/// Materialization retains the ordinary indexing path's narrowing semantics.
+/// The driver that gathers a list through integer selectors. An integer
+/// selector addresses a whole element, even when that element has structure.
+/// Materialization keeps the narrowing semantics of the ordinary indexing
+/// path.
 const FlatGatherDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     source: heap.Owned(Value),
@@ -221,22 +226,24 @@ const FlatGatherDriver = struct {
     }
 };
 
-/// One block's count total and the `or` of its counts.
+/// The total of one block's counts, and the `or` of those counts.
 const BlockSum = struct { sum: usize, bits: i64 };
 
 const byte_lanes = std.simd.suggestVectorLength(u8) orelse 1;
 comptime {
-    // Each 16-bit lane of `byteBlockSum` holds at most a block of maximal
-    // byte counts.
+    // Each 16-bit lane of `byteBlockSum` accumulates at most one block of
+    // byte counts. This check proves that even a block of maximal counts
+    // cannot overflow the lane.
     if (kernel_flat.block_size * std.math.maxInt(u8) > std.math.maxInt(u16))
         @compileError("a block of byte counts can overflow a 16-bit lane");
 }
 
-/// The total and `or` of at most one block of byte counts, which are never
-/// negative or too large, so every block sums. Whole byte vectors are `or`ed
-/// as bytes and summed with a widening add rather than widened to int lanes
-/// first: a comparison's mask is a byte leaf, so this is `where`'s and
-/// `compress`'s common case.
+/// Returns the total and the `or` of at most one block of byte counts. Byte
+/// counts are never negative or too large, so every block can be summed.
+/// Whole byte vectors are `or`ed as bytes and summed with a widening add,
+/// rather than first widened to integer lanes. This matters because a
+/// comparison produces its mask as a byte leaf, so byte counts are the common
+/// case for `where` and `compress`.
 fn byteBlockSum(counts: []const u8) BlockSum {
     std.debug.assert(counts.len <= kernel_flat.block_size);
     var bits: @Vector(byte_lanes, u8) = @splat(0);
@@ -257,14 +264,15 @@ fn byteBlockSum(counts: []const u8) BlockSum {
     return .{ .sum = tail_sum, .bits = tail_bits };
 }
 
-/// `mask where at` as one pass: the elements of the source at the positions
-/// `where` would list, each repeated its count, without the index list. The
-/// phrase admits a byte-leaf mask, or an empty one, over a typed leaf; a
-/// generic source keeps the words, whose gather already handles it. A
-/// nonzero count at a position the source lacks is `at`'s out-of-bounds
-/// fault, as the words would report it; nothing else can fault. Counting
-/// charges one unit per mask position, filling one per position and one per
-/// element written, as `where` charges its fill.
+/// Implements `mask where at` as one pass. The result holds the source's
+/// elements at the positions that `where` would list, each repeated by its
+/// count, and no index list is built. The idiom accepts a byte-leaf mask, or
+/// an empty mask, over a typed leaf. A generic source keeps the separate words,
+/// whose gather already handles it. A nonzero count at a position beyond the
+/// source's end raises `at`'s out-of-bounds fault, as the separate words would.
+/// Nothing else can fault. Counting charges one unit per mask position.
+/// Filling charges one unit per position and one per element written, as
+/// `where` charges its fill.
 pub fn compress(fiber: *Fiber, source: *heap.OwnedValue, mask: *heap.OwnedValue) MachineError!void {
     const source_kind = source.borrow().list.kind();
     const length: usize = if (mask.borrow().list.kind() == .leaf_u8) @intCast(mask.borrow().list.length()) else 0;
@@ -274,7 +282,7 @@ pub fn compress(fiber: *Fiber, source: *heap.OwnedValue, mask: *heap.OwnedValue)
     unreachable;
 }
 
-/// Whether `compress` takes this source and mask: see `compress`.
+/// Whether `compress` accepts this source and mask. See `compress`.
 pub fn compressCandidate(source: Value, mask: Value) bool {
     if (source != .list or mask != .list) return false;
     const typed = for (leaf_kinds) |candidate| {
@@ -283,10 +291,11 @@ pub fn compressCandidate(source: Value, mask: Value) bool {
     return typed and (mask.list.kind() == .leaf_u8 or mask.list.length() == 0);
 }
 
-/// Counts, then fills, like `WhereKernel`, but the fill copies the source's
-/// elements. A mask whose counts are all 0 or 1 fills without a repetition
-/// loop: every position stores its element at the write cursor, which only
-/// a selected position advances, so the store needs no branch.
+/// Returns the kernel for `compress`. Like `WhereKernel`, it counts and then
+/// fills, but its fill copies the source's elements. A mask whose counts are
+/// all 0 or 1 fills without a repetition loop. Every position stores its
+/// element at the write cursor, and only a selected position advances that
+/// cursor, so the store needs no branch.
 fn CompressKernel(comptime kind: value.HeapKind) type {
     const Element = heap.LeafElement(kind);
     return struct {
@@ -298,12 +307,13 @@ fn CompressKernel(comptime kind: value.HeapKind) type {
             index: usize = 0,
             total: usize = 0,
             written: usize = 0,
-            /// No count read so far is above one.
+            /// Whether every count read so far is at most one.
             mask: bool = true,
-            /// The mask's length: the positions each phase reads.
+            /// The mask's length, which is the number of positions that each
+            /// phase reads.
             positions: usize = 0,
             writer: ?heap.LeafWriter(kind) = null,
-            /// No element selected is the empty list `at` returns.
+            /// The empty list that `at` returns when no element is selected.
             empty: ?Value = null,
 
             pub fn retire(self: *Output, releases: *heap.ReleaseDomain) void {
@@ -328,8 +338,9 @@ fn CompressKernel(comptime kind: value.HeapKind) type {
             switch (output.phase) {
                 .count => {
                     const block = all[range.start..range.end];
-                    // Positions the source has only need their sum; beyond
-                    // it, a nonzero count is the gather's fault.
+                    // A position inside the source contributes only its count
+                    // to the sum. A nonzero count beyond the source's end is
+                    // the gather's out-of-bounds fault.
                     const inside = @min(block.len, length -| range.start);
                     var offset: usize = 0;
                     while (offset != inside) {
@@ -350,11 +361,12 @@ fn CompressKernel(comptime kind: value.HeapKind) type {
                     const items = heap.leafElements(kind, source.list);
                     const out = output.writer.?.unpublishedRange(0, output.total);
                     if (output.mask) {
-                        // Every position stores at the write cursor; only a
-                        // selected one advances it. A stretch is no longer
-                        // than the room left, so each of its stores is in
-                        // bounds without a test, and filling ends at the last
-                        // selected position, not at the block.
+                        // Every position stores its element at the write
+                        // cursor, and only a selected position advances the
+                        // cursor. A stretch is no longer than the room left in
+                        // the result, so each of its stores is in bounds
+                        // without a test. Filling therefore ends at the last
+                        // selected position, not at the end of the block.
                         var position = output.index;
                         var written = output.written;
                         while (position != end and written != output.total) {
@@ -386,7 +398,8 @@ fn CompressKernel(comptime kind: value.HeapKind) type {
                 return null;
             }
             output.writer = try .init(fiber.allocator, output.total);
-            // A bound on the fill's work; done ends it once every position is read.
+            // This length is an upper bound on the fill's work. `done` ends
+            // the fill once the result is full.
             return output.positions +| output.total;
         }
 
@@ -404,9 +417,9 @@ fn CompressKernel(comptime kind: value.HeapKind) type {
     };
 }
 
-/// Finding one key in one dict: no descent, so no frame stack. The miss is the
-/// same failure `IndexCursor` reports, because it is the only other caller of
-/// this cursor for the same job.
+/// The driver that finds one key in one dictionary. A dictionary lookup does
+/// not descend, so the driver needs no frame stack. A missing key raises a
+/// missing-key failure that reports the key.
 const DictAtDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     pub const inline_driver = true;
@@ -439,8 +452,9 @@ const IndexCursor = struct {
         materializer: ?list.ValueMaterializer = null,
         result: ?Value = null,
     };
-    /// A typed selector over a typed source gathers as one leaf kernel, which
-    /// continues here when it outlasts the turn.
+    /// A typed selector over a typed source is gathered as one leaf kernel.
+    /// When that kernel does not finish within the turn, it continues in a
+    /// `typed` frame.
     const Frame = union(enum) { node: Node, build: Build, typed: support.ErasedDriver };
     releases: *heap.ReleaseDomain,
     allocator: std.mem.Allocator,
@@ -488,8 +502,9 @@ const IndexCursor = struct {
     }
     pub fn advance(self: *IndexCursor, fiber: *Fiber, work: *poll.WorkBudget) MachineError!IndexProgress {
         while (true) {
-            // A frame handing work to a nested cursor is charged by that
-            // cursor; spending first would starve it at a one-unit grain.
+            // A frame that passes work to a nested cursor is charged by that
+            // cursor. Charging the frame first would starve the nested cursor,
+            // which would then receive only one unit at a time.
             if (self.frames.topPtr()) |top| {
                 if (!delegates(top) and !work.spend()) return .pending;
             }
@@ -504,9 +519,10 @@ const IndexCursor = struct {
                 .node => |node| {
                     if (node.depth >= support.max_depth and node.index == .list)
                         return fiber.fail(.domain, "index nesting exceeds 256 levels");
-                    // A dict never arrives here: `at` answers a dict itself,
-                    // and a nested node inherits its parent's collection, so
-                    // the only collection this cursor ever descends is a list.
+                    // A dictionary never reaches this point. `at` handles a
+                    // dictionary itself, and a nested node inherits its
+                    // parent's collection, so the only collection that this
+                    // cursor ever descends into is a list.
                     if (node.collection != .list) return fiber.typeError("a list or dict");
                     {
                         if (try startNestedGather(fiber, node.collection, node.index)) |outcome| switch (outcome) {
@@ -602,25 +618,27 @@ fn wherePrimitive(fiber: *Fiber) MachineError!void {
     defer counts.deinit();
     if (counts.borrow() != .list) return fiber.typeError("a non-negative integer count list");
     const count: usize = @intCast(counts.borrow().list.length());
-    // An integer leaf is read as a slice and validated a block at a time;
-    // a boxed one keeps the per-element read.
+    // An integer leaf is read as a slice and validated one block at a time.
+    // A boxed list keeps the per-element read.
     switch (counts.borrow().list.kind()) {
         inline .leaf_u8, .leaf_i64 => |kind| return support.Kernel(WhereKernel(kind)).run(fiber, .{&counts}, {}, count),
         else => return support.Kernel(WhereKernel(null)).run(fiber, .{&counts}, {}, count),
     }
 }
 
-/// Counts, then fills: two phases. The result is an exact-size index vector
-/// whose element type is known before the first store, so the fill writes
-/// `leaf_i64` storage directly.
+/// Returns the kernel for `where`, which counts and then fills, in two
+/// phases. The result is an index vector of exact size, and its element type
+/// is known before the first store, so the fill writes `leaf_i64` storage
+/// directly.
 ///
-/// The counting phase has a position per count. Typed counts are validated a
-/// block at a time; only a block that fails is rescanned element by element,
-/// to report the first failing position. The fill spends one unit per count
-/// read, or one per element written when a count is above one; its phase is
-/// sized by the bound on that, `count + total`, and is done once the result is
-/// full, so counts after the last nonzero one are not read. Counts that are
-/// all zero or one, a mask, fill without testing for repetition.
+/// The counting phase has one position per count. Typed counts are validated
+/// one block at a time, and only a block that fails is scanned again element
+/// by element, to report the first failing position. The fill spends one unit
+/// per count read, or one unit per element written when a count is above one.
+/// The fill phase's length is the bound on that work, `count + total`. The
+/// phase is done once the result is full, so counts after the last nonzero
+/// count are not read. When every count is zero or one, the counts form a
+/// mask, and the fill does not test for repetition.
 fn WhereKernel(comptime kind: ?value.HeapKind) type {
     const typed = kind != null;
     const Count = if (kind) |leaf| heap.LeafElement(leaf) else void;
@@ -629,14 +647,15 @@ fn WhereKernel(comptime kind: ?value.HeapKind) type {
         pub const Params = void;
         pub const Output = struct {
             phase: enum { count, fill } = .count,
-            /// The count the next position reads.
+            /// The position of the count that the next step reads.
             index: usize = 0,
             total: usize = 0,
             writer: ?heap.LeafWriter(.leaf_i64) = null,
             destination: usize = 0,
-            /// What remains of the run at `index` when a range ended inside it.
+            /// The part of the run at `index` that is still to be written,
+            /// when a range ended inside that run.
             repetition: usize = 0,
-            /// No count read so far is above one.
+            /// Whether every count read so far is at most one.
             mask: bool = true,
 
             pub fn retire(self: *Output, releases: *heap.ReleaseDomain) void {
@@ -663,11 +682,13 @@ fn WhereKernel(comptime kind: ?value.HeapKind) type {
 
         pub fn next(fiber: *Fiber, output: *Output) MachineError!?usize {
             if (output.phase == .fill) return null;
-            // Every index the fill stores is below the count of counts.
+            // Every index that the fill stores is below the number of counts,
+            // so the largest index must fit in an integer.
             if (output.index != 0 and std.math.cast(i64, output.index - 1) == null)
                 return fiber.fail(.overflow, "where index exceeds integer range");
             output.writer = try .init(fiber.allocator, output.total);
-            // A bound on the fill's work; done ends it once the result is full.
+            // This length is an upper bound on the fill's work. `done` ends
+            // the fill once the result is full.
             const units = output.index +| output.total;
             output.index = 0;
             output.phase = .fill;
@@ -682,7 +703,8 @@ fn WhereKernel(comptime kind: ?value.HeapKind) type {
             return output.writer.?.finish();
         }
 
-        /// Counts already validated by the counting phase, read without boxing.
+        /// Counts that the counting phase already validated, read without
+        /// boxing.
         const TypedCounts = struct {
             items: []const Count,
             fn at(self: TypedCounts, index: usize) usize {
@@ -700,16 +722,18 @@ fn WhereKernel(comptime kind: ?value.HeapKind) type {
         const unroll = 4;
         const Lanes = @Vector(lanes, i64);
 
-        /// The sum of one block of typed counts and the `or` of its counts, or
-        /// null when the block holds a count that is negative or too large to
-        /// sum without a checked add. Every count below 2^55 keeps a block's
-        /// sum below 2^63, so the `or` decides both. Byte counts can be
-        /// neither, so they always sum.
+        /// Returns the sum of one block of typed counts and the `or` of those
+        /// counts, or null when the block holds a count that is negative or
+        /// too large to sum without a checked add. When every count is below
+        /// 2^55, a block's sum stays below 2^63, so the `or` alone decides both
+        /// conditions. Byte counts can be neither negative nor too large, so a
+        /// block of byte counts always sums.
         fn blockSum(counts: []const Count) ?BlockSum {
             std.debug.assert(counts.len <= kernel_flat.block_size);
             if (comptime @sizeOf(Count) == 1) return byteBlockSum(counts);
-            // Independent accumulators, `unroll` vectors per iteration, so
-            // loop control is paid once per group.
+            // The loop uses independent accumulators and handles `unroll`
+            // vectors per iteration, so it pays for loop control once per
+            // group.
             var bits: [unroll]Lanes = @splat(@splat(0));
             var sum: [unroll]Lanes = @splat(@splat(0));
             const group_end = counts.len / (unroll * lanes) * (unroll * lanes);
@@ -735,8 +759,9 @@ fn WhereKernel(comptime kind: ?value.HeapKind) type {
             return .{ .sum = @intCast(tail_sum), .bits = tail_bits };
         }
 
-        /// Validates and adds the count at `index`: the exact per-element
-        /// check, which reports the first failing position.
+        /// Validates the count at `index` and adds it to the total. This is
+        /// the exact per-element check, which reports the first failing
+        /// position.
         fn countOne(output: *Output, fiber: *Fiber, item: Value) MachineError!void {
             if (item != .int) return fiber.failAtIndex(.type, "where expected integer counts", output.index);
             if (item.int < 0) return fiber.failAtIndex(.domain, "where counts must be non-negative", output.index);
@@ -766,10 +791,10 @@ fn WhereKernel(comptime kind: ?value.HeapKind) type {
             }
         }
 
-        /// Spends up to `limit` units of a mask's fill, one per count read.
-        /// Every count read stores its index and advances by its count; a
-        /// stretch is no longer than the room left, so no store passes the
-        /// result's end.
+        /// Spends up to `limit` units of a mask's fill, one unit per count
+        /// read. Each count read stores its index and then advances the write
+        /// position by its count. A stretch is no longer than the room left in
+        /// the result, so no store goes past the result's end.
         fn fillMask(output: *Output, limit: usize, counts: []const Count) void {
             const out = output.writer.?.unpublishedRange(
                 output.destination,
@@ -797,12 +822,12 @@ fn WhereKernel(comptime kind: ?value.HeapKind) type {
             output.destination += written;
         }
 
-        /// Spends up to `limit` units of the fill: one per count read, or one
-        /// per element written when a count is above one. A count of zero or
-        /// one stores its index unconditionally and advances by the count, so
-        /// a mask fills without a branch on its contents; the store a zero
-        /// leaves behind lies inside the result and is overwritten by the next
-        /// index.
+        /// Spends up to `limit` units of the fill: one unit per count read, or
+        /// one unit per element written when a count is above one. A count of
+        /// zero or one stores its index unconditionally and advances the write
+        /// position by the count, so a mask fills without branching on its
+        /// contents. The store that a zero count leaves behind lies inside the
+        /// result, and the next index overwrites it.
         fn fill(output: *Output, limit: usize, counts: anytype) void {
             const out = output.writer.?.unpublishedRange(
                 output.destination,
@@ -854,16 +879,19 @@ fn firstWherePrimitive(fiber: *Fiber) MachineError!void {
     try support.Kernel(FirstWhereKernel(null)).run(fiber, .{&counts}, {}, count);
 }
 
-/// The first index whose count is positive, or the input length when none is.
-/// This is a search rather than a validating transform: once a positive count
-/// is found, the unobserved suffix cannot affect the result and is not read.
-/// `kind` is the typed count representation, or null for a boxed list.
+/// Returns the kernel for `first-where`. The kernel finds the first index
+/// whose count is positive, or returns the input length when no count is
+/// positive. It is a search rather than a validating transform: once it finds
+/// a positive count, the rest of the input cannot affect the result, so the
+/// kernel does not read it. `kind` is the typed count representation, or null
+/// for a boxed list.
 fn FirstWhereKernel(comptime kind: ?value.HeapKind) type {
     return struct {
         pub const arity = 1;
         pub const Params = void;
         pub const Output = struct {
-            /// The input length until a positive count is found.
+            /// The input length, until a positive count is found. After that,
+            /// the index of that count.
             index: usize,
             found: bool = false,
 
@@ -922,9 +950,10 @@ fn hasPrimitive(fiber: *Fiber) MachineError!void {
     return membership(fiber, &needle, &collection);
 }
 
-/// `in?` and `has?` share one kernel; the caller owns both operands and
-/// releases whichever this does not take. A list haystack pervades over the
-/// needle; a dict haystack takes the needle as one whole key, as `at` does.
+/// Implements `in?` and `has?`, which share one kernel. The caller owns both
+/// operands, and it releases any operand that this function does not take.
+/// With a list haystack, membership pervades over the needle. With a
+/// dictionary haystack, the needle is one whole key, as it is for `at`.
 fn membership(fiber: *Fiber, needle: *heap.OwnedValue, collection: *heap.OwnedValue) MachineError!void {
     if (collection.borrow() == .dict) return kernel_dict.hasKey(fiber, collection, needle);
     if (collection.borrow() != .list) return fiber.typeError("a list or dict haystack");
@@ -955,9 +984,11 @@ fn findPrimitive(fiber: *Fiber) MachineError!void {
     });
 }
 
-/// Compares until the first hit and returns the miss sentinel directly.
-/// Atomic pairs share `match?`'s scalar authority; structured pairs retain
-/// the same allocation-fallible bounded cursor.
+/// The driver for `find`. It compares elements until the first match, and
+/// when there is no match it returns the list's length directly. A pair
+/// without structure uses the same scalar comparison as `match?`. A
+/// structured pair uses the same bounded match cursor as `match?`, whose
+/// creation can fail on allocation.
 const FindDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     pub const inline_driver = true;
@@ -994,8 +1025,8 @@ const FindDriver = struct {
                     self.cursor = null;
                     if (matches) return self.finish(fiber, self.index);
                     self.index += 1;
-                    // The comparison drew on the same budget, so the next
-                    // element continues within the turn while it lasts.
+                    // The comparison charged the same budget, so the next
+                    // element continues in this turn while budget remains.
                     continue;
                 },
             }
@@ -1051,12 +1082,12 @@ fn scalarCanMatchKind(needle: Value, haystack_kind: value.HeapKind) bool {
     };
 }
 
-/// Whether a scalar needle occurs in a leaf haystack: a search that stops at
-/// the first match.
+/// Returns the kernel that tests whether a scalar needle occurs in a leaf
+/// haystack. The search stops at the first match.
 fn ScalarMembershipKernel(comptime haystack_kind: value.HeapKind) type {
     return struct {
         pub const arity = 1;
-        /// The needle, a scalar: it holds no reference.
+        /// The needle. It is a scalar, so it holds no reference.
         pub const Params = Value;
         pub const Output = struct {
             found: bool = false,
@@ -1087,53 +1118,60 @@ fn ScalarMembershipKernel(comptime haystack_kind: value.HeapKind) type {
     };
 }
 
-/// The distinct needles of a membership test, open-addressed, each marked once
-/// the haystack is seen to hold it.
+/// The distinct needles of a membership test, in an open-addressing table.
+/// Each needle is marked once the scan of the haystack finds it.
 const NeedleTable = struct {
-    const Slot = struct { key: equal.LeafMatchKey, found: bool };
-    slots: []Slot,
+    const Bucket = struct { key: equal.LeafMatchKey, found: bool };
+    buckets: []Bucket,
     unfound: usize = 0,
 
     fn init(allocator: std.mem.Allocator, needles: usize) error{OutOfMemory}!NeedleTable {
         const capacity = std.math.ceilPowerOfTwo(usize, @max(8, needles * 2)) catch return error.OutOfMemory;
-        const slots = try allocator.alloc(Slot, capacity);
-        for (slots) |*slot| slot.* = .{ .key = .{ .class = .empty, .bits = 0 }, .found = false };
-        return .{ .slots = slots };
+        const buckets = try allocator.alloc(Bucket, capacity);
+        for (buckets) |*bucket| bucket.* = .{ .key = .{ .class = .empty, .bits = 0 }, .found = false };
+        return .{ .buckets = buckets };
     }
 
     pub fn retire(self: *NeedleTable, _: *heap.ReleaseDomain, allocator: std.mem.Allocator) void {
-        allocator.free(self.slots);
+        allocator.free(self.buckets);
     }
 
-    /// The slot holding `key`, or the empty slot where it belongs.
-    fn find(self: *const NeedleTable, key: equal.LeafMatchKey) *Slot {
-        const mask = self.slots.len - 1;
+    /// Returns the bucket that holds `key`, or the empty bucket where `key`
+    /// belongs.
+    fn find(self: *const NeedleTable, key: equal.LeafMatchKey) *Bucket {
+        const mask = self.buckets.len - 1;
         var index: usize = @intCast(key.hash() >> 32 & mask);
-        while (self.slots[index].key.class != .empty and !self.slots[index].key.eql(key)) index = (index + 1) & mask;
-        return &self.slots[index];
+        while (self.buckets[index].key.class != .empty and !self.buckets[index].key.eql(key)) index = (index + 1) & mask;
+        return &self.buckets[index];
     }
 
     fn insert(self: *NeedleTable, key: equal.LeafMatchKey) void {
-        const slot = self.find(key);
-        if (slot.key.class != .empty) return;
-        slot.key = key;
+        const bucket = self.find(key);
+        if (bucket.key.class != .empty) return;
+        bucket.key = key;
         self.unfound += 1;
     }
 
     fn mark(self: *NeedleTable, key: equal.LeafMatchKey) void {
-        const slot = self.find(key);
-        if (slot.key.class == .empty or slot.found) return;
-        slot.found = true;
+        const bucket = self.find(key);
+        if (bucket.key.class == .empty or bucket.found) return;
+        bucket.found = true;
         self.unfound -= 1;
     }
 };
 
-/// Membership of every needle of a flat leaf in a flat haystack, in O(needles
-/// + haystack), in three phases: the needles' distinct keys are tabled, one
-/// pass over the haystack marks the keys it holds and stops once every key is
-/// marked, and the mask is written from the table. A disjoint leaf domain or
-/// an empty haystack starts at the write, a fill of zeros. Operand 0 is the
-/// needles, operand 1 the haystack.
+/// Returns the kernel that tests membership of every needle of a flat leaf
+/// in a flat haystack, in O(needles + haystack) time. The kernel runs in three
+/// phases:
+///
+/// 1. The table phase records the needles' distinct keys in a table.
+/// 2. The scan phase makes one pass over the haystack, marks the keys that the
+///    haystack holds, and stops once every key is marked.
+/// 3. The write phase writes the result mask from the table.
+///
+/// When the two leaves hold disjoint element classes, or the haystack is
+/// empty, the kernel starts at the write phase, which then writes zeros.
+/// Operand 0 is the needles, and operand 1 is the haystack.
 fn LeafMembershipKernel(
     comptime needle_kind: value.HeapKind,
     comptime haystack_kind: value.HeapKind,
@@ -1144,8 +1182,8 @@ fn LeafMembershipKernel(
         pub const Params = void;
         pub const Output = struct {
             phase: enum { table, scan, write },
-            /// Whether there is anything to search for: when there is not,
-            /// the kernel starts at the write.
+            /// Whether there is anything to search for. When there is not, the
+            /// kernel starts at the write phase.
             searching: bool,
             needles: usize,
             candidates: usize,
@@ -1186,8 +1224,8 @@ fn LeafMembershipKernel(
                 .write => {
                     const out = output.writer.unpublishedRange(range.start, range.len());
                     if (!output.searching) return @memset(out, 0);
-                    for (out, needles[range.start..range.end]) |*slot, needle| {
-                        slot.* = @intFromBool(output.table.find(equal.LeafMatchKey.of(needle_kind, needle)).found);
+                    for (out, needles[range.start..range.end]) |*bucket, needle| {
+                        bucket.* = @intFromBool(output.table.find(equal.LeafMatchKey.of(needle_kind, needle)).found);
                     }
                 },
             }
@@ -1212,15 +1250,16 @@ fn LeafMembershipKernel(
         }
 
         pub fn finish(output: *Output) Value {
-            output.allocator.free(output.table.slots);
+            output.allocator.free(output.table.buckets);
             return output.writer.finish();
         }
     };
 }
 
-/// Dispatch membership once on the two leaf representations. A scalar needle
-/// is a stride-zero register value; a flat needle list writes its final i64
-/// mask directly. Generic-spine needles retain the recursive structural cursor
+/// Starts membership through a typed kernel, chosen once from the two leaf
+/// representations, and returns whether it did. A scalar needle is held in a
+/// register at stride zero. A flat needle list writes its final i64 mask
+/// directly. Needles in a generic list keep the recursive structural cursor,
 /// because their result shape is itself recursive.
 fn startTypedMembership(fiber: *Fiber, needle: *heap.OwnedValue, haystack: *heap.OwnedValue) MachineError!bool {
     const haystack_kind = haystack.borrow().list.kind();
@@ -1257,10 +1296,12 @@ fn startTypedMembership(fiber: *Fiber, needle: *heap.OwnedValue, haystack: *heap
 
 const MembershipDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
-    /// Same reasoning as the typed scan: the walk is bounded work, its
-    /// creation need not allocate. This path also carries a cursor that
-    /// allocates its own frame stack, so membership over a generic spine
-    /// still costs one; the budget records that rather than claiming it away.
+    /// The driver uses the fiber's inline driver storage, for the same reason as
+    /// `kernel_dict`'s `HasDriver`: the walk is bounded work, but creating its
+    /// driver need not allocate. The cursor's frame stack holds its first
+    /// frame inline, so a walk that needs only one frame allocates nothing.
+    /// The allocation budget test records what membership over a generic list
+    /// costs.
     pub const inline_driver = true;
     needle: heap.Owned(Value),
     collection: heap.Owned(Value),
@@ -1337,8 +1378,9 @@ const MembershipCursor = struct {
     }
     pub fn advance(self: *MembershipCursor, fiber: *Fiber, work: *poll.WorkBudget) MachineError!IndexProgress {
         while (true) {
-            // A frame handing work to a nested cursor is charged by that
-            // cursor; spending first would starve it at a one-unit grain.
+            // A frame that passes work to a nested cursor is charged by that
+            // cursor. Charging the frame first would starve the nested cursor,
+            // which would then receive only one unit at a time.
             if (self.frames.topPtr()) |top| {
                 if (!delegates(top) and !work.spend()) return .pending;
             }
@@ -1375,9 +1417,10 @@ const MembershipCursor = struct {
                         self.last = .{ .int = 0 };
                         continue;
                     }
-                    // A candidate with no structure against a needle with none
-                    // is one comparison. Only a structured pair needs the
-                    // nested comparison cursor and its shared budget.
+                    // A candidate without structure, compared with a needle
+                    // without structure, needs one comparison. Only a
+                    // structured pair needs the nested comparison cursor and
+                    // its shared budget.
                     const candidate_value = list.atUnchecked(self.collection, search.candidate);
                     if (equal.matchWithoutStructure(search.needle, candidate_value)) |matches| {
                         if (matches) {
@@ -1466,7 +1509,8 @@ fn razePrimitive(fiber: *Fiber) MachineError!void {
     try fiber.runDriver(RazeDriver{ .collection = .init(collection.take()) });
 }
 
-/// The typed result buffer, held so a cancelled raze retires it.
+/// The typed result buffer of `raze`, held in a type that retires it if the
+/// raze is cancelled.
 const RazeOutput = struct {
     builder: heap.AnyListBuilder,
     pub fn retire(self: *RazeOutput, releases: *heap.ReleaseDomain) void {
@@ -1474,10 +1518,11 @@ const RazeOutput = struct {
     }
 };
 
-/// Flattens one level. When `list.ListProfile` joins the non-empty children's
-/// representations into one leaf (one element class, widened to the widest
-/// child), each child's slice is copied straight into it. Otherwise the
-/// children are read into boxed values and the result is profiled.
+/// The driver for `raze`, which flattens one level. When `list.ListProfile`
+/// joins the representations of the non-empty children into one leaf
+/// representation (one element class, widened to the widest child), each
+/// child's slice is copied directly into the result. Otherwise the children
+/// are read into boxed values, and the result is profiled.
 const RazeDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     collection: heap.Owned(Value),
@@ -1485,10 +1530,11 @@ const RazeDriver = struct {
     index: usize = 0,
     child_index: usize = 0,
     total: usize = 0,
-    /// The children's representations joined; any element that is not a
-    /// typed leaf makes it mixed.
+    /// The join of the children's representations. Any element that is not a
+    /// typed leaf makes the join mixed.
     profile: list.ListProfile = .{},
-    /// The last child representation joined, which the next usually repeats.
+    /// The last child representation that was joined. The next child usually
+    /// has the same representation.
     joined_kind: ?value.HeapKind = null,
     values: ?heap.Owned([]Value) = null,
     output: ?heap.Owned(RazeOutput) = null,
@@ -1507,9 +1553,10 @@ const RazeDriver = struct {
         self.profile = self.profile.join(list.ListProfile.ofKind(kind));
     }
 
-    /// Copies `out.len` elements of `child`, starting at `from`, into `out`,
-    /// whose representation the profile joined `child`'s into. The collection
-    /// this driver owns keeps `child` alive, so the copy reads it in place.
+    /// Copies `out.len` elements of `child`, starting at `from`, into `out`.
+    /// The profile joined `child`'s representation into `out`'s. The
+    /// collection that this driver owns keeps `child` alive, so the copy reads
+    /// `child` in place.
     fn copyChild(comptime out_kind: value.HeapKind, out: []heap.LeafElement(out_kind), child: *heap.ListHandle, from: usize) void {
         switch (child.kind()) {
             inline .leaf_u8, .leaf_i64, .leaf_f64, .leaf_char1, .leaf_char2, .leaf_char4 => |kind| {
@@ -1543,7 +1590,8 @@ const RazeDriver = struct {
                     self.phase = .fill;
                     continue;
                 }
-                // One unit a child, counted in a run the turn can pay for.
+                // Each child costs one unit, and the loop counts a run of
+                // children that the turn can pay for.
                 const end = self.index + work.take(count - self.index);
                 var total = self.total;
                 defer self.total = total;
@@ -1556,15 +1604,16 @@ const RazeDriver = struct {
                 }
             },
             .typed_fill => {
-                // One loop per result representation runs child after child
-                // while the turn lasts: a child costs its elements and one
-                // unit, and a child the budget cannot finish resumes here.
+                // One loop per result representation processes the children
+                // in order while the turn lasts. A child costs one unit plus
+                // one unit per element, and a child that the budget cannot
+                // finish resumes here.
                 switch (self.output.?.borrowMut().builder) {
                     .generic => unreachable,
                     inline else => |*builder, tag| {
                         const out = builder.items();
-                        // A typed result means every element is a list, so
-                        // the collection is a spine of them.
+                        // A typed result means that every element is a list,
+                        // so the collection is a `generic_spine` of lists.
                         const children = heap.valuesConst(self.collection.borrow().list);
                         var index = self.index;
                         var destination = self.destination;
@@ -1578,8 +1627,9 @@ const RazeDriver = struct {
                             const child = children[index].list;
                             const length: usize = @intCast(child.length());
                             if (child_index == length) {
-                                // An empty child copies nothing and may have
-                                // storage `copyChild` does not handle.
+                                // An empty child copies nothing, and its
+                                // storage may have a kind that `copyChild`
+                                // does not handle.
                                 child_index = 0;
                                 index += 1;
                                 _ = work.spend();
@@ -1707,8 +1757,9 @@ fn takePrimitive(fiber: *Fiber) MachineError!void {
     });
 }
 
-/// A rotation is a cyclic copy of the whole list from the element the count
-/// lands on, so it shares `take`'s typed and boxed copy paths.
+/// Implements `rotate`. A rotation is a cyclic copy of the whole list,
+/// starting from the element that the count selects, so it shares `take`'s
+/// typed and boxed copy paths.
 fn rotatePrimitive(fiber: *Fiber) MachineError!void {
     var collection, var count_value = try fiber.popPair();
     defer count_value.deinit();
@@ -1913,13 +1964,14 @@ fn rangePrimitive(fiber: *Fiber) MachineError!void {
     if (count_value.borrow().int < 0) return fiber.fail(.domain, "range requires a non-negative integer");
     const count = std.math.cast(usize, count_value.borrow().int) orelse
         return fiber.fail(.overflow, "range length exceeds addressable size");
-    // A known-width producer selects its builder before filling: `range` is
-    // exactly the shape that never needed a boxed intermediate.
+    // `range` knows its element width before it fills, so it chooses its
+    // builder first and never needs a boxed intermediate.
     try support.Kernel(RangeKernel).run(fiber, .{}, {}, count);
 }
 
-/// Fills the typed result buffer in place. There is no intermediate: the
-/// element type was known before the first store.
+/// The kernel that fills the typed result buffer of `range` in place. There
+/// is no intermediate, because the element type is known before the first
+/// store.
 const RangeKernel = struct {
     pub const arity = 0;
     pub const Params = void;
@@ -1927,7 +1979,7 @@ const RangeKernel = struct {
     pub const result: ?support.ResultShape = .{ .kind = .leaf_i64, .overwritable = &.{} };
 
     pub fn chunk(_: void, _: [0]Value, output: *Output, range: kernel_flat.Chunk, _: *Fiber) MachineError!void {
-        for (output.range(range.start, range.len()), range.start..) |*slot, index| slot.* = @intCast(index);
+        for (output.range(range.start, range.len()), range.start..) |*target, index| target.* = @intCast(index);
     }
 
     pub const finish = Output.finish;
@@ -2073,8 +2125,9 @@ fn flipPrimitive(fiber: *Fiber) MachineError!void {
 }
 
 const FlipDriver = struct {
-    // Only the two transposed axes belong to flip. Cells are opaque values;
-    // ShapeCursor's recursive rectangularity contract belongs to shape.
+    // Only the two transposed axes belong to `flip`, and the elements are
+    // opaque values to it. `ShapeCursor`'s recursive rectangularity contract
+    // belongs to `shape`.
     const Validation = union(enum) {
         flat: usize,
         rows: struct { columns: usize, next: usize },
@@ -2083,11 +2136,12 @@ const FlipDriver = struct {
 
     collection: heap.Owned(Value),
     validation: Validation,
-    /// The one leaf representation every row shares, or null once any row
-    /// differs. Rows of one representation transpose without boxing a cell.
+    /// The one leaf representation that every row shares, or null once any
+    /// row differs. Rows of one representation transpose without boxing any
+    /// element.
     leaf_kind: ?value.HeapKind = null,
-    /// The typed route: every column scattered into one flat buffer, which is
-    /// then split into the result rows.
+    /// The typed path: every column is scattered into one flat buffer, which
+    /// is then split into the result rows.
     typed: ?heap.Owned(RazeOutput) = null,
     flat: ?heap.Owned(Value) = null,
     result_rows: ?heap.Owned(heap.OwnedValueBuffer) = null,
@@ -2117,8 +2171,8 @@ const FlipDriver = struct {
                     if (self.leaf_kind != null and row.list.kind() != self.leaf_kind.?) self.leaf_kind = null;
                 }
                 if (validation.next != rows) return .stepped;
-                // Zero-width rows transpose to zero rows. The empty result
-                // has no element to carry the old row count, as in K.
+                // Zero-width rows transpose to zero rows. As in K, the empty
+                // result has no element that could hold the old row count.
                 if (validation.columns == 0)
                     return .{ .output = try emptyLike(fiber.allocator, self.collection.borrow()) };
                 self.validation = .{ .ready = validation.columns };
@@ -2171,9 +2225,10 @@ const FlipDriver = struct {
         };
     }
 
-    /// Scatters every row into the column-major flat buffer, then splits it into
-    /// one typed row per column. `row` and `column` index the scatter, then the
-    /// split's current result row and position.
+    /// Scatters every row into the column-major flat buffer, and then splits
+    /// that buffer into one typed row per column. During the scatter, `row`
+    /// and `column` index the source. During the split, they index the current
+    /// result row and the position within it.
     fn advanceTyped(
         self: *FlipDriver,
         fiber: *Fiber,
@@ -2192,7 +2247,8 @@ const FlipDriver = struct {
             }
             while (self.row != rows and !work.exhausted()) {
                 // A group of consecutive rows writes consecutive elements of
-                // each column, so every touched cache line fills.
+                // each column, so every cache line that the scatter touches is
+                // filled.
                 const group = @min(scatter_group, rows - self.row);
                 var children: [scatter_group]*heap.ListHandle = undefined;
                 for (children[0..group], self.row..) |*child, index|
@@ -2253,10 +2309,10 @@ const FlipDriver = struct {
 
     const scatter_group = 8;
 
-    /// Writes `count` elements of each of the consecutive rows starting at
-    /// `first`, from column `from`, to their transposed positions
-    /// `column * rows + row` of the flat buffer. The readers live only for
-    /// this call.
+    /// Writes `count` elements of each of the consecutive rows that start at
+    /// `first`, beginning at column `from`, to their transposed positions
+    /// `column * rows + row` in the flat buffer. The readers that the function
+    /// acquires live only for this call.
     fn scatterRows(
         comptime Out: type,
         out: []Out,
@@ -2279,7 +2335,7 @@ const FlipDriver = struct {
                 defer for (readers[0..children.len]) |*reader| reader.release(releases);
                 for (from..from + count) |column| {
                     const line = out[column * rows + first ..][0..children.len];
-                    for (line, sources[0..children.len]) |*slot, source| slot.* = source[column];
+                    for (line, sources[0..children.len]) |*target, source| target.* = source[column];
                 }
             },
             .generic_spine, .dict, .task, .port, .address => unreachable,
@@ -2301,10 +2357,10 @@ fn reshapePrimitive(fiber: *Fiber) MachineError!void {
     const rank: usize = @intCast(shape_value.borrow().list.length());
     if (rank == 0) return fiber.fail(.shape, "reshape requires a non-empty shape");
     if (rank > support.max_depth) return fiber.fail(.shape, "reshape rank exceeds 256");
-    // A flat source reshaped to rank one is exactly a typed cyclic copy. The
-    // higher-rank builder still owns nested spine construction, and a
-    // zero-length result stays there so its historical empty representation
-    // does not change merely because the source happened to be a leaf.
+    // Reshaping a flat source to rank one is exactly a typed cyclic copy. The
+    // higher-rank builder still constructs nested lists. A zero-length result
+    // also stays on that path, so that its empty representation does not
+    // change only because the source is a leaf.
     if (collection.borrow().list.kind() != .generic_spine) {
         const dimension = list.atUnchecked(shape_value.borrow(), 0);
         if (dimension != .int) return fiber.typeError("an integer shape");
@@ -2348,11 +2404,12 @@ fn reshapePrimitive(fiber: *Fiber) MachineError!void {
     });
 }
 
-/// A rank-two reshape of a non-empty typed leaf: every row is a cyclic typed
-/// copy and the result is one spine of those rows, exactly what the generic
-/// builder produces from the same cells. Returns false without consuming
-/// anything when the column dimension is not a positive integer or the volume
-/// is zero, leaving validation and its errors to the generic driver.
+/// Starts a rank-two reshape of a non-empty typed leaf and returns true.
+/// Every row is a cyclic typed copy, and the result is one generic list of
+/// those rows, which is exactly what the generic builder produces from the
+/// same elements. The function returns false without consuming anything when
+/// the column dimension is not a positive integer or the volume is zero. The
+/// generic driver then performs the validation and reports its errors.
 fn startTypedMatrix(
     fiber: *Fiber,
     source: *heap.OwnedValue,
@@ -2372,8 +2429,9 @@ fn startTypedMatrix(
     return false;
 }
 
-/// The rows of a typed matrix reshape, one position per element: each range
-/// fills the current row and starts the next as one completes.
+/// Returns the kernel that builds the rows of a typed matrix reshape, with one
+/// position per element. Each range fills the current row, and it starts the
+/// next row when the current one is complete.
 fn MatrixKernel(comptime kind: value.HeapKind) type {
     return struct {
         pub const arity = 1;
@@ -2532,8 +2590,9 @@ const ReshapeBuildCursor = struct {
     }
     pub fn advance(self: *ReshapeBuildCursor, work: *poll.WorkBudget) error{OutOfMemory}!PervadeResult {
         while (true) {
-            // A frame handing work to a nested cursor is charged by that
-            // cursor; spending first would starve it at a one-unit grain.
+            // A frame that passes work to a nested cursor is charged by that
+            // cursor. Charging the frame first would starve the nested cursor,
+            // which would then receive only one unit at a time.
             if (self.frames.topPtr()) |top| {
                 if (!delegates(top) and !work.spend()) return .pending;
             }
@@ -2625,8 +2684,8 @@ const ReshapeDriver = struct {
                         self.dimension_index,
                     );
                 // Axes after a zero dimension are still validated, but a
-                // nested list has no element to carry them: the builder ends
-                // each zero-length frame as an empty list.
+                // nested list has no element that could hold them. The builder
+                // therefore ends each zero-length frame as an empty list.
                 self.volume = std.math.mul(usize, self.volume, self.dimensions.borrow()[self.dimension_index]) catch
                     return fiber.fail(.overflow, "reshape volume overflows addressable size");
             }
@@ -2708,10 +2767,10 @@ fn windowsPrimitive(fiber: *Fiber) MachineError!void {
     });
 }
 
-/// How `(constant match?) stencil` decides each window without building
-/// it: no window matches a constant that is not a list of the window width;
-/// otherwise each window is compared element by element, typed against typed,
-/// or boxed against typed, whose typed side holds only scalars.
+/// How `(constant match?) stencil` decides each window without building it.
+/// No window matches a constant that is not a list of the window width.
+/// Otherwise each window is compared element by element: typed against typed,
+/// or boxed against typed, in which case the typed side holds only scalars.
 const WindowsMatchPlan = union(enum) {
     none,
     typed: struct { source: value.HeapKind, constant: value.HeapKind },
@@ -2736,18 +2795,20 @@ fn windowsMatchPlan(source: Value, constant: Value, width: usize) ?WindowsMatchP
         },
         .boxed => switch (constant_form) {
             .typed => .{ .boxed_source = constant.list.kind() },
-            // Two boxed elements may both be lists, which need the cursor.
+            // Two boxed elements may both be lists, and comparing two lists
+            // needs the match cursor.
             .boxed => null,
         },
     };
 }
 
-/// The width at which `source width (constant match?) stencil` can run as one
-/// pass over `source`, or null to apply the quotation to each window. The pass
-/// needs at least one window, no wider than one comparison grain, and a
-/// constant every window can be decided against flat (see
-/// `WindowsMatchPlan`). Every rejected shape, including each one `stencil`
-/// faults on or applies nothing to, keeps the generic route.
+/// Returns the width at which `source width (constant match?) stencil` can
+/// run as one pass over `source`, or null when the quotation must be applied
+/// to each window. The single pass needs at least one window, a width no
+/// larger than one comparison grain, and a constant against which every window
+/// can be decided by a flat comparison (see `WindowsMatchPlan`). Every
+/// rejected shape keeps the generic path, including each shape on which
+/// `stencil` faults or applies nothing.
 pub fn windowsMatchWidth(source: Value, width_value: Value, constant: Value) ?usize {
     if (source != .list) return null;
     if (width_value != .int or width_value.int < 1 or width_value.int > equal.flat_leaf_grain) return null;
@@ -2757,10 +2818,11 @@ pub fn windowsMatchWidth(source: Value, width_value: Value, constant: Value) ?us
     return width;
 }
 
-/// `(constant match?) stencil` without the windows: position `i` of the
-/// mask is whether `source[i..i+width]` matches the constant, decided by the
-/// same element rules as `match?`. A window charges one unit, the grain a
-/// whole-leaf comparison is charged at. Admitted by `windowsMatchWidth`.
+/// Implements `(constant match?) stencil` without building the windows.
+/// Position `i` of the mask is whether `source[i..i+width]` matches the
+/// constant, decided by the same element rules as `match?`. Each window costs
+/// one unit, which is the grain at which a whole-leaf comparison is charged.
+/// `windowsMatchWidth` must have accepted the operands.
 pub fn windowsMatch(fiber: *Fiber, source: *heap.OwnedValue, constant: *heap.OwnedValue, width: usize) MachineError!void {
     const count: usize = @as(usize, @intCast(source.borrow().list.length())) - width + 1;
     const owners = .{ source, constant };
@@ -2795,25 +2857,25 @@ fn WindowMatchKernel(comptime form: WindowMatchForm) type {
         pub fn chunk(width: usize, operands: [2]Value, output: *Output, range: kernel_flat.Chunk, _: *Fiber) MachineError!void {
             const source = operands[0].list;
             const constant = operands[1].list;
-            const slots = output.range(range.start, range.len());
+            const targets = output.range(range.start, range.len());
             switch (form) {
                 .typed => |kinds| {
                     const items = heap.leafElements(kinds[0], source);
                     const needle = heap.leafElements(kinds[1], constant);
-                    for (slots, range.start..) |*slot, start|
-                        slot.* = @intFromBool(equal.leafElementsMatch(kinds[0], kinds[1], items[start..][0..width], needle));
+                    for (targets, range.start..) |*target, start|
+                        target.* = @intFromBool(equal.leafElementsMatch(kinds[0], kinds[1], items[start..][0..width], needle));
                 },
                 .boxed_source => |kind| {
                     const items = heap.valuesConst(source);
                     const needle = heap.leafElements(kind, constant);
-                    for (slots, range.start..) |*slot, start|
-                        slot.* = @intFromBool(equal.valuesMatchLeafElements(kind, items[start..][0..width], needle));
+                    for (targets, range.start..) |*target, start|
+                        target.* = @intFromBool(equal.valuesMatchLeafElements(kind, items[start..][0..width], needle));
                 },
                 .boxed_constant => |kind| {
                     const items = heap.leafElements(kind, source);
                     const needle = heap.valuesConst(constant)[0..width];
-                    for (slots, range.start..) |*slot, start|
-                        slot.* = @intFromBool(equal.valuesMatchLeafElements(kind, needle, items[start..][0..width]));
+                    for (targets, range.start..) |*target, start|
+                        target.* = @intFromBool(equal.valuesMatchLeafElements(kind, needle, items[start..][0..width]));
                 },
             }
         }
@@ -2822,8 +2884,8 @@ fn WindowMatchKernel(comptime form: WindowMatchForm) type {
     };
 }
 
-/// The mask when the constant is not a list of the window width: no window
-/// matches it.
+/// The kernel that writes the mask when the constant is not a list of the
+/// window width, so that no window matches it.
 const NoWindowMatchKernel = struct {
     pub const arity = 0;
     pub const Params = void;
@@ -2840,9 +2902,11 @@ const NoWindowMatchKernel = struct {
 /// Where each piece of a `CutDriver` lies in its collection.
 const PieceRanges = union(enum) {
     /// `cut`: piece `i` runs from `starts[i]` up to the next start, and the
-    /// last piece to the end. Validated before any piece is built.
+    /// last piece runs to the end. The starts are validated before any piece
+    /// is built.
     starts: heap.Owned(Value),
-    /// `windows`: piece `i` runs from `i` to `i + width`; always in range.
+    /// `windows`: piece `i` runs from `i` to `i + width`, which is always in
+    /// range.
     windows: usize,
 
     pub fn retire(self: *PieceRanges, releases: *heap.ReleaseDomain, allocator: std.mem.Allocator) void {
@@ -2853,11 +2917,12 @@ const PieceRanges = union(enum) {
     }
 };
 
-/// Validates every start, then materializes each piece and finally the list
-/// of pieces. A piece of a typed leaf is one range copy into a leaf of the
-/// same kind. A piece of a generic spine goes through borrowed cells, one
-/// buffer sized for the longest piece and reused for every piece. `windows`
-/// shares it with overlapping fixed-width ranges and nothing to validate.
+/// The driver for `cut` and `windows`. It validates every start, then
+/// materializes each piece, and finally materializes the list of pieces. A
+/// piece of a typed leaf is one range copy into a leaf of the same kind. A
+/// piece of a generic list is materialized from a slice of the source's own
+/// elements. `windows` uses the same driver, with overlapping fixed-width
+/// ranges and nothing to validate.
 const CutDriver = struct {
     collection: heap.Owned(Value),
     ranges: heap.Owned(PieceRanges),
@@ -2869,7 +2934,8 @@ const CutDriver = struct {
     typed: ?heap.Owned(list.LeafRangeMaterializer) = null,
     inner: ?heap.Owned(list.ValueMaterializer) = null,
     outer: ?heap.Owned(list.ValueMaterializer) = null,
-    /// The empty list every empty piece shares, once one is needed.
+    /// The empty list that every empty piece shares, created when the first
+    /// empty piece needs it.
     empty: ?heap.Owned(Value) = null,
 
     fn start(self: *const CutDriver, index: usize) usize {
@@ -2922,8 +2988,9 @@ const CutDriver = struct {
             .pending => .stepped,
             .complete => |result| .{ .output = result },
         };
-        // Pieces follow one another within the turn until its budget is
-        // spent: a copy charges its elements, an empty piece one unit.
+        // Pieces are built one after another within the turn until its budget
+        // is spent. A copy charges its elements, and an empty piece charges one
+        // unit.
         const work = fiber.workBudget();
         while (self.outer == null) {
             if (self.typed) |*typed| switch (try typed.borrowMut().advance(work)) {
@@ -2948,7 +3015,7 @@ const CutDriver = struct {
             const first = self.start(self.piece);
             const size = self.end(self.piece) - first;
             if (size == 0) {
-                // Every empty piece is the one empty list.
+                // Every empty piece is the same empty list.
                 _ = work.spend();
                 if (self.empty == null) self.empty = .init(try emptyLike(fiber.allocator, self.collection.borrow()));
                 heap.retainValue(self.empty.?.borrow());
@@ -2959,8 +3026,8 @@ const CutDriver = struct {
                 self.typed = .init(copy);
                 continue;
             }
-            // A generic piece is profiled from the source's own cells, which
-            // the driver holds.
+            // A generic piece is profiled from the source's own elements,
+            // which the driver holds.
             self.inner = .init(.init(fiber.allocator, heap.valuesConst(header)[first..][0..size]));
         }
         return .stepped;
@@ -2984,16 +3051,17 @@ fn unsignedMagnitude(integer: i64) u64 {
 // ===========================================================================
 // Typed copies
 //
-// `cat`, `take`, `drop`, `rest`, and `reverse` move elements without touching
+// `cat`, `take`, `drop`, `rest`, and `reverse` move elements without inspecting
 // them. When every operand and the result share one leaf representation, the
-// move is a typed range copy: one reader per pinned source, one exact-size typed
-// writer, and a bounded block per charged chunk. Mixed representations keep the
-// boxed route, because their result kind is the profiling pass's decision rather
-// than the dispatch's.
+// move is a typed range copy: one reader that holds each source, one typed
+// writer of exact size, and a bounded block per charged range. Mixed
+// representations keep the boxed path, because the profiling pass decides
+// their result kind, not the dispatch.
 // ===========================================================================
 
 /// Which source position each result position reads. The shape is chosen once
-/// per operation and switched per block, never per element.
+/// per operation, and the copy switches on it once per block, never once per
+/// element.
 const CopyShape = union(enum) {
     /// `result[i] = source[start + i]`
     contiguous: struct { start: usize },
@@ -3004,31 +3072,35 @@ const CopyShape = union(enum) {
     /// `result[i] = i < left_count ? left[i] : right[i - left_count]`
     concat: struct { left_count: usize },
     /// `result[i] = source[indices[i]]`, with the same bounds and sign checks
-    /// the scalar index path applies, reported identically.
+    /// as the scalar index path, reported with the same errors.
     gather,
     /// `result[0] = head`, then `result[i] = source[i - 1]`
     cons: struct { head: Value },
 };
 
-/// Copies `items` into `out`, widening each element when the result's
-/// representation, which `list.ListProfile` chose, is wider; a plain copy when
-/// they match. Every typed list move widens through this.
+/// Copies `items` into `out`. When the result's representation, which
+/// `list.ListProfile` chose, is wider than the source's, the function widens
+/// each element. When the representations match, it makes a plain copy. Every
+/// typed list move widens through this function.
 fn copyWidened(comptime Out: type, out: []Out, items: anytype) void {
-    // A result may move within its own source, which `@memcpy` forbids.
+    // A result may move within its own source, and `@memcpy` does not allow
+    // overlap.
     if (comptime std.meta.Elem(@TypeOf(items)) != Out) {
-        for (out, items) |*slot, item| slot.* = item;
+        for (out, items) |*target, item| target.* = item;
         return;
     }
     if (comptime @sizeOf(Out) == 1) if (copyShortBytes(std.mem.sliceAsBytes(out), std.mem.sliceAsBytes(items))) return;
-    // A short run is one `@memmove` call; `moveBytes` pays off past a few trips.
+    // A short run costs one `@memmove` call. `moveBytes` is faster only for a
+    // run of more than a few iterations.
     if (out.len * @sizeOf(Out) < 256) return @memmove(out, items);
     kernel_flat.moveBytes(std.mem.sliceAsBytes(out), std.mem.sliceAsBytes(items));
 }
 
-/// Copies up to sixteen bytes as two loads and two stores that may overlap,
-/// every load before any store, so the runs may overlap too. Joining short
-/// strings is mostly this, and a call per string cost more than the copy.
-/// False when the run is longer.
+/// Copies up to sixteen bytes with two loads and two stores that may overlap,
+/// and returns true. Every load happens before any store, so the source and
+/// destination runs may also overlap. Joining short strings consists mostly of
+/// this copy, and calling a function per string cost more than the copy
+/// itself. Returns false when the run is longer than sixteen bytes.
 inline fn copyShortBytes(out: []u8, items: []const u8) bool {
     const len = items.len;
     if (len > 16) return false;
@@ -3051,7 +3123,7 @@ inline fn copyShortBytes(out: []u8, items: []const u8) bool {
     return true;
 }
 
-/// The representation an `AnyListBuilder` variant writes.
+/// Returns the representation that an `AnyListBuilder` variant writes.
 fn builderKind(comptime tag: std.meta.Tag(heap.AnyListBuilder)) value.HeapKind {
     return switch (tag) {
         .generic => .generic_spine,
@@ -3073,14 +3145,19 @@ const leaf_kinds = [_]value.HeapKind{
     .leaf_char4,
 };
 
-/// The typed copy kernels. The result's representation is the one
-/// `list.ListProfile` joins the sources' into: their own when they share one,
-/// the wider when they differ only in width (bytes into ints, narrower
-/// characters into wider), each element widened as it is copied. Each lists
-/// exactly its operands: one source for a contiguous, reversed, or cyclic
-/// copy, or for an atom placed before it; two for a concatenation, whose
-/// second is `other_kind`; a source and its index vector for a gather. For a
-/// `cons`, `other_kind` is the atom's.
+/// Returns the typed copy kernels. The result's representation is the one
+/// into which `list.ListProfile` joins the sources' representations. When the
+/// sources share one representation, the result has it. When they differ only
+/// in width, such as bytes and integers or narrower and wider characters, the
+/// result has the wider one, and each element is widened as it is copied.
+/// Each kernel declares exactly its own operands:
+///
+/// - one source for a contiguous, reversed, or cyclic copy, or for a copy with
+///   an atom placed before it;
+/// - two sources for a concatenation, where the second has `other_kind`;
+/// - a source and its index vector for a gather.
+///
+/// For a `cons`, `other_kind` is the atom's representation.
 fn CopyKernels(comptime kind: value.HeapKind, comptime other_kind: value.HeapKind, comptime index_kind: value.HeapKind) type {
     const out_kind = comptime list.ListProfile.joinKinds(kind, other_kind);
     comptime std.debug.assert(out_kind != .generic_spine);
@@ -3095,9 +3172,11 @@ fn CopyKernels(comptime kind: value.HeapKind, comptime other_kind: value.HeapKin
             pub const arity = 1;
             pub const Params = CopyShape;
             pub const Output = Result;
-            /// A contiguous copy reads each source position at or past the
-            /// result position it lands on, so it may move within its source;
-            /// a reversed or cyclic one reads positions already stored over.
+            /// A contiguous copy reads each source position at or after the
+            /// result position it lands on, so it may move within its source.
+            /// A reversed or cyclic copy would read positions that it has
+            /// already overwritten, so `mayOverwrite` allows reuse only for a
+            /// contiguous copy.
             pub const result: ?support.ResultShape = .{ .kind = out_kind, .overwritable = &.{0} };
 
             pub fn mayOverwrite(shape: CopyShape) bool {
@@ -3114,7 +3193,8 @@ fn CopyKernels(comptime kind: value.HeapKind, comptime other_kind: value.HeapKin
             pub const Params = CopyShape;
             pub const Output = Result;
             /// The left operand's elements keep their positions, so a left
-            /// list with room for the right becomes the result.
+            /// list with room for the right list's elements becomes the
+            /// result.
             pub const result: ?support.ResultShape = .{ .kind = out_kind, .overwritable = &.{0} };
 
             pub fn chunk(shape: CopyShape, operands: [2]Value, output: *Output, range: kernel_flat.Chunk, fiber: *Fiber) MachineError!void {
@@ -3137,8 +3217,8 @@ fn CopyKernels(comptime kind: value.HeapKind, comptime other_kind: value.HeapKin
             pub const finish = Result.finish;
         };
 
-        /// An atom before a source's elements; an empty source is never read,
-        /// whatever its representation.
+        /// The kernel that places an atom before a source's elements. An
+        /// empty source is never read, whatever its representation.
         const Cons = struct {
             pub const arity = 1;
             pub const Params = CopyShape;
@@ -3154,7 +3234,8 @@ fn CopyKernels(comptime kind: value.HeapKind, comptime other_kind: value.HeapKin
             pub const finish = Result.finish;
         };
 
-        /// An atom as the result's element; `ListProfile` admitted its class.
+        /// Returns an atom as an element of the result. `ListProfile` already
+        /// accepted the atom's class.
         fn element(item: Value) Out {
             return switch (comptime out_kind) {
                 .leaf_f64 => item.float,
@@ -3163,9 +3244,9 @@ fn CopyKernels(comptime kind: value.HeapKind, comptime other_kind: value.HeapKin
             };
         }
 
-        /// Copies `range` of the result into `out`, which may be the source's
-        /// own buffer for the shapes `Single` and `Concat` allow; each shape
-        /// writes its range in place, with no staging block.
+        /// Copies `range` of the result into `out`. For the shapes that
+        /// `Single` and `Concat` allow, `out` may be the source's own buffer.
+        /// Each shape writes its range in place, without a staging block.
         fn copyRange(
             fiber: *Fiber,
             shape: CopyShape,
@@ -3177,14 +3258,14 @@ fn CopyKernels(comptime kind: value.HeapKind, comptime other_kind: value.HeapKin
         ) MachineError!void {
             switch (shape) {
                 .contiguous => |contiguous| copyWidened(Out, out, source[contiguous.start + range.start ..][0..out.len]),
-                .reversed => |reversed| for (out, range.start..) |*slot, index| {
-                    slot.* = source[reversed.end - index - 1];
+                .reversed => |reversed| for (out, range.start..) |*target, index| {
+                    target.* = source[reversed.end - index - 1];
                 },
                 .cyclic => |cyclic| {
-                    // One period from the source, then the result repeats
-                    // itself: each copy doubles what is written, so a short
-                    // source fills a long result in a few large copies
-                    // instead of one small copy a period.
+                    // First, one period is copied from the source. Then the
+                    // result repeats itself: each copy doubles what has been
+                    // written, so a short source fills a long result in a few
+                    // large copies instead of one small copy per period.
                     const period = source.len;
                     const from = (cyclic.start + range.start) % period;
                     const head = @min(period, out.len);
@@ -3211,13 +3292,14 @@ fn CopyKernels(comptime kind: value.HeapKind, comptime other_kind: value.HeapKin
                         .negative => fiber.fail(.domain, "at index is negative"),
                         .out_of_bounds => fiber.fail(.domain, "at index is out of bounds"),
                     };
-                    // Eight loads a trip, written out: LLVM 22 (Zig 0.17.1)
-                    // no longer unrolls this loop and runs one a trip.
+                    // The loop writes out eight loads per iteration, because
+                    // LLVM 22 (Zig 0.17.1) does not unroll it and would run
+                    // one load per iteration.
                     var at: usize = 0;
                     while (at + 8 <= out.len) : (at += 8) {
                         inline for (0..8) |lane| out[at + lane] = source[@intCast(indices[at + lane])];
                     }
-                    for (out[at..], indices[at..]) |*slot, position| slot.* = source[@intCast(position)];
+                    for (out[at..], indices[at..]) |*target, position| target.* = source[@intCast(position)];
                 },
                 .cons => |cons| {
                     var from = range.start;
@@ -3234,12 +3316,13 @@ fn CopyKernels(comptime kind: value.HeapKind, comptime other_kind: value.HeapKin
     };
 }
 
-/// A typed copy starts when every operand shares one leaf representation,
-/// through the kernel executor (support.Kernel). Each start returns false
-/// without consuming anything when they do not, leaving a
-/// mixed-representation move to the generic path. The caller knows
-/// its copy's shape, so each shape has its own start and lists exactly its
-/// operands.
+/// Starts a typed copy of one source and returns true. A typed copy starts,
+/// through the kernel executor (`support.Kernel`), only when every operand
+/// shares one leaf representation. When the operands do not, each start
+/// function returns false without consuming anything, and the generic path
+/// performs the mixed-representation move. The caller knows the shape of its
+/// copy, so each shape has its own start function, which takes exactly that
+/// shape's operands.
 fn startTypedSlice(fiber: *Fiber, source_owner: *heap.OwnedValue, shape: CopyShape, length: usize) MachineError!bool {
     if (length == 0) return false;
     const source = source_owner.borrow();
@@ -3281,10 +3364,11 @@ fn startTypedConcat(
     return false;
 }
 
-/// `cons` of an atom onto a list, as a typed copy when the atom and the
-/// list's elements join into one leaf representation (see `CopyKernels`); onto
-/// an empty list, the leaf the atom alone makes. False otherwise, for the
-/// generic path.
+/// Starts `cons` of an atom onto a list as a typed copy and returns true, when
+/// the atom and the list's elements join into one leaf representation (see
+/// `CopyKernels`). Onto an empty list, the result is the leaf that the atom
+/// alone determines. Otherwise the function returns false, and the caller
+/// takes the generic path.
 fn startTypedCons(fiber: *Fiber, item: Value, collection: *heap.OwnedValue) MachineError!bool {
     const atom_kind = list.ListProfile.of(item).heapKind();
     const count: usize = @intCast(collection.borrow().list.length());
@@ -3303,10 +3387,12 @@ fn startTypedCons(fiber: *Fiber, item: Value, collection: *heap.OwnedValue) Mach
     return false;
 }
 
-/// `cons`: a typed copy when the atom and the list join into one leaf, a
-/// short spine built in place, and otherwise the boxed copy every mixed move
-/// takes, profiled into its result. The head enters as data (`popDatum`), so
-/// the built list pushes it whatever it is.
+/// Implements `cons`. The function uses a typed copy when the atom and the
+/// list join into one leaf. Otherwise it builds a short generic list in place
+/// when it can, and in the remaining cases it takes the boxed copy that every
+/// mixed move takes, profiled into its result. The head is popped as data
+/// (`popDatum`), so evaluating the built list pushes the head, whatever it
+/// is.
 fn consPrimitive(fiber: *Fiber) MachineError!void {
     try fiber.require(2);
     var collection = try fiber.popList();
@@ -3322,28 +3408,30 @@ fn consValues(fiber: *Fiber, item: *heap.OwnedValue, collection: *heap.OwnedValu
     try ListCopyDriver.installCons(fiber, item, collection);
 }
 
-/// The longest tail a spine `cons` copies where the word is invoked. Below
-/// it the copy is a fixed handful of slot writes, so it needs neither the
-/// copy driver nor the materializer's profiling pass.
+/// The longest tail that a generic-list `cons` copies directly in the
+/// primitive. Up to this length, the copy is a few element writes, so it needs
+/// neither the copy driver nor the materializer's profiling pass.
 const small_spine_cons = 16;
 
-/// `item` onto a short list when the result is a generic spine whatever the
-/// tail holds: a head no leaf can hold (a list, symbol, dict, ...) decides
-/// the representation by itself. One allocation: the head takes the first
-/// slot and each tail element is retained into the next. Quotations built by
-/// partial application, `x (q) cons`, are the common case.
+/// Places `item` onto a short list and returns true, when the result is a
+/// generic list whatever the tail holds. This happens when no leaf can hold
+/// the head, as for a list, a symbol, or a dictionary, because the head then
+/// decides the representation by itself. The function makes one allocation:
+/// the head takes the first element, and each tail element is retained into
+/// the next. The common case is a quotation built by partial application,
+/// `x (q) cons`.
 fn consSmallSpine(fiber: *Fiber, item: *heap.OwnedValue, collection: *heap.OwnedValue) error{OutOfMemory}!bool {
     if (list.ListProfile.of(item.borrow()).kind != .mixed) return false;
     const tail = collection.borrow();
     const count: usize = @intCast(tail.list.length());
     if (count > small_spine_cons) return false;
     var builder = try heap.ListBuilder(.generic_spine).initCode(fiber.allocator, count + 1, count + 1, .none);
-    const slots = builder.items()[0 .. count + 1];
-    slots[0] = item.take();
-    for (slots[1..], 0..) |*slot, index| {
+    const filled = builder.items()[0 .. count + 1];
+    filled[0] = item.take();
+    for (filled[1..], 0..) |*target, index| {
         const element = list.atUnchecked(tail, index);
         heap.retainValue(element);
-        slot.* = element;
+        target.* = element;
     }
     const header = builder.finish();
     fiber.pushOwned(.{ .list = header }) catch |err| {
@@ -3353,9 +3441,9 @@ fn consSmallSpine(fiber: *Fiber, item: *heap.OwnedValue, collection: *heap.Owned
     return true;
 }
 
-/// A nested typed index list over a typed source, gathered as one leaf kernel
-/// inside the index cursor, or null when either is not a typed leaf. The
-/// kernel checks each index in order, as the per-element walk would.
+/// Gathers a nested typed index list from a typed source as one leaf kernel
+/// inside the index cursor. Returns null when either list is not a typed leaf.
+/// The kernel checks each index in order, as the per-element walk would.
 fn startNestedGather(fiber: *Fiber, source: Value, indices: Value) MachineError!?support.NestedOutcome {
     if (source != .list or indices != .list) return null;
     const length: usize = @intCast(indices.list.length());

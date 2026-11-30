@@ -389,7 +389,9 @@ const CooperativeResource = ecl.Port(.{
                     state.finalization = .retiring;
                 },
                 .retiring => {
-                    // Bounded private retirement keeps committed execution alive.
+                    // After the commit, the finalizer retires its private
+                    // state in bounded slices, and the committed execution
+                    // stays alive across them.
                     if (state.final_slices != 0) {
                         state.final_slices -= 1;
                         return .yielded;
@@ -480,7 +482,8 @@ const ActivityResource = ecl.Port(.{
             if (context.instance(Instance) != state.instance) return error.InvalidValue;
             const input = try context.endpoint(ActivityResource, .input);
             const output = try context.endpoint(ActivityResource, .output);
-            // Possessing an activity context does not grant another pump's endpoint.
+            // An activity context does not give access to the endpoint of
+            // another pump.
             if (context.endpoint(ActivityResource, .ready)) |_| return error.InvalidValue else |err| if (err != error.InvalidValue) return err;
             if (state.mode == 6) {
                 try output.write(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });

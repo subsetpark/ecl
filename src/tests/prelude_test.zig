@@ -10,10 +10,10 @@ const heap = @import("../heap.zig");
 
 test "embedded prelude exposes source bodies and derived dataflow" {
     try support.expectStacks(&.{
-        // The prelude's source bodies were asserted here by extracting them
-        // with `body`. Nothing extracts a published body now, and the claim was
-        // redundant: each definition is pinned behaviorally and `see` renders
-        // the stored body wherever a rendering is asserted.
+        // These cases do not extract the prelude's source bodies, because no
+        // word extracts a published body. Each definition is instead checked
+        // by its behavior, and wherever a test asserts a rendering, `see`
+        // renders the stored body.
         .{ .name = "pack", .source = "1 2 3 4 4 pack", .expected = "[1 2 3 4]" },
         .{ .name = "collect", .source = "9 (1 2 3 +) collect", .expected = "9 [1 5]" },
         .{
@@ -242,7 +242,7 @@ fn expectInvalidPrelude(source: []const u8) !void {
         "invalid-prelude.ecl",
         source,
     ));
-    // A failed prelude leaves core unfrozen: it still accepts a definition.
+    // A failed prelude leaves core unsealed: it still accepts a definition.
     const definition = try env.Definition.create(allocator, .{ .builtin = stillWritable }, .{ .root = .core });
     try building.corePublisher().publish(try intern.internNamespace("still-writable"), definition);
 }
@@ -315,20 +315,22 @@ test "embedded definitions retain provenance and deferred words stay absent" {
 }
 
 test "embedded definitions retain core resolution under session shadowing" {
-    // `wrap` is `(() cons)`. It was published against core alone, so a session
-    // redefinition of `cons` shadows the name for session code without
-    // rewriting what an already-evaluated definition mentioning `wrap` means.
+    // `wrap` is `(() cons)`, and its words were written in core. Therefore a
+    // session definition of `cons` shadows the name for session code, but it
+    // does not change what an existing definition that uses `wrap` does.
     try support.expectStack("(pop pop 42) `cons def 1 wrap", "[1]");
     try support.expectStack("(1 wrap) `first-defined def (pop pop 42) `cons def first-defined", "[1]");
-    // The session's own reference to the same name does see its redefinition:
-    // late binding is untouched, only the chain each binding resolves in.
+    // A word written in the session does resolve to the session's definition.
+    // Lookup is still late-bound; the only difference is the root that each
+    // word occurrence resolves in.
     try support.expectStack("(pop pop 42) `cons def 1 [] cons", "42");
-    // Adopting the new behavior is redefining the prelude word itself. The new
-    // body is a session definition, so it resolves in the session and shadows
-    // the prelude one for session callers.
+    // To make `wrap` use the new `cons`, a program redefines `wrap` itself. The
+    // new body is a session definition, so its words resolve in the session,
+    // and it shadows the prelude's `wrap` for session callers.
     try support.expectStack("(pop pop 42) `cons def (() cons) `wrap def 1 wrap", "42");
-    // A quotation still resolves where its invoker runs, so a combinator sees
-    // the definitions of whoever called it rather than core's.
+    // A quotation's words resolve in the root where the quotation was written.
+    // Therefore a quotation that session code passes to a combinator reaches
+    // the session's definitions, not core's.
     try support.expectStack("(pop pop 42) `+ def [1 2 3] 0 (+) fold", "42");
     try support.expectStack("(7) `mine def [1 2] (pop mine) each", "[7 7]");
 }
@@ -337,12 +339,14 @@ test "embedded quotation literals retain core resolution under session shadowing
     // `all?` is `(|l q| l q each 1 (and) fold)`. Its own `(and)` was written
     // in the prelude, so a session `and` cannot reach it.
     try support.expectStack("(pop pop 42) `and def [1 1] (1 =) all?", "1");
-    // `over` is `(swap dup (swap) dip)`, so a session `swap` cannot either.
+    // `over` is `(swap dup (swap) dip)`, so a session `swap` cannot reach its
+    // words either.
     try support.expectStack("(pop pop 99) `swap def 1 2 over", "1 2 1");
-    // The caller's half of the same activation is untouched: `all?` hands
-    // `each` the predicate the session wrote, which still resolves there.
+    // The caller's quotation is unaffected: `all?` passes `each` the predicate
+    // that the session wrote, and the predicate's words still resolve in the
+    // session.
     try support.expectStack("(1 =) `one? def [1 1] (one?) all?", "1");
-    // Redefining the prelude word is still how new behavior is adopted: the
-    // replacement is a session definition and resolves in the session.
+    // To make `all?` use the new `and`, a program redefines `all?` itself. The
+    // replacement is a session definition, so its words resolve in the session.
     try support.expectStack("(pop pop 42) `and def (|l q| l q each 1 (and) fold) `all? def [1 1] (1 =) all?", "42");
 }

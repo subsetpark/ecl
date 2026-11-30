@@ -1,5 +1,5 @@
-//! Module construction: re-scoping a `@defm` body, sealing the image it
-//! stages, and publishing it.
+//! Module construction. This file relinks the body of a `@defm`, seals the
+//! image that the body fills, and registers the sealed image.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -14,41 +14,45 @@ const Construction = machine.Construction;
 const MachineError = machine.MachineError;
 const WorkProgress = machine.WorkProgress;
 
-/// Opens a construction boundary for `@defm`. The name has already been
-/// validated; the body evaluates against a fresh image, and completion
-/// publishes that image under the name and `provenance`, what the unit that
-/// ran `@defm` may register. The image retains `doc`; the caller
-/// keeps its own reference. Consumes `body_header` on success and failure.
+/// Starts the construction of a module for `@defm`. The caller must already
+/// have validated `name`. The body runs against a new, empty image. When the
+/// body finishes, the image is registered under `name` with `registrant`,
+/// which is the set of module names that the unit running `@defm` may
+/// register.
+///
+/// Ownership: the image takes its own reference to `doc`, and the caller
+/// keeps its reference. This function takes ownership of `body_header` on
+/// success and on failure.
 pub fn begin(
     via: *Construction,
     name: intern.ModuleName,
     body_header: *Header,
     doc: ?*env.DocumentationString,
-    provenance: modules.RegistrationProvenance,
+    registrant: modules.Registrant,
 ) MachineError!void {
     const fiber = via.fiber();
     var body = heap.Owned(*Header).init(body_header);
     defer body.deinit(fiber.releases, fiber.allocator);
     const registry = fiber.inherited.registry;
     const word = fiber.active_word;
-    const scope = try fiber.environment.moduleScope(name);
-    var candidate = try registry.createImage(scope, provenance);
+    const identity = try fiber.environment.moduleRoot(name);
+    var candidate = try registry.createImage(identity, registrant);
     errdefer candidate.deinit();
     if (doc) |document| candidate.document(document);
-    // Every word in the body refers to the module by name. A specialized
-    // leaf holds no symbol and no container, so it opens the boundary
-    // unchanged in this step; any other body is re-scoped, which is
-    // user-sized and therefore ordinary resumable scheduler work: the driver
-    // holds the candidate image and the source body until the copy is
-    // finished and the boundary can open.
+    // Every word in the body must refer to the module's root, so the body is
+    // relinked. A specialized leaf holds no symbol and no nested list, so it
+    // opens the boundary unchanged in this step. Any other body has a size
+    // that the program determines, so relinking it is resumable scheduler
+    // work. The driver holds the candidate image and the source body until
+    // the relinked copy is finished and the boundary can open.
     if (body.borrow().kind() != .generic_spine)
         return via.openImageBoundary(&candidate, word, body.take());
-    var cursor = heap.Owned(spans.SpanArchive.RescopeCursor).init(
-        try fiber.archive.rescopeCursor(body.take(), fiber.rootLinker(scope.id)),
+    var cursor = heap.Owned(spans.SpanArchive.RelinkCursor).init(
+        try fiber.archive.relinkCursor(body.take(), fiber.rootLinker(identity.id)),
     );
     defer cursor.deinit(fiber.releases, fiber.allocator);
     try via.startDriver(ConstructionDriver{
-        .state = .init(.{ .rescope = .{
+        .state = .init(.{ .relink = .{
             .image = .init(candidate.move()),
             .cursor = .init(cursor.take()),
         } }),
@@ -56,7 +60,8 @@ pub fn begin(
     });
 }
 
-/// Drives one registry publication, mapping its refusals to language errors.
+/// Advances one registration by one step. A refusal from the registry
+/// becomes a language failure.
 fn advanceRegistration(
     fiber: *Fiber,
     cursor: *modules.Registry.RegistrationCursor,
@@ -70,24 +75,25 @@ fn advanceRegistration(
     };
 }
 
-/// The user-sized half of opening a module construction: re-scoping its
-/// body.
+/// The part of opening a module construction whose size the program
+/// determines: relinking the body.
 ///
-/// It is proportional to what the program wrote, so it may not run to
-/// completion inside one scheduler step. The candidate image and the source
-/// body are held here meanwhile, so abandoning the fiber at any point releases
-/// both through field ownership and publishes nothing.
+/// The work is proportional to what the program wrote, so it may not finish
+/// within one scheduler step. Meanwhile, this driver holds the candidate
+/// image and the source body in its fields. Therefore, if the fiber is
+/// abandoned at any point, the driver's fields release both, and nothing is
+/// published.
 const ConstructionDriver = struct {
     pub const address_stable_driver = {};
     pub const ownership: heap.DriverOwnership = .fields;
     const State = union(enum) {
-        /// The re-scoping pass owns its source body, and the candidate image
-        /// waits for the copy it will run.
-        rescope: struct {
+        /// The relink cursor owns the source body. The candidate image waits
+        /// for the relinked copy that it will run.
+        relink: struct {
             image: heap.Owned(modules.OwnedImage),
-            cursor: heap.Owned(spans.SpanArchive.RescopeCursor),
+            cursor: heap.Owned(spans.SpanArchive.RelinkCursor),
         },
-        /// The boundary exists; completion is polled in the next step.
+        /// The boundary is open. The next step checks for completion.
         opened,
 
         pub fn deinit(
@@ -96,9 +102,9 @@ const ConstructionDriver = struct {
             allocator: std.mem.Allocator,
         ) void {
             switch (self.*) {
-                .rescope => |*rescope| {
-                    rescope.cursor.deinit(releases, allocator);
-                    rescope.image.deinit(releases, allocator);
+                .relink => |*relink| {
+                    relink.cursor.deinit(releases, allocator);
+                    relink.image.deinit(releases, allocator);
                 },
                 .opened => {},
             }
@@ -107,25 +113,27 @@ const ConstructionDriver = struct {
     };
 
     state: heap.Owned(State),
-    /// The word that opened the construction, captured because the boundary is
-    /// opened in a later step than the one that dispatched it.
+    /// The word that started the construction. The driver stores it because
+    /// the boundary opens in a later step than the step that dispatched the
+    /// word.
     word: intern.TraceWord,
 
     pub fn advance(via: *Construction, self: *ConstructionDriver) MachineError!WorkProgress {
         const fiber = via.fiber();
         switch (self.state.borrowMut().*) {
-            .rescope => |*rescope| {
-                const progress = try rescope.cursor.borrowMut().advance(fiber.workBudget());
+            .relink => |*relink| {
+                const progress = try relink.cursor.borrowMut().advance(fiber.workBudget());
                 const copy = switch (progress) {
                     .pending => return .stepped,
                     .complete => |header| header,
                 };
-                rescope.cursor.deinit(fiber.releases, fiber.allocator);
-                // The open consumes the copy on success and failure alike, and
-                // the image only once the boundary owns it; on failure the
-                // image stays here for the state's own release.
-                try via.openImageBoundary(rescope.image.borrowMut(), self.word, copy);
-                rescope.image.deinit(fiber.releases, fiber.allocator);
+                relink.cursor.deinit(fiber.releases, fiber.allocator);
+                // `openImageBoundary` takes ownership of the copy on success
+                // and on failure. It takes ownership of the image only once the
+                // boundary holds it, so on failure the image stays here and the
+                // state's `deinit` releases it.
+                try via.openImageBoundary(relink.image.borrowMut(), self.word, copy);
+                relink.image.deinit(fiber.releases, fiber.allocator);
                 self.state.borrowMut().* = .opened;
                 return .stepped;
             },
@@ -137,23 +145,25 @@ const ConstructionDriver = struct {
     }
 };
 
-/// Begins sealing the module whose construction boundary is the top frame,
-/// once its body has run: the boundary closes and hands its image to the
-/// sealing driver. A module body defines words and keeps no state, so a
-/// residual operand window is refused before anything is sealed.
+/// Starts sealing the module whose construction boundary is the top frame,
+/// after its body has run. The boundary closes and passes its image to the
+/// sealing driver. A module body defines words and keeps no state. Therefore,
+/// if the body left values on the operand stack above the boundary's floor,
+/// closing the boundary fails before anything is sealed.
 pub fn startSeal(via: *Construction) MachineError!void {
     var image = try via.closeBoundary();
     const group = image.groupCursor();
     try via.startDriver(ModuleSealDriver{ .image = .init(image.move()), .phase = .init(.{ .group = group }) });
 }
 
-/// Turns a module's staged names into its directory, warns of the core words
-/// the directory shadows, and hands the sealed image to registration. The
-/// image owns every staged definition, so a failure leaves nothing for this
-/// driver to release but the image.
+/// Turns a module's staged names into its directory, warns about the core
+/// words that the directory shadows, and passes the sealed image to
+/// registration. The image owns every staged definition, so after a failure
+/// the image is the only thing that this driver must release.
 const ModuleSealDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
-    // Fields are released last to first: the phase borrows the image.
+    // Fields are released from last to first, because the phase holds a
+    // borrowed pointer into the image.
     image: heap.Owned(modules.OwnedImage),
     phase: heap.Owned(Phase),
 
@@ -192,8 +202,9 @@ const ModuleSealDriver = struct {
                 .pending => {},
                 .item => |entry| {
                     const owned = self.image.borrowMut();
-                    // Shadowing in a shipped module is deliberate.
-                    if (owned.provenance() != .standard_library)
+                    // A standard-library module shadows core words
+                    // deliberately, so it gets no warning.
+                    if (owned.registrant() != .standard_library)
                         fiber.warnCoreShadowing(entry.key, owned.moduleName());
                 },
                 .complete => {
@@ -202,7 +213,8 @@ const ModuleSealDriver = struct {
                     var sealed = heap.Owned(modules.SealedImage).init(built.seal());
                     errdefer sealed.deinit(fiber.releases, fiber.allocator);
                     const driver = try fiber.allocator.create(ModuleCompletionDriver);
-                    // The cursor owns the sealed image from here; nothing can fail after.
+                    // From here, the cursor owns the sealed image. Nothing
+                    // after this point can fail.
                     driver.* = .{
                         .cursor = .init(fiber.inherited.registry.registrationCursor(sealed.take())),
                     };
@@ -215,7 +227,7 @@ const ModuleSealDriver = struct {
     }
 };
 
-/// Publishes a sealed image through the registry as resumable work.
+/// Registers a sealed image with the registry, as resumable work.
 const ModuleCompletionDriver = struct {
     pub const address_stable_driver = {};
     pub const ownership: heap.DriverOwnership = .fields;

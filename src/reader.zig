@@ -1,4 +1,5 @@
-//! Public reader facade over the single resumable implementation.
+//! The public interface of the reader. It re-exports the declarations of
+//! `reader_cursor.zig`, which holds the only reader implementation.
 const types = @import("reader_types.zig");
 const implementation = @import("reader_cursor.zig");
 
@@ -14,41 +15,47 @@ pub const ReadResult = types.HostReadResult;
 pub const ReadCursor = implementation.ReadCursor;
 pub const ReadProgress = implementation.ReadProgress;
 
-/// Accumulated source for a partly typed submission, and the only way to ask where
-/// a cursor sits inside one. Callers that need to know whether they are in a
-/// string, a character literal, or a comment ask the tokenizer that decides
-/// it, rather than re-deriving the answer from a second scanner.
+/// The source accumulated for a submission that the user has partly typed. It
+/// is the only interface that reports the lexical context at a position inside
+/// that source. A caller that needs to know whether a position is in a string,
+/// a character literal, or a comment queries the reader's tokenizer through
+/// this type, instead of scanning the source with a second scanner.
 pub const PendingSubmission = implementation.PendingSubmission;
 
-/// The module constructor, whose operands end in a literal name.
+/// Whether `bytes` spells `@defm`, the module constructor. The operands of
+/// `@defm` end with a literal module name.
 fn isRegistrationWord(bytes: []const u8) bool {
     const std = @import("std");
     return std.mem.eql(u8, bytes, "@defm");
 }
 
-/// Inert inspection of already parsed top-level forms. Feed each form once,
-/// in source order. Only a literal symbol immediately preceding `@defm` is
-/// discoverable; nested quotations and computed names are not declarations
-/// visible to discovery. Names are returned verbatim, including duplicates:
-/// namespace and export validation belong to the consumer's schema.
-/// This scanner owns no values and does no evaluation or nested traversal.
+/// A scanner that finds module declarations among top-level forms that have
+/// already been parsed. The caller passes each form to `feed` once, in source
+/// order. The scanner finds a declaration only when a quoted symbol
+/// immediately precedes `@defm`. It does not find declarations inside nested
+/// quotations, and it does not find computed names. The scanner returns names
+/// verbatim, including duplicates, because the consumer's schema validates
+/// namespaces and exports. The scanner owns no values, evaluates nothing, and
+/// does not descend into nested lists.
 pub const DeclarationScan = struct {
-    /// The form before the current one, when it is a quoted symbol: a
-    /// registration's name arrives that way ahead of `@defm`.
+    /// The interned name of the previous form when that form is a quoted
+    /// symbol, and null otherwise. A registration's name is written as a
+    /// quoted symbol immediately before `@defm`.
     previous_quoted: ?u32 = null,
 
     pub fn feed(self: *DeclarationScan, form: Value) ?u32 {
         const intern = @import("intern.zig");
         const value_module = @import("value.zig");
         const declared = self.previous_quoted;
-        const quoted = form == .symbol and value_module.isQuotedSlot(form.symbol.slot);
+        const quoted = form == .symbol and value_module.isQuotedLink(form.symbol.link);
         self.previous_quoted = if (quoted) form.symbol.name else null;
         if (form == .symbol and !quoted and isRegistrationWord(intern.get(form.symbol.name))) return declared;
         return null;
     }
 };
 
-/// Synchronous hosts drive the same explicit continuation to completion.
-/// Scheduler callers retain the cursor and advance it in bounded slices.
+/// Reads a whole source synchronously, by advancing a `ReadCursor` until the
+/// read completes. Callers on the scheduler instead keep a `ReadCursor` and
+/// advance it in bounded steps.
 pub const read = implementation.read;
 pub const readCode = implementation.readCode;

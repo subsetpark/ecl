@@ -30,9 +30,10 @@ test "line editor: a splice never leaves the cursor inside a scalar" {
     var buffer = try line_editor.EditBuffer.init(std.testing.allocator);
     defer buffer.deinit();
 
-    // Inserting a lead byte in front of a stranded continuation byte forms a
-    // scalar across the insertion seam. The cursor has to end after it, or a
-    // later backspace would split well-formed UTF-8 back into rubble.
+    // A continuation byte that has no lead byte becomes part of a scalar when
+    // a lead byte is inserted in front of it. The cursor must end after the
+    // whole scalar. Otherwise a later backspace would split the well-formed
+    // UTF-8 back into malformed bytes.
     try buffer.insert("\x80");
     buffer.moveHome();
     try buffer.insert("\xc2");
@@ -41,7 +42,7 @@ test "line editor: a splice never leaves the cursor inside a scalar" {
     buffer.backspace();
     try std.testing.expectEqualStrings("", buffer.bytes());
 
-    // The same seam on the left of a deletion.
+    // The same case, where the scalar forms on the left of a deletion.
     try buffer.set("\xc2A\x80");
     buffer.moveHome();
     buffer.moveRight();

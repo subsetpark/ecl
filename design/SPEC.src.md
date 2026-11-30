@@ -18,8 +18,8 @@ interpretation.
 
 Values are immutable. Bindings associate names with executable bodies and may
 be replaced without mutating either the old body or values that refer to its
-name. Word occurrences retain the scope their names are resolved in. Each word
-is resolved in its own scope when it is reached, so a replacement reaches every
+name. Word occurrences retain the namespace their names are resolved in. Each word
+is resolved in its own namespace when it is reached, so a replacement reaches every
 later call, including calls from code defined before it.
 
 A unit is the boundary of failure and operand-stack rollback. Modules register
@@ -38,17 +38,17 @@ A **form** is a grammatical source construct. Reading a form produces an ECL
 whose identity is its kind and spelling. A **word occurrence** is a stored word
 together with any resolution and provenance metadata assigned to that
 occurrence. A **quotation** is a list applied as a program. A **binding**
-associates a name with an executable body and metadata. A **scope** is a
+associates a name with an executable body and metadata. A **namespace** is a
 binding map with a fixed parent. An **activation** is one invocation of a
 binding. A **module image** is the immutable code and definitions `@defm`
-constructs; a **registration** is the named slot through which an image is
-published and invoked.
+constructs; a **registration** is the named holder, one per module name,
+through which an image is published and invoked.
 
 ## Source language
 
 ### Source text
 
-- Source is UTF-8. Invalid UTF-8 is a `` `parse `` error.
+- Source is UTF-8. Reading invalid UTF-8 raises a `` `parse `` error.
 - `#` begins a comment that runs to end of line, outside strings. Shebang
   lines are therefore comments.
 - Tokens are separated by whitespace: Unicode whitespace, plus comma —
@@ -57,8 +57,9 @@ published and invoked.
 - `|` is a reserved delimiter: legal only as the locals markers
   immediately after `(` or `[` (see Forms); anywhere else it is a parse
   error.
-- Every reader-produced token carries provenance (source name, line,
-  column), which surfaces in error dicts when known.
+- Every token that the reader produces records its provenance (source name,
+  line, and column), and error dicts include that provenance when it is
+  known.
 
 ### Tokens
 
@@ -202,9 +203,10 @@ produces a scalar boolean or boolean mask (see Pervasion). For example,
 
 - `cmp` is a three-way total ordering (−1/0/1) on numbers, chars (by
   codepoint), and lists, which order lexicographically by their elements' `cmp`
-  and then by length; strings are lists of chars. Anything else, including
-  cross-kind pairs, is a `` `type `` error, but two lists compare only through
-  their first unequal element pair. `grade` orders by this ordering.
+  and then by length; strings are lists of chars. Any other operands,
+  including a pair of different kinds, raise a `` `type `` error. However, two
+  lists compare only through their first unequal element pair, so the elements
+  after that pair are never compared. `grade` orders by this ordering.
 - A dictionary has no entry order. Every enumeration of one dictionary value
   (`dict.keys`, `dict.vals`, `dict.pairs`, `each`, printing) visits its
   entries in the same unspecified order, so its keys and values correspond by
@@ -232,7 +234,7 @@ Reflection operations inspect binding metadata through separate mechanisms.
 
 ### Resolution
 
-Every word is resolved when it is reached, in the scope that occurrence was
+Every word is resolved when it is reached, in the namespace that occurrence was
 written in (see [Where a word resolves](#where-a-word-resolves)), against the current definitions and module
 registrations. This holds alike for top-level source, for definition bodies,
 and for every quotation applied at run time, by `apply`, a combinator,
@@ -258,21 +260,21 @@ any lookup before then.
 
 A body running when a word it calls is replaced may run the old definition for
 earlier calls and the new one for later ones. There is no historical view: a
-unit, a task, and an `@attempt` see the definitions current as each word is
-reached. Explicit operations on names — `execute`, `doc`, `effect`, and
-`see` — resolve the supplied symbol in its own scope against the current
+unit, a task, and an `@attempt` each use the definitions that are current when
+each word is reached. Explicit operations on names — `execute`, `doc`, `effect`, and
+`see` — resolve the supplied symbol in its own namespace against the current
 definitions each time they run. 
 
 A word written in a module resolves in the module as registered when the word
 is reached, as a qualified name does. Re-registering a module therefore reaches
 code of the module that is already running and quotations that escaped it, and
-a word the new registration no longer defines resolves in core or is
-`` `undefined-word `` where it is reached.
+a word that the new registration no longer defines resolves in core, or
+raises `` `undefined-word `` where it is reached.
 
 A reader-produced aggregate may separately retain **source spans**, which
 record where the aggregate and its reader-built descendants were read. Spans
-support diagnostics and reflection; they are not an AST, a captured
-environment, or a quotation-wide resolution scope. Runtime aggregate
+support diagnostics and reflection. They are not an AST, a captured
+environment, or a resolution namespace for a whole quotation. Runtime aggregate
 reconstruction does not acquire spans. Resolution context, spans, and
 provenance are semantic metadata on stored occurrences and aggregates, but
 none is part of value identity.
@@ -287,7 +289,7 @@ running. `raise` initiates that propagation from an error value, and `fail` is
 sugar for raising an error whose kind is `` `user `` and whose message is the
 supplied string.
 
-Failure is observed as data only outside an explicit boundary: `@attempt`, or
+A program receives a failure as data only outside an explicit boundary: `@attempt`, or
 the concurrent `@spawn`/`task.await` path, returns `{ok (values)}` after
 success or `{err error}` after failure. Each envelope is an ordinary dictionary
 and is the boundary's only result value. The REPL is the implicit top-level
@@ -300,7 +302,7 @@ represented by an absent field, never by a nil value. Runtime-assembled code
 has no source position by construction, and no host exception or host stack
 frame is exposed as ECL error data.
 
-An error built from a failure records where it happened. `'data` carries
+An error built from a failure records where it happened. `'data` contains
 `'source`, `'line`, and `'col` for the failure's position, and `'sites`, a
 list parallel to `'trace` giving each entry's call site as a dictionary of
 the same three fields, empty where no position is known. A word whose body
@@ -406,9 +408,9 @@ the restored state. On 0, `pre` runs from the restored state, the recursive
 descent begins from `pre`'s resulting stack, and `post` runs after that descent
 returns. Consequently the four applications share ambient stack state
 intentionally; none has an isolated quotation contract. Fewer than four
-operands is `` `underflow ``, a non-quotation parameter is `` `type ``, and a
-missing or non-boolean predicate result follows the ordinary guard ``
-`underflow ``/`` `type `` behavior.
+operands raise `` `underflow ``, a parameter that is not a quotation raises
+`` `type ``, and a missing or non-boolean predicate result follows the
+ordinary guard behavior, raising `` `underflow `` or `` `type ``.
 
 #### The `@` spelling convention
 
@@ -428,11 +430,11 @@ execution context rather than consumed from the operand stack. `*file*` returns
 the source name attached to its currently executing reader-authored occurrence;
 a definition therefore keeps reporting the file that authored its body when
 another file calls it. Runtime-assembled code has no source provenance, so
-`*file*` is `` `domain `` there rather than falling back to its caller.
+`*file*` raises `` `domain `` there rather than falling back to its caller.
 `*module*` returns the name of the module whose code is running, the name
 `@defm` published it under even when the call came through an import, including
-a construction body that has not yet published; at the root there is no module
-and it is `` `domain ``. The stars are ordinary word characters with no reader
+a construction body that has not yet published. At the root there is no
+module, so `*module*` raises `` `domain ``. The stars are ordinary word characters with no reader
 meaning, and the convention applies to shipped vocabulary without reserving the
 spelling from user definitions.
 
@@ -442,15 +444,15 @@ A unit started by `@attempt`, `@spawn`, `@defm`, or `@load` begins on an empty
 stack, and one started by `@give` begins on the ports it was given, in list
 order. 
 
-## Bindings and scope
+## Bindings and namespaces
 
-### Scopes and names
+### Namespaces and names
 
-Definitions live in *scopes*, each a place definitions are current in. There
+Definitions live in *namespaces*, each a place definitions are current in. There
 are three kinds:
 
 ```text
-core           frozen; primitives and the prelude
+core           sealed; primitives and the prelude
 session        → core
 module         → core; one per module name, holding its current registration
 ```
@@ -461,10 +463,11 @@ core if it's not found. If resolution fails it produces an `` `undefined-word ``
 error (see Core evaluation). Names are introduced and replaced, never
 removed. 
 
-Session-authored code may therefore shadow core definitions. A module
-sees the public and private bindings of its current registration followed by
-core and never sees the invoking session. Core and prelude definitions resolve in core. There are no
-other scopes.
+Session-authored code may therefore shadow core definitions. A word written
+in a module resolves against the public and private bindings of the module's
+current registration, then against core, and never against the invoking
+session. Core and prelude definitions resolve in core. There are no
+other namespaces.
 
 `core` is a reserved qualifier. A qualified word whose
 module segment is `core` resolves its binding segment in core alone,
@@ -483,39 +486,40 @@ core word.
 
 Standard-library module names are reserved too. Only the standard library
 registers them, so a qualified name under one means the embedded module in
-every scope, whether or not it has loaded; an implementation may load it on
-first use. `@defm` with a standard-library module name is `` `domain ``. A
+every namespace, whether or not it has loaded; an implementation may load it on
+first use. `@defm` with a standard-library module name raises
+`` `domain ``. A
 dotted name below one, such as `dict.extra`, is an ordinary module name.
 
-Every activation has a **current scope**. A word belonging to a module runs with
-that module as its current scope; every other word, whether a session
-definition, a core primitive, or a prelude word, runs in its caller's scope.
-Outside any module word the current scope is the session, or the module under
-construction in a module's construction body. The current scope decides where
-definition words write, what `*module*` reports, and the scope a symbol built at
+Every activation has a **current namespace**. A word belonging to a module runs with
+that module as its current namespace; every other word, whether a session
+definition, a core primitive, or a prelude word, runs in its caller's namespace.
+Outside any module word the current namespace is the session, or the module under
+construction in a module's construction body. The current namespace decides where
+definition words write, what `*module*` reports, and the namespace a symbol built at
 run time links to. A core word such as `*module*` written in an escaped
-quotation runs in its caller's scope, so it reports the caller's module, or is
-`` `domain `` when the current scope is the session.
+quotation runs in its caller's namespace, so it reports the caller's module, or
+raises `` `domain `` when the current namespace is the session.
 
 ### Where a word resolves
 
-Every word occurrence resolves first in the scope it was written in, and if
-there's no binding in that scope, then in core.
+Every word occurrence resolves first in the namespace it was written in, and if
+there's no binding in that namespace, then in core.
 
-An occurrence gets its scope in one of three ways:
+An occurrence gets its namespace in one of three ways:
 
-- The reader gives a word the scope its source is read into: the session, or
+- The reader gives a word the namespace its source is read into: the session, or
   core for the prelude.
-- `@defm` gives every word of a module body the module as its scope (see
+- `@defm` gives every word of a module body the module as its namespace (see
   [Construction and definitions](#construction-and-definitions)).
 - A symbol built at run time by `qualify`, `symbol`, `intern`, or native code
-  takes the current scope of the activation that built it, so a quotation
+  takes the current namespace of the activation that built it, so a quotation
   assembled from strings resolves where it was assembled, not where it is
   later called. 
 
-Individual words link to their own scopes; thus a quotation could consist of
+Individual words link to their own namespaces; thus a quotation could consist of
 words which resolve in different contexts. ECL therefore has syntactic closure
-without value capture: a word keeps the scope it was written in, while a
+without value capture: a word keeps the namespace it was written in, while a
 quotation value captures no bindings and no ordinary values.
 
 Two consequences follow:
@@ -530,15 +534,15 @@ but the shadow will only apply within the session.
   1 wrap                                  
 [1] # wrap is defined as (() cons)
   (pop pop 42) `cons def 1 wrap          
-[1] # `cons` has been shadowed in session scope, 
+[1] # `cons` has been shadowed in session namespace, 
     # but wrap was defined in the core and thus retains its semantics
   (pop pop 42) `cons def 1 [] cons
 42 # inside the session, `cons` has a new sense
   (pop pop 42) `cons def (() cons) `wrap def 1 wrap    
-42 # other words defined in the session scope also pick up the new sense
+42 # other words defined in the session namespace also pick up the new sense
 ```
 
-#### Code passed between scopes resolves where it was written 
+#### Code passed between namespaces resolves where it was written 
 
 Any word which takes a quotation can execute the quotation *without* changing
 that quotation's semantics, even if the word and the quotation were defined in
@@ -570,8 +574,8 @@ The annotation is ordinary quotation data and is recognized only when it
 contains a top-level word `--` or `:`. Nested markers and the quoted symbols ``
 `-- ``/`` `: `` are inert. A recognized annotation is validated as a whole
 before the binding publishes: at most one marker of each kind, `--` before `:`,
-and one string after `:`. A malformed recognized annotation is a `` `domain ``
-error. 
+and one string after `:`. A malformed recognized annotation raises a
+`` `domain `` error. 
 
 Annotations are optional everywhere. Module `def`/`defp` accept the same four
 forms as top-level `def`: no annotation, effect only, documentation only, or
@@ -587,7 +591,7 @@ omitted module effect means there is no such check.
 
 The token `...` stands for a variable row: zero or more values whose count
 the effect does not fix. Each portion of an effect may hold one `...`, at any
-position among its named slots: 
+position among its named elements: 
 
 ```ecl
 (result on-ok on-err -- ...) (body) `case def
@@ -603,9 +607,9 @@ These can be combined with ordinary stack effect variables: for instance, `(
 ... x --- )` denotes that the word expects at least one value on the stack, but
 may consume more below it.
 
-#### Quotation slots
+#### Quotation elements
 
-An annotation slot is a word or a nested effect. A nested effect describes the
+An annotation element is a word or a nested effect. A nested effect describes the
 quotation that occupies that position, including an optional label as the
 first element:
 
@@ -617,8 +621,8 @@ first element:
 The words `--`, `:`, and `...` are reserved against binding: they remain
 legal symbol values and can be built into annotations at runtime, but cannot be
 introduced as definitions, values, locals, module names, imports, exports, or
-native entries. Binding attempts are `` `domain ``; use as a local name is a
-parse error. Longer names containing the same punctuation remain legal.
+native entries. An attempt to bind one raises `` `domain ``, and using one
+as a local name is a parse error. Longer names containing the same punctuation remain legal.
 
 ## Pervasion and conformability
 
@@ -658,11 +662,11 @@ into those keys.
   promotion to float or bignum. Scalar and array arithmetic behave identically.
 - `/` is float division. `div` is checked integer division, floored toward
   negative infinity; `mod` is its remainder and takes the sign of the divisor,
-  so `x y div y * x y mod +` is `x`. Division by zero is `` `domain ``.
+  so `x y div y * x y mod +` is `x`. Division by zero raises `` `domain ``.
 - Float arithmetic follows IEEE 754, so a finite computation may produce
   `inf` or `-inf`: overflow (`1e308 10 *`), poles (`0 log` is `-inf`), and
   division of a nonzero number by zero (`1 0 /` is `inf`, `1 -0.0 /` is
-  `-inf`). Any operation whose IEEE result would be NaN is `` `domain `` (e.g.
+  `-inf`). Any operation whose IEEE result would be NaN raises `` `domain `` (e.g.
   `-1 log`, `0 0 /`, `inf -inf +`). NaN therefore never occurs in the
   language.
 - `floor`, `ceil`, and `round` return int64 (`` `overflow `` when the result
@@ -672,14 +676,14 @@ into those keys.
   numeric everywhere (see Equality).
 - The bitwise words `band`, `bor`, `bxor`, `bnot`, `bsl`, and `bsr` read an int
   as its 64-bit two's-complement pattern; they are otherwise int-only, so a
-  float is `` `type `` rather than a coercion. They never overflow — `bsl`
+  float raises `` `type `` rather than being coerced. They never overflow — `bsl`
   truncates bits off the top where `*` would raise. Their `count` operand is the one place they can fail on a value: a shift
-  outside `0..63` is `` `domain ``. They pervade and align dicts like every
+  outside `0..63` raises `` `domain ``. They pervade and align dicts like every
   other pervasive word.
 - The wrapping words `+%`, `-%`, and `*%` are the integer sum, difference, and
   product modulo 2^64 in two's complement: where `+`, `-`, and `*` raise
   `` `overflow ``, they wrap. They are
-  int-only like the bitwise words (a float is `` `type ``), and with
+  int-only like the bitwise words (a float raises `` `type ``), and with
   `band` they give arithmetic modulo any power of two up to 2^64.
 
 ## Randomness
@@ -705,22 +709,23 @@ so composed and decomposed `"café"` have lengths 4 and 5.
 ### Conversions
 
 Conversion between kinds is explicit. `chars` yields a value's text content as
-a string. Bytes that are not valid UTF-8 are `` `domain `` with `` `reason
-`invalid-utf8 ``. `bytes` is the inverse: it encodes a string as UTF-8 and
+a string. For bytes that are not valid UTF-8, `chars` raises `` `domain ``
+with `` `reason `invalid-utf8 ``. `bytes` is the inverse: it encodes a string as UTF-8 and
 returns a byte list unchanged. `int` accepts an int, a string in the
 integer-literal grammar, or a char, whose codepoint it returns. `float` accepts
 a float, an int, or a string in the numeric-literal grammar. `char` accepts a
 char or a string, returned unchanged, an int in the Unicode scalar range, or a
-list of such ints and chars. A string outside the literal grammar is `` `parse
-``; an int outside the scalar range is `` `domain ``; every other operand kind
-is `` `type ``. `str` remains the readable representation and `parse` remains
+list of such ints and chars. A string outside the literal grammar raises
+`` `parse ``, an int outside the scalar range raises `` `domain ``, and every
+other operand kind raises `` `type ``. `str` remains the readable representation and `parse` remains
 the reader; neither is a conversion.
 
 Symbol conversion is split so that programs cannot grow the interned name space
 by accident. `symbol` accepts a symbol unchanged and converts a string only
 when that spelling is already interned, failing `` `domain `` otherwise.
 `intern` accepts the same operands and creates the symbol when the spelling is
-new. Both reject a string that is not a valid symbol spelling as `` `domain ``.
+new. Both raise `` `domain `` for a string that is not a valid symbol
+spelling.
 The interned name space grows only through reading source, `parse`, `intern`,
 and the module loaders; words that materialize values from external data
 produce strings, never symbols. A symbol built from a string is the same value
@@ -735,32 +740,32 @@ registrations. Modules are not values.
 ### Operations
 
 - `@defm` has the signature ``( annotation? body `module-name -- )``. It
-  validates the name before evaluating anything: a non-symbol is `` `type ``; a
-  name that is not a valid module path, the reserved name `core`, or a
-  standard-library module name is `` `domain ``, and in each case the body
-  never runs. With a valid name it runs the body in a fresh, isolated
-  environment, freezes the resulting image (its environment and its
-  definitions), and publishes that image as the registration's new generation.
-  A body that leaves one or more values on its stack is `` `domain `` at
-  completion and publishes nothing. A body failure publishes nothing.
+  validates the name before evaluating anything. A name that is not a symbol
+  raises `` `type ``. A name that is not a valid module path, the reserved
+  name `core`, or a standard-library module name raises `` `domain ``. In
+  each of these cases the body never runs. With a valid name, `@defm` runs the
+  body in a fresh, isolated environment, seals the resulting image (its
+  environment and its definitions), and publishes that image as the
+  registration's new generation. A body that leaves one or more values on its
+  stack raises `` `domain `` at completion and publishes nothing. A body failure publishes nothing.
 - Module annotation never has a stack effect, only a docstring. `` `m
-  module-doc `` returns the current generation's documentation---a module
-  without documentation, or `` `core ``, is `` `domain ``.
+  module-doc `` returns the current generation's documentation. For a module
+  without documentation, or for `` `core ``, it raises `` `domain ``.
 
 <!-- include:modules-model -->
 
 ### Construction and definitions
 
 Inside a module body, `def` and `set` create public bindings, and `defp` and
-`setp` create private ones. Module bindings carry the same optional annotations
+`setp` create private ones. Module bindings accept the same optional annotations
 as top-level ones, so a module word may be unannotated, documentation-only,
 effect-only, or both.
 
 Executing a module body constructs a fresh image. `@defm` creates the image,
-and gives every word in the body the module as its scope. This is how new,
-bounded scopes are created, without introducing lexical scoping. Instead, each
-module scope has a simple, two-part resolution path: module words are looked up
-first in the module scope, and then in core.
+and gives every word in the body the module as its namespace. This is how new,
+bounded namespaces are created, without introducing lexical scoping. Instead, each
+module namespace has a simple, two-part resolution path: module words are looked up
+first in the module namespace, and then in core.
 
 Module namespaces don't nest. A module body may define another module
 with `@defm`, but that registration creates an independent module with its
@@ -791,24 +796,26 @@ body has staged is not yet registered, so the body cannot call it.
 publishes those attributes under the same names in the current environment.
 
 `import` validates the spelling of every operand before publishing the first
-name: a malformed operand is `` `type `` and a malformed name is `` `domain ``.
+name: a malformed operand raises `` `type ``, and a malformed name raises
+`` `domain ``.
 It does not load the module and does not check the attributes. Both happen when
-an imported word is reached, where a missing or private attribute is
+an imported word is reached, and a missing or private attribute then raises
 `` `undefined-word ``.
 
 Imports behave like a simple alias (as opposed to capturing or republishing the
-actual contents of the aliased word). This makes import cycles possible; an
-imported word whose aliases never reach a definition is a `` `domain `` error
-where it is reached. Because an import is only an alias for the qualified word,
+actual contents of the aliased word). This makes import cycles possible. An
+imported word whose aliases never reach a definition raises a `` `domain ``
+error where it is reached. Because an import is only an alias for the qualified word,
 there's no loading-order dependency between modules, and modules may import
 from each other.
 
 A qualified name looks like `module-name "." word`, where `word` can't contain
 any dots but `module-name` can. Core words aren't in their own module, but the
-synthetic module-name `core` allows qualified access to that scope. This allows
-reference to any core word that's been shadowed in the current scope. 
+synthetic module-name `core` allows qualified access to that namespace. This allows
+reference to any core word that's been shadowed in the current namespace. 
 
-`qualify` is the way to dynamically construct qualified names at runtime. It canstructs a symbol from any module name symbol (including `core`) and a binding symbol.  
+`qualify` is the word that constructs qualified names at run time. It builds a
+symbol from any module-name symbol (including `core`) and a binding symbol.
 
 Qualified names can be resolved and executed with `execute`.
 
@@ -816,7 +823,7 @@ Qualified names can be resolved and executed with `execute`.
 
 Tests are a distinct module-owned namespace. ``annotation? (body) `name test``
 accepts the same optional effect and documentation forms as `def`. Being
-defined inside a module, tests can invoke both private public words, but
+defined inside a module, tests can invoke both private and public words, but
 they're only exposed under `ecl test`.
 
 Test discovery and execution form a closed Session mode. There are two words
@@ -875,12 +882,12 @@ owns, then terminates the process with the supplied status.
 
 ### Mailboxes
 
-Inter-process communication is accomplished through *mailboxes*: ordered
-message queues that tasks can park on in order to receive messages.
+Tasks communicate through *mailboxes*: ordered message queues on which a task
+can park in order to receive messages.
 
 Every running task owns one mailbox. `task.address` and `task.self` return
-opaque values of type `address`, which are be consumed as the destination
-argument to `task.send`. 
+opaque values of type `address`, which `task.send` consumes as its destination
+argument.
 
 Thus, messages are sent to tasks via `<address> task.send`, and tasks park on
 receive with a bare `task.receive` inside of the task body. Mailboxes can
@@ -919,7 +926,7 @@ consuming more memory.
 
 #### Byte endpoints
 
-Endpoints carry exact byte lists. Text crosses them only through the `io`
+Endpoints transfer exact byte lists. Text crosses them only through the `io`
 words, which encode and decode UTF-8 at the boundary.
 
 A read returns the bytes available, and `[]` at end of input and on every
@@ -928,8 +935,8 @@ read ahead with the endpoint value. Writes from different tasks are served in
 the order they began, and each call's bytes stay contiguous.
 
 `port.close` closes an endpoint that is its own resource, such as an open file.
-Such an endpoint is owned as a port is. An endpoint borrowed from a port
-closes with that port.
+Such an endpoint is owned in the same way as a port. An endpoint obtained from
+a port closes with that port.
 
 The standard streams `stream.in`, `stream.out`, and `stream.err` belong to the session
 rather than to a task. Every task and the root share the same three values,
@@ -942,7 +949,7 @@ Filesystem words take a named directory root and a relative path beneath it.
 The command line provides its startup working directory as `` `cwd ``. Every
 operation is available on every root, subject to operating-system permissions.
 The root itself enforces containment; path manipulation is pure string
-computation and proves nothing about it. A mutation either takes effect
+computation and guarantees nothing about containment. A mutation either takes effect
 atomically or leaves its destination unchanged.
 
 #### Processes
@@ -950,7 +957,7 @@ atomically or leaves its destination unchanged.
 The shipped `proc` module provides subprocess words. A process specification
 carries an absolute executable path, an argument vector, an optional absolute
 working directory, and the child's complete environment. It never denotes a
-shell command and never searches `PATH`, and the child inherits no host
+shell command, it never searches `PATH`, and the child inherits no host
 environment variable the program did not pass.
 
 A process port has three byte endpoints — stdin, stdout, and stderr — and one
@@ -977,8 +984,9 @@ requests an ephemeral one.
 
 A listener is a port, bound and listening before its value is returned. Accept
 is its only operation that parks. Its bound address and port number are
-readable while it is open. A bind failure is `` `io `` carrying the requested
-address, the requested port number, and one reason from a closed vocabulary.
+readable while it is open. A bind failure raises `` `io ``, and the error
+contains the requested address, the requested port number, and one reason
+from a closed vocabulary.
 
 Closing a listener, explicitly or by its owner ending, is idempotent.
 Afterwards its address is no longer readable, every pending accept fails, and
@@ -989,11 +997,13 @@ the same address and port number may be bound again.
 Accepting yields a connection: a port owned by whoever accepted it, not by
 the listener's owner. Closing the listener leaves accepted connections open. A
 connection not yet accepted stays in the host's backlog; the runtime takes one
-only while an accept is pending and a live-connection slot is free.
+only while an accept is pending and the limit on live connections has not
+been reached.
 
 A connection's two directions are byte endpoints. Both ends' addresses are
-readable while it is open. A peer failure is `` `io `` carrying the peer's
-address, the peer's port number, and one reason from a closed vocabulary.
+readable while it is open. A peer failure raises `` `io ``, and the error
+contains the peer's address, the peer's port number, and one reason from a
+closed vocabulary.
 
 An explicit close delivers the bytes already queued and then shuts the socket
 down. An owner's end discards them and shuts down at once.

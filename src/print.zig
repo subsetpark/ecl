@@ -1,4 +1,6 @@
-//! Canonical, representation-exposing value rendering.
+//! Renders values as text. The canonical style shows each value's
+//! representation exactly, and the display style is a compact form for the
+//! REPL.
 
 const std = @import("std");
 const env = @import("env.zig");
@@ -25,10 +27,11 @@ const DisplayScan = struct {
 };
 
 const Action = union(enum) {
-    /// `element` is true for an item rendered as a list element, the one
-    /// place a quoted symbol occurrence prints its quote: there it is read
-    /// back as the same occurrence. A symbol on its own or in a dict entry
-    /// is the symbol as data, and prints bare.
+    /// `element` is true for an item rendered as a list element. A list
+    /// element is the only place where a quoted word occurrence prints its
+    /// backtick, because there the reader reads it back as the same
+    /// occurrence. A symbol on its own or in a dict entry is the symbol as
+    /// data, so it prints without the backtick.
     render: struct { item: Value, indent: usize, element: bool = false },
     sequence: struct {
         collection: Value,
@@ -51,8 +54,9 @@ const Action = union(enum) {
 
 pub const RenderProgress = poll_api.Progress(void);
 
-/// Owned rendering state. Each transition writes only a scalar rendering, one
-/// collection edge, one codepoint, or at most 256 identifier/indent bytes.
+/// The cursor that renders one value, which owns its rendering state. Each
+/// transition writes one scalar, one opening or closing step of a collection,
+/// one codepoint, or at most 256 bytes of an identifier or indentation.
 pub const RenderCursor = struct {
     actions: poll_api.ChunkStack(Action),
     style: RenderStyle,
@@ -103,11 +107,13 @@ pub const RenderCursor = struct {
                 .float => |number| try writeFloat(self, number, writer),
                 .char => |codepoint| try writeChar(self, codepoint, writer),
                 .symbol => |id| {
-                    // A lowered locals operation shows its count or index
-                    // before its name; the reader does not read this back.
-                    if (env.localOperand(id.slot)) |operand| try self.writeFmt(writer, "{d} ", .{operand});
-                    // A quoted list element prints as the quote that reads it back.
-                    if (render.element and env.isQuoted(id.slot)) try self.writeByte(writer, '`');
+                    // A lowered locals operation prints its count or index
+                    // before its name. The reader cannot read this form
+                    // back.
+                    if (env.localOperand(id.link)) |operand| try self.writeFmt(writer, "{d} ", .{operand});
+                    // A quoted list element prints with the backtick, so the
+                    // reader reads it back as the same occurrence.
+                    if (render.element and env.isQuoted(id.link)) try self.writeByte(writer, '`');
                     const spelling = intern.get(id.name);
                     if (lexer.spellingReadsBare(spelling)) {
                         try self.pushBytes(spelling);
@@ -162,9 +168,6 @@ pub const RenderCursor = struct {
                 .task => |header| try self.writeFmt(writer, "<task:{d}>", .{heap.taskStorage(header).identity}),
                 .port => |header| try self.writeFmt(writer, "<port:{d}>", .{heap.portIdentity(header)}),
                 .address => |header| try self.writeFmt(writer, "<address:{d}>", .{heap.addressIdentity(header)}),
-                // An anonymous image has no name and no stable display
-                // number to report, so the marker carries identity nowhere:
-                // `match?` is the only identity observation.
             },
             .sequence => |continuation| {
                 const count: usize = @intCast(continuation.collection.list.length());
@@ -412,8 +415,10 @@ pub const RenderCursor = struct {
 
 pub const OwnedStringProgress = poll_api.Progress([]u8);
 
-/// Exact-size two-pass rendering state for scheduler drivers. No growable
-/// writer is used in the cancellable path.
+/// The cursor that renders a value into an owned string for callers on the
+/// scheduler. It renders twice: the first pass counts the bytes, and the second
+/// pass fills a buffer of exactly that size. As a result, the cancellable path
+/// never uses a writer that grows.
 pub const OwnedStringCursor = struct {
     allocator: std.mem.Allocator,
     item: Value,
@@ -513,8 +518,9 @@ pub const OwnedStringCursor = struct {
 };
 
 /// One rendered stack item, described as the rectangle of rows it occupies.
-/// `next_byte` is layout-cursor state: blocks are consumed top to bottom while
-/// the stack itself remains ordered left to right.
+/// `next_byte` belongs to the layout cursor's state, because the layout
+/// consumes each block from top to bottom while the stack stays ordered from
+/// left to right.
 pub const DisplayBlock = struct {
     text: []u8,
     width: usize,
@@ -524,7 +530,8 @@ pub const DisplayBlock = struct {
 
 pub const DisplayMeasureProgress = poll_api.Progress(DisplayBlock);
 
-/// Bounded measurement of one rendered display value.
+/// The cursor that measures the width and height of one rendered display
+/// value, in bounded steps.
 pub const DisplayMeasureCursor = struct {
     text: []u8,
     index: usize = 0,
@@ -559,10 +566,10 @@ pub const DisplayMeasureCursor = struct {
 
 pub const StackLayoutProgress = poll_api.Progress(void);
 
-/// Paste display blocks side by side, aligned on their bottom row. Each
-/// transition examines or emits at most 256 bytes, so runtime words can drive
-/// the same layout cooperatively while blocking observers may drive it to
-/// completion.
+/// The cursor that places display blocks side by side, aligned on their bottom
+/// row. Each transition examines or writes at most 256 bytes. As a result,
+/// runtime words can advance the layout in bounded steps on the scheduler, and
+/// blocking callers can advance it to completion.
 pub const StackLayoutCursor = struct {
     blocks: []DisplayBlock,
     phase: enum { height, row_start, block, scan_row, spaces, bytes, complete } = .height,
@@ -752,10 +759,12 @@ pub fn toOwnedDisplayString(
     return poll_api.driveFallible([]u8, &cursor, .{&work});
 }
 
-/// Display dictionaries stay compact when they are small scalar records.
-/// Larger records, and records containing structural values, break one pair
-/// per line. The bounded size test means this decision never hides a
-/// user-sized traversal inside one rendering transition.
+/// Whether the display style prints a dictionary with one pair per line. A
+/// dictionary of at most three pairs whose keys and values are not structures
+/// stays on one line. Larger dictionaries, and dictionaries that contain
+/// structures, print one pair per line. Because the size test comes first, the
+/// decision never hides a traversal of user-sized data inside one rendering
+/// transition.
 fn displayDictionaryMultiline(header: *value.DictHandle) bool {
     const count: usize = @intCast(header.length());
     if (count > 3) return true;
@@ -774,9 +783,10 @@ fn isDisplayStructure(item: Value) bool {
     };
 }
 
-/// Match the first matrix case recognized by `DisplayScan`. The display limit
-/// is also the scan bound, so deciding a dictionary layout remains one fixed
-/// amount of work even when a list is user-sized.
+/// Whether the display style prints `item` as a matrix. It matches the first
+/// matrix case that `DisplayScan` recognizes. The display limit also bounds the
+/// scan, so deciding a dictionary's layout takes a bounded amount of work even
+/// when a list is user-sized.
 fn displayListIsMatrix(item: Value) bool {
     if (item.list.kind() != .generic_spine or
         item.list.length() == 0 or
@@ -804,9 +814,10 @@ fn writeFloat(cursor: *RenderCursor, number: f64, writer: *std.Io.Writer) std.Io
     if (std.math.isInf(number)) {
         return cursor.writeAll(writer, if (number < 0) "-inf" else "inf");
     }
-    // Default float formatting is decimal, whose extreme finite values and
-    // subnormals exceed 128 bytes. Derive the bound from the formatter rather
-    // than imposing a second, narrower limit on the f64 value domain.
+    // The default float format is decimal, and in that format the extreme
+    // finite values and the subnormals take more than 128 bytes. Therefore the
+    // buffer size comes from the formatter, instead of from a second, narrower
+    // limit on the f64 values.
     var buffer: [std.fmt.float.bufferSize(.decimal, f64)]u8 = undefined;
     const rendered = std.fmt.float.render(&buffer, number, .{ .mode = .decimal }) catch
         @panic("decimal float rendering exceeded its type-derived buffer");
@@ -918,9 +929,10 @@ test "float rendering covers decimal extremes and round-trips finite bits" {
         defer allocator.free(display);
         try std.testing.expectEqualStrings(case[1], display);
     }
-    // Sweep every finite binary exponent, both signs, and low/high fraction
-    // boundaries. Parsing is an independent oracle for exact float bits,
-    // including subnormals, maximum finite values, and signed zero.
+    // Tests every finite binary exponent, both signs, and the lowest and
+    // highest fractions. Parsing the output is an independent check of the
+    // exact float bits, including subnormals, maximum finite values, and signed
+    // zero.
     for (0..2047) |exponent| {
         for ([_]u64{ 0, 1, (1 << 52) - 1 }) |fraction| {
             for ([_]u64{ 0, 1 << 63 }) |sign| {
@@ -933,8 +945,8 @@ test "float rendering covers decimal extremes and round-trips finite bits" {
             }
         }
     }
-    // A caller's short sink is still an ordinary write error, not a panic in
-    // the printer's own scalar staging buffer.
+    // A caller's writer that is too short produces an ordinary write error,
+    // not a panic in the printer's own buffer for scalars.
     var short_buffer: [8]u8 = undefined;
     var short_writer = std.Io.Writer.fixed(&short_buffer);
     var short_cursor = try RenderCursor.init(allocator, .{ .float = std.math.floatMax(f64) });

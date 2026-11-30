@@ -1,7 +1,8 @@
 ### module cli.test.host-metadata
-# Host metadata is independent of environment spelling. Independence from the
-# argument-vector spelling of the executable lives in test/e2e.zig, because a
-# process specification always passes the executable path as argv[0].
+# Host metadata is independent of environment spelling. Its independence from
+# the argument-vector spelling of the executable is tested in test/e2e.zig,
+# because a process specification always passes the executable path as
+# argv[0].
 (
  `cli.test.support (expect install invocation succeeds write) import
 

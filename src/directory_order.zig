@@ -1,10 +1,12 @@
 //! Resumable ordering for directory listings.
 //!
-//! A listing may hold up to the configured entry limit, and a full sort over
-//! it is user-sized work. This cursor is the only way scheduler drivers order
-//! entries: pointer collection and a bottom-up merge sort both advance one
-//! bounded quantum at a time, and the sorted slice is reachable only from the
-//! completed typestate. No general sort routine is callable from a driver.
+//! A listing may hold as many entries as the configured entry limit allows, so
+//! the work of a full sort depends on input that a program controls. This
+//! cursor is therefore the only way that a scheduler driver orders entries.
+//! The cursor first collects pointers to the entries and then runs a
+//! bottom-up merge sort, and both phases advance one bounded quantum at a
+//! time. The sorted slice can be taken only from a completed cursor. No
+//! general sort routine can be called from a driver.
 
 const std = @import("std");
 const poll = @import("poll.zig");
@@ -22,8 +24,9 @@ pub fn Orderer(comptime T: type, comptime lessThan: fn (*const T, *const T) bool
             merge: Merge,
             complete,
         };
-        /// One bottom-up merge pass: runs of `width` items from `source` are
-        /// merged pairwise into `target`; the buffers swap roles per pass.
+        /// The position within one bottom-up merge pass. A pass merges runs of
+        /// `width` items from the source buffer, two at a time, into the
+        /// target buffer. After each pass, the two buffers exchange roles.
         const Merge = struct {
             width: usize,
             run_start: usize = 0,
@@ -39,8 +42,8 @@ pub fn Orderer(comptime T: type, comptime lessThan: fn (*const T, *const T) bool
         collected: usize = 0,
         phase: Phase,
 
-        /// Allocates exact-size storage for `list.count` pointers; collection
-        /// and ordering happen in later steps.
+        /// Allocates storage for exactly `list.count` pointers. Collection and
+        /// ordering happen in later calls to `advance`.
         pub fn init(allocator: std.mem.Allocator, list: *const List) error{OutOfMemory}!Self {
             const items = try allocator.alloc(*const T, list.count);
             errdefer allocator.free(items);
@@ -59,8 +62,9 @@ pub fn Orderer(comptime T: type, comptime lessThan: fn (*const T, *const T) bool
             self.* = undefined;
         }
 
-        /// Each pointer copy or merge step draws one unit from the caller's
-        /// allowance.
+        /// Collects and orders entries until the work budget is spent, and
+        /// returns whether the ordering is complete. Each pointer copy and
+        /// each merge step charges one unit to `work`.
         pub fn advance(self: *Self, work: *poll.WorkBudget) Progress {
             while (work.spend()) {
                 switch (self.phase) {
@@ -83,7 +87,7 @@ pub fn Orderer(comptime T: type, comptime lessThan: fn (*const T, *const T) bool
             return if (self.phase == .complete) .complete else .pending;
         }
 
-        /// One element moved (or one run boundary crossed). Returns true when
+        /// Moves one element, or crosses one run boundary. Returns true when
         /// the final pass has finished and `items` holds the ordered result.
         fn mergeStep(self: *Self, merge: *Merge) bool {
             const count = self.items.len;
@@ -98,9 +102,10 @@ pub fn Orderer(comptime T: type, comptime lessThan: fn (*const T, *const T) bool
                 merge.right = 0;
                 merge.out = 0;
                 if (merge.width >= count) {
-                    // The result lives in whichever buffer the last pass wrote.
-                    // Swapping the two descriptors is O(1); copying 100,000
-                    // pointers here would be one user-sized step.
+                    // The result is in whichever buffer the last pass wrote.
+                    // Swapping the two slices takes constant time, whereas
+                    // copying 100,000 pointers here would be one step whose
+                    // size depends on the program's input.
                     if (!merge.source_is_items) std.mem.swap([]*const T, &self.items, &self.scratch);
                     return true;
                 }
@@ -124,8 +129,8 @@ pub fn Orderer(comptime T: type, comptime lessThan: fn (*const T, *const T) bool
             return false;
         }
 
-        /// Consumes the completed cursor and returns the ordered pointers as
-        /// an owned slice; the scratch buffer is released.
+        /// Takes ownership of the completed cursor, frees the scratch buffer,
+        /// and returns the ordered pointers as a slice that the caller owns.
         pub fn take(self: *Self) []*const T {
             std.debug.assert(self.phase == .complete);
             const result = self.items;
@@ -157,8 +162,8 @@ fn expectOrdered(comptime count: usize, seed: u64) !void {
     var orderer = try Orderer(Named, namedLess).init(allocator, &list);
     var steps: usize = 0;
     while (poll.testing.advanceWithin(&orderer, 64) == .pending) steps += 1;
-    // Collection alone needs more than a dozen quanta at these sizes, so a
-    // single-step completion would be a bounded-work regression.
+    // At these sizes, collection alone needs more than a dozen quanta, so
+    // completing in a single step would mean that the work is not bounded.
     try std.testing.expect(steps > 15);
     const sorted = orderer.take();
     defer allocator.free(sorted);

@@ -1,16 +1,18 @@
-//! Console primitives behind the `io` module, which imports them; the
-//! `io` module itself is ECL source over these and over the `stream` devices.
+//! Console primitives for the `io` module, which imports them. The `io`
+//! module itself is ECL source built on these primitives and on the standard
+//! streams of the `stream` module.
 //!
-//! The host-backed words reuse the core implementations directly. Derived
-//! words schedule fixed quotations in their definition-site module,
-//! so `print` remains `prin "\n" prin` and `debug` remains
-//! `prin ": " prin inspect` without exposing the host primitives globally.
-//! `eprint` is the one word addressed to the diagnostics stream; it never
-//! falls back to standard output, so a host that supplies no diagnostics
-//! writer drops the line rather than mixing it into program output.
-//! File access is not here: possession of console output never implies
-//! caller-selected filesystem authority, which lives in the capability-gated
-//! `fs` module.
+//! The host-backed words call the core implementations directly. Each derived
+//! word schedules a fixed quotation in the module where it is defined.
+//! Therefore `print` stays `prin "\n" prin` and `debug` stays
+//! `prin ": " prin inspect`, and the host primitives are not exposed
+//! globally. `eprint` is the only word that writes to the diagnostics stream.
+//! It never falls back to standard output, so when a host supplies no
+//! diagnostics writer, `eprint` drops the line instead of mixing it into
+//! program output. File access is not in this module, because access to
+//! console output must never grant filesystem authority that the caller
+//! selects. That authority belongs to the `fs` module, whose words take an
+//! explicit filesystem root.
 const heap = @import("../heap.zig");
 const list = @import("../list.zig");
 const intern = @import("../intern.zig");
@@ -25,14 +27,14 @@ const Value = machine.Value;
 
 /// The module's documentation, which `module-doc` reflects.
 pub const doc =
-    \\Host primitives behind the `io` module, which composes them into its public words.
+    \\Host primitives for the `io` module, which builds its public words from them.
 ;
 
 pub const words = [_]env.BuiltinWord{
     .{
         .name = "pp",
         .effect = "value --",
-        .doc = "Print any value plus newline as a diagnostic display: strings and lists longer than 256 elements print as an elision marker with their length, and matrices print one row per line.",
+        .doc = "Print any value and a newline as a diagnostic display. A string or list longer than 256 elements prints as an elision marker with its length, and a matrix prints one row per line.",
         .primitive = prims.ioPp,
     },
     .{
@@ -77,9 +79,11 @@ fn print(fiber: *Fiber) MachineError!void {
     return callWithNewline(fiber, "io.core.prin", "io.core.prin");
 }
 
-/// Bounded like `prin`: the string is encoded under the kernel poll quantum
-/// and written once complete. There is no availability precondition because
-/// a missing diagnostics writer is not an error for this word.
+/// Writes a string and a newline to the diagnostics stream (`eprint`). The
+/// work is bounded as it is for `prin`: the string is encoded in steps that
+/// charge the work budget, and it is written once the encoding is complete.
+/// The word does not require a diagnostics writer, because a missing writer
+/// is not an error for this word.
 fn eprint(fiber: *Fiber) MachineError!void {
     var item = try fiber.popString();
     defer item.deinit();
@@ -113,7 +117,8 @@ const EprintDriver = struct {
     }
 };
 
-/// Diagnostics share the Session console's serialization with advisory output.
+/// Writes one diagnostics line. Diagnostics are serialized with advisory
+/// output through the Session's console.
 fn writeDiagnosticsLine(fiber: *Fiber, bytes: []const u8) MachineError!void {
     fiber.inherited.runtime().console.writeDiagnostics(bytes, true) catch
         return fiber.fail(.io, "diagnostics stream write failed");
@@ -142,9 +147,9 @@ fn debug(fiber: *Fiber) MachineError!void {
     try fiber.callOwned(quotation.list);
 }
 
-/// Schedule `prin "\n" prin` as an ordinary definition-site quotation. The
-/// body is fixed-size; its one heap value is retained by the quotation before
-/// the local owner releases it.
+/// Schedules `prin "\n" prin` as an ordinary quotation that runs where it is
+/// defined. The body has a fixed size. The quotation takes its own reference
+/// to its one heap value before the local owner releases that value.
 fn callWithNewline(
     fiber: *Fiber,
     comptime first: []const u8,

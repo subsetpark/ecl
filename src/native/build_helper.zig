@@ -1,4 +1,5 @@
-//! Zig build helpers for one-module `.eclmod` artifacts.
+//! Zig build helpers that build a `.eclmod` artifact, which holds one native
+//! module.
 
 const std = @import("std");
 

@@ -1,11 +1,12 @@
-//! Scheduler-backed clock words.
+//! Clock words that read the scheduler's clock.
 //!
-//! `now`, `elapsed`, and `sleep` read the one monotonic clock the scheduler
-//! owns, so a program's instants, its sleeps, and every `task.await-for` deadline
-//! agree on what time it is — including under a host-driven manual clock.
-//! `unix` reads realtime; fixed and anchored clocks are internal test inputs.
-//! Instants are `{'monotonic ms}` and wall timestamps are `{'unix ms}`; the
-//! pure conversions over the latter live in the ECL `time` module.
+//! `now`, `elapsed`, and `sleep` read the single monotonic clock that the
+//! scheduler owns. Therefore a program's instants, its sleeps, and every
+//! `task.await-for` deadline agree on the current time, even when the host
+//! drives a manual clock. `unix` reads the realtime clock. Fixed and anchored
+//! clocks are internal inputs for tests. An instant is `{'monotonic ms}`, and
+//! a wall timestamp is `{'unix ms}`. The ECL `time` module holds the pure
+//! conversions of wall timestamps.
 const std = @import("std");
 const dict = @import("../dict.zig");
 const env = @import("../env.zig");
@@ -19,31 +20,32 @@ const Value = value.Value;
 
 /// The module's documentation, which `module-doc` reflects.
 pub const doc =
-    \\Scheduler-backed time. `now`, `elapsed`, and `sleep` read the one monotonic clock the
-    \\Session's scheduler owns, so a program's instants, its sleeps, and every `task.await-for`
-    \\deadline agree on the current time. `unix` reads the process realtime clock, which is always
-    \\available to CLI programs.
+    \\Time from the scheduler's clock. `now`, `elapsed`, and `sleep` read the single monotonic
+    \\clock that the session's scheduler owns, so a program's instants, its sleeps, and every
+    \\`task.await-for` deadline agree on the current time. `unix` reads the process realtime
+    \\clock, which is always available to command-line programs.
     \\
     \\Every quantity is a whole number of milliseconds. A monotonic instant is the one-key
-    \\dictionary `{monotonic ms}` counting from Session construction; a wall timestamp is `{unix
-    \\ms}` counting from 1970-01-01T00:00:00Z. The tag is the clock domain: an instant handed to a
-    \\`time` word, or a timestamp handed to `elapsed`, is `` `type ``. Monotonic instants are not
-    \\portable across Sessions and carry no date; wall time may jump and is not suitable for
-    \\scheduling.
+    \\dictionary `{monotonic ms}`, counted from the start of the session. A wall timestamp is
+    \\`{unix ms}`, counted from 1970-01-01T00:00:00Z. The key identifies the clock, so an instant
+    \\passed to a `time` word, or a timestamp passed to `elapsed`, raises `` `type ``. A monotonic
+    \\instant has no meaning in another session and has no date. Wall time may jump, so it is not
+    \\suitable for scheduling.
 ;
 
 pub const words = [_]env.BuiltinWord{
-    .{ .name = "elapsed", .effect = "instant -- milliseconds", .doc = "Monotonic milliseconds from an instant produced by `now` to the present. Anything but `{monotonic int}` is `` `type ``.", .primitive = elapsed },
-    .{ .name = "now", .effect = "-- instant", .doc = "Read the monotonic clock as `{monotonic ms}`. Successive reads never decrease. The first read of a fresh Session is close to `{monotonic 0}`.", .primitive = now },
-    .{ .name = "sleep", .effect = "milliseconds --", .doc = "Park the calling unit until the monotonic clock has advanced by a nonnegative int duration, then continue with nothing pushed. The unit holds no worker while parked; runnable work proceeds on a one-worker pool. The deadline is captured once, before any timer state is created, and a duration of `0` is already expired at that point: the unit yields to the scheduler and resumes on its next turn without starting the timer thread. Cancellation before or after registration wakes the unit with `` `cancelled `` and retires its timer entry. A negative duration is `` `domain ``, a non-int is `` `type ``, and a duration whose deadline lies beyond any instant the clock can report is `` `overflow ``; all three fail before anything is registered.", .primitive = sleep },
+    .{ .name = "elapsed", .effect = "instant -- milliseconds", .doc = "Return the monotonic milliseconds from an instant that `now` produced to the present. Any value other than `{monotonic int}` raises `` `type ``.", .primitive = elapsed },
+    .{ .name = "now", .effect = "-- instant", .doc = "Read the monotonic clock as `{monotonic ms}`. Successive reads never decrease. The first read in a new session returns a value close to `{monotonic 0}`.", .primitive = now },
+    .{ .name = "sleep", .effect = "milliseconds --", .doc = "Park the calling unit until the monotonic clock has advanced by `milliseconds`, a nonnegative integer, and then continue without pushing anything. The unit holds no worker while it is parked, so other runnable work proceeds even on a pool with one worker. The deadline is computed once, before any timer state is created, and a duration of `0` has already expired at that point: the unit yields to the scheduler and resumes on its next turn without starting the timer thread. Cancellation, before or after the timer is registered, wakes the unit with `` `cancelled `` and removes its timer entry. A negative duration raises `` `domain ``, a value that is not an integer raises `` `type ``, and a duration whose deadline lies beyond any instant the clock can report raises `` `overflow ``. All three fail before anything is registered.", .primitive = sleep },
     .{ .name = "unix", .effect = "-- timestamp", .doc = "Read the process realtime clock as `{unix ms}`. Convert with the `time` module. Wall time can jump and must not be used for scheduling deadlines.", .primitive = unix },
 };
 
-/// The two clock domains a tagged value can denote. The tag is the dictionary's
-/// only key, so the two never compare equal and neither passes for the other.
+/// The two clocks that a tagged value can refer to. The tag is the
+/// dictionary's only key, so values of the two clocks never compare equal, and
+/// a value of one clock is never accepted as a value of the other.
 const Domain = enum { unix, monotonic };
 
-/// Build `{'<domain> milliseconds}`.
+/// Returns `{'<domain> milliseconds}`.
 fn tagged(fiber: *Fiber, domain: Domain, milliseconds: i64) error{OutOfMemory}!Value {
     const key = try intern.intern(@tagName(domain));
     return dict.fromUniquePairs(fiber.allocator, fiber.releases, &.{
@@ -51,8 +53,9 @@ fn tagged(fiber: *Fiber, domain: Domain, milliseconds: i64) error{OutOfMemory}!V
     });
 }
 
-/// Read `{'<domain> milliseconds}`. Anything else, including a well-formed
-/// value from the other domain, is null; callers turn that into `'type`.
+/// Returns the milliseconds of `{'<domain> milliseconds}`. Returns null for
+/// any other value, including a well-formed value of the other domain, and
+/// callers convert null into a `'type` failure.
 fn untag(domain: Domain, item: Value) error{OutOfMemory}!?i64 {
     if (item != .dict) return null;
     const header = item.dict;
@@ -97,12 +100,13 @@ fn sleep(fiber: *Fiber) MachineError!void {
     if (item.borrow() != .int) return fiber.typeError("an integer millisecond duration");
     if (item.borrow().int < 0) return fiber.fail(.domain, "clock.sleep duration must be nonnegative");
     const duration: u63 = @intCast(item.borrow().int);
-    // The clock only moves forward, so a deadline the clock cannot reach now
-    // cannot be reached at registration either; refuse it before parking.
+    // The clock only moves forward, so a deadline that the clock cannot reach
+    // now cannot be reached at registration either. Therefore the primitive
+    // refuses it before parking.
     fiber.scheduling().scheduler.checkDeadline(duration) catch
         return fiber.fail(.overflow, "clock.sleep deadline lies beyond the clock's range");
-    // The deadline itself is captured by the scheduler at registration, after
-    // this primitive returns, and a zero duration is already expired there:
+    // The scheduler computes the deadline itself at registration, after this
+    // primitive returns. A zero duration has already expired at that point, so
     // the fiber parks and is woken on the next scheduler turn without a timer.
     try fiber.park(.{ .sleep = duration });
 }

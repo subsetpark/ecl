@@ -1,4 +1,4 @@
-//! Bounded byte transport shared by port endpoint adapters.
+//! A bounded byte transport that every port endpoint adapter uses.
 const std = @import("std");
 const heap = @import("heap.zig");
 const external = @import("external.zig");
@@ -15,9 +15,11 @@ pub const ControllerWrite = union(enum) { complete, cancelled, out_of_memory, fa
 const Writers = controllers.Lane(State, .writer, .{ .retain = State.retainReadiness, .release = State.releaseReadiness, .write = State.writeLocked, .notify = State.notifyLocked, .source = State.source });
 pub const WritePermit = Writers.Writer;
 
-/// A stream's terminal fact cannot be replaced by later resource failure or
-/// cleanup. The transport owns the lock and decides when accepted writers have
-/// finished; every adapter uses these same monotonic transitions.
+/// The phase of a byte stream. The phase moves only forward, from open to
+/// finishing and then to end of file or failure; it may skip finishing. Once
+/// the stream reaches end of file or failure, a later resource failure or
+/// cleanup cannot change that result. The transport holds the lock and decides when the writers it has
+/// accepted have finished. Every adapter uses these same transitions.
 pub fn StreamPhase(comptime Fault: type) type {
     return union(enum) {
         open,
@@ -103,8 +105,10 @@ const State = struct {
     }
 };
 
-/// Scheduler-facing transport. Finishing refuses new calls while preserving
-/// the FIFO turns already accepted. Terminal failure follows buffered output.
+/// The transport that fibers use. After `finish`, the pipe refuses new
+/// writers, but the writers that it already accepted keep their places in the
+/// FIFO queue. A reader receives all buffered output before it receives a
+/// failure.
 pub const Pipe = opaque {
     fn state(self: *Pipe) *State {
         return @ptrCast(@alignCast(self));
@@ -162,8 +166,9 @@ pub const Pipe = opaque {
         owned.phase.finish();
         owned.notifyLocked();
     }
-    /// Stop every producer, including an admitted blocked write, and preserve
-    /// the accepted prefix for readers. A prior terminal failure stays terminal.
+    /// Stops every producer, including an admitted write that is blocked, and
+    /// keeps the bytes already accepted for readers. If the stream has already
+    /// failed, it stays failed.
     pub fn stopProduction(self: *Pipe) void {
         const owned = self.state();
         std.Io.Threaded.mutexLockUncancelable(&owned.mutex);
@@ -187,8 +192,10 @@ pub const Pipe = opaque {
     }
 };
 
-/// Blocking authority is issued only alongside construction by a host owner.
-/// Its borrow cannot outlive the owning Pipe reference.
+/// The blocking interface to a pipe, which a controller thread uses. A host
+/// owner receives it only when it constructs the pipe. A controller holds it
+/// without a reference, so it must not outlive the pipe reference that owns
+/// the state.
 pub const Controller = opaque {
     fn state(self: *Controller) *State {
         return @ptrCast(@alignCast(self));
@@ -209,16 +216,19 @@ pub const Controller = opaque {
         owned.notifyLocked();
         return .{ .data = count };
     }
-    /// One FIFO admission covers the entire borrowed slice. Success accepts
-    /// every byte; interruption may leave an accepted prefix. No caller retry
-    /// is implied. The controller's borrow pins the pipe through this call.
+    /// Writes all of `bytes` under one admission to the writers' FIFO queue,
+    /// and blocks until it finishes. On success, the pipe has accepted every
+    /// byte. On cancellation or failure, the pipe may have accepted a prefix,
+    /// and the caller is not expected to retry. The caller's pipe reference
+    /// keeps the pipe alive during this call.
     pub fn writeAll(self: *Controller, bytes: []const u8, cancelled: *const std.atomic.Value(bool)) ControllerWrite {
         const owned = self.state();
         const permit = owned.capabilities().pipe.beginWrite() catch |err| return switch (err) {
             error.OutOfMemory => .out_of_memory,
             error.Finished => .{ .failed = Failure.init(.io, "port output is finished") },
         };
-        // Ending either a successful or interrupted turn wakes the next writer.
+        // Finishing the permit wakes the next writer, whether this write
+        // succeeded or was interrupted.
         defer permit.finish();
         var offset: usize = 0;
         while (offset < bytes.len) {

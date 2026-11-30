@@ -1,11 +1,14 @@
-//! Budget properties every `*WorkBudget` cursor must hold, checked through each
-//! cursor's public advance against generated inputs:
+//! Budget properties that every `*WorkBudget` cursor must have. Each property
+//! is checked through the cursor's public advance function against generated
+//! inputs:
 //!
-//! - it finishes when lent one unit at a time, and at random grains;
-//! - it returns `pending` only once the grant is spent, so a pause is never a
-//!   phase boundary in disguise and a hand-off never starves a nested cursor;
-//! - its result does not depend on the grain it was driven at;
-//! - its total charge is bounded by its input.
+//! - The cursor finishes when it is given a work budget of one unit at a time,
+//!   and when it is given budgets of random sizes ("grains").
+//! - The cursor returns `pending` only after it has spent its whole budget.
+//!   Therefore a pause never stands in for a phase boundary, and handing work
+//!   to a nested cursor never leaves the nested cursor without budget.
+//! - The cursor's result does not depend on the grain it was driven at.
+//! - The cursor's total charge is bounded by the size of its input.
 const std = @import("std");
 const minish = @import("minish");
 const heap = @import("../heap.zig");
@@ -232,7 +235,8 @@ const DictAdapter = struct {
         };
     }
     fn finish(fixture: *Fixture, cursor: *Cursor) void {
-        // A duplicate leaves the materializer mid-build; its owner retires it.
+        // A duplicate key leaves the materializer part-way through its build,
+        // so its owner retires it.
         if (cursor.state == .complete) cursor.deinit() else cursor.retire(fixture.releases());
     }
     fn abandon(fixture: *Fixture, cursor: *Cursor) void {
@@ -551,7 +555,8 @@ fn formatProperties(recipe: testgen.ValueRecipe) anyerror!void {
     defer allocator.free(source);
     const formatted = try formatter.format(allocator, source);
     defer allocator.free(formatted);
-    // A probe for a group's fit charges at most its fixed step bound.
+    // A check of whether a group fits on one line charges at most its fixed
+    // step bound.
     try checkCursor(FormatAdapter, &fixture, source, formatted, 2048 * (source.len + 1), seedOf(recipe));
 }
 
@@ -626,8 +631,9 @@ fn dictProperties(recipe: testgen.ValueRecipe) anyerror!void {
         8 * weightOf(keys) + 8 * weight(probe) + 16,
         seedOf(recipe),
     );
-    // Select an integer outside the dictionary, including when generated
-    // keys themselves are integers. At most keys.len + 1 probes suffice.
+    // Select an integer that is not a key of the dictionary, including when
+    // the generated keys are themselves integers. At most keys.len + 1 probes
+    // are needed.
     var absent: Value = .{ .int = 0 };
     while (try dict.testing.get(allocator, dictionary, absent) != null) absent.int += 1;
     try checkCursor(
@@ -645,8 +651,9 @@ fn equalityProperties(recipe: testgen.ValueRecipe) anyerror!void {
     defer fixture.deinit();
     const a = try testgen.valueFromRecipe(allocator, fixture.releases(), recipe, 3, .allowed, 1);
     defer fixture.release(a);
-    // A second value from the same recipe is structurally equal, and one
-    // from a different salt is usually not: both outcomes are exercised.
+    // A second value from the same recipe is structurally equal, and a value
+    // from a different salt usually is not. Therefore both outcomes are
+    // exercised.
     const salt: u8 = if (recipe.bytes.len % 2 == 0) 1 else 2;
     const b = try testgen.valueFromRecipe(allocator, fixture.releases(), recipe, 3, .allowed, salt);
     defer fixture.release(b);
@@ -660,8 +667,8 @@ fn textProperties(recipe: testgen.ValueRecipe) anyerror!void {
     defer fixture.deinit();
     const bound = 4 * recipe.bytes.len + 8;
     {
-        // Raw recipe bytes are frequently invalid UTF-8, which exercises the
-        // fallback to byte characters inside one allowance.
+        // Raw recipe bytes are often invalid UTF-8, which exercises the
+        // fallback to byte characters within one budget.
         var reference_cursor = storage.TextMaterializer.init(allocator, recipe.bytes);
         var unbounded = poll.unbounded();
         const reference = switch (try reference_cursor.advance(&unbounded)) {

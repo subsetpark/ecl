@@ -1,5 +1,6 @@
-//! Private directory publication and allocation-free rollback. All namespace
-//! operations remain relative to the retained destination parent.
+//! A private staging directory that is later published under its destination
+//! name, with a rollback that does not allocate. Every directory operation is
+//! relative to the parent directory handle that the stage holds.
 const std = @import("std");
 const heap = @import("heap.zig");
 const external = @import("external.zig");
@@ -38,8 +39,10 @@ pub const Stage = opaque {
         return @ptrCast(@alignCast(self));
     }
 
-    /// Opens a private sibling. Failure leaves no application-visible target;
-    /// success owns both directory handles and the complete publication name.
+    /// Creates a private staging directory next to `destination` in `parent`.
+    /// On failure, nothing is created at the destination. On success, the stage
+    /// owns its parent and staging directory handles and a copy of the
+    /// destination name.
     pub fn create(access: *external.FilesystemAccess, parent: std.Io.Dir, destination: []const u8) !*Stage {
         if ((fs.classifyPath(destination) catch return error.InvalidPath) != .entry or
             std.mem.indexOfScalar(u8, destination, '/') != null or destination.len > std.Io.Dir.max_name_bytes)
@@ -78,8 +81,11 @@ pub const Stage = opaque {
         };
     }
 
-    /// The owning resource must first stop admission and join its leases and
-    /// dependent directories. Failure retains the unpublished directory.
+    /// Publishes the staging directory under the destination name, and returns
+    /// null on success or the failure reason. Before it calls this function, the
+    /// owning resource must stop admitting operations and wait for its leases
+    /// and dependent directories to finish. On failure, the stage still holds
+    /// the unpublished directory.
     pub fn commit(self: *Stage) ?fs.Reason {
         const owned = self.state();
         const dir = switch (owned.phase) {
@@ -91,8 +97,10 @@ pub const Stage = opaque {
         return null;
     }
 
-    /// Consumes the stage when complete. One bounded step; no allocation is
-    /// needed even when resource publication failed because of memory pressure.
+    /// Performs one bounded step of cleanup, and returns whether cleanup is
+    /// complete. When it returns true, the stage has been destroyed. A step
+    /// does not allocate, so cleanup can finish even when publication failed
+    /// because memory was exhausted.
     pub fn cleanupStep(self: *Stage) bool {
         const owned = self.state();
         switch (owned.phase) {
@@ -117,7 +125,8 @@ pub const Stage = opaque {
         return true;
     }
 
-    /// Consumes an unadopted stage into the issuing Session's cleanup queue.
+    /// Hands a stage that no resource has adopted to the issuing Session's
+    /// release domain, which then owns it.
     pub fn retire(self: *Stage) void {
         const owned = self.state();
         fs.retireHandle(owned.access, owned, &owned.retirement);

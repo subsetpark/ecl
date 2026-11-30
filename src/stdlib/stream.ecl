@@ -1,17 +1,17 @@
 ### module stream
-(: "Byte streams. A stream is a byte endpoint: the standard devices, a file opened with
-    `fs.open-reader`, a process pipe from `proc.stdin`, `proc.stdout`, or `proc.stderr`, and a
-    connection's endpoints are all one kind to the words here, which provide the operations every
-    byte endpoint shares. Nothing in `stream` decodes or encodes text: that is `io`. A read of
-    either kind may leave bytes read ahead with the endpoint value, so a program that reads lines
-    keeps the value it reads them through.")
+(: "Byte streams. A stream is a byte endpoint. The standard streams, a file opened with
+    `fs.open-reader`, the process pipes that `proc.stdin`, `proc.stdout`, and `proc.stderr` return,
+    and the two directions of a connection are all streams, and every word in this module works on
+    each of them. The words in `stream` do not decode or encode text; the `io` module does that.
+    Both `read` and `read-line` may leave bytes read ahead with the stream value, so a program that
+    reads lines must keep the value that it reads them through.")
 (
  `stream.core [in out err read read-line] import
 
  ### def read-all
  (stream -- bytes :
-  "Read to EOF and return every byte as one list. A later `read-all` on the same endpoint returns
-   `[]`. Errors are `read`'s.")
+  "Read to the end of input and return every byte as one list. A later `read-all` on the same stream
+   returns `[]`. `read-all` raises the same errors as `read`.")
  (|reader|
   reader [] reader 1048576 stream.core.read
   (dup len 0 >) (|reader chunks chunk| reader chunks chunk append reader 1048576 stream.core.read)
@@ -20,10 +20,11 @@
 
  ### def write
  (stream data -- :
-  "Write bytes. `data` is a list of integer bytes in `0...255`, or a list of such lists, written
-   contiguously in order, so a program assembling output from pieces need not join them first. A
-   string is `` `type ``: encode text with `io.write`. Invalid byte elements are `` `domain ``; a
-   finished endpoint or transport failure is `` `io ``.")
+  "Write bytes. `data` is a list of integer bytes in `0...255`, or a list of such lists. The lists
+   are written contiguously and in order, so a program that assembles output from pieces does not
+   need to join them first. A string raises `` `type ``; use `io.write` to encode and write text. A
+   byte element outside `0...255` raises `` `domain ``. A write to a finished stream, or a transport
+   failure, raises `` `io ``.")
  (dup type `list match? (dup empty? (dup first type `list match? (raze) when) unless) when
   stream.core.write) `write def
 

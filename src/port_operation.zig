@@ -1,4 +1,6 @@
-//! Shared controller exchange lifetime, scope ownership, and terminal observation.
+//! The lifetime of an exchange that a controller runs: its ownership by a task
+//! scope, its cancellation, and the publication of its final result. Every
+//! native port backend uses this code.
 const OperationBackend = @import("native_port.zig").OperationBackend;
 const std = @import("std");
 const heap = @import("heap.zig");
@@ -21,8 +23,8 @@ fn unlock(mutex: *std.Io.Mutex) void {
 
 pub const Mode = enum { ordinary, finalizer };
 
-/// Native exchange lifetime owns cancellation settlement, terminal result
-/// publication, and scope lifetime independently of backend callbacks.
+/// One native exchange. It settles cancellation, publishes the final result,
+/// and tracks its task scope membership, so backend callbacks do not have to.
 pub const Exchange = struct {
     const Operation = @This();
     pub const Lane = controllers.Lane(Operation, .operation, .{
@@ -58,9 +60,11 @@ pub const Exchange = struct {
         fn state(self: *Prepared) *Preparation {
             return @ptrCast(@alignCast(self));
         }
-        /// Called under the issuing resource lock. Success consumes the
-        /// prepared payload into its lane; rejection retains it unchanged.
-        /// In both cases, deinit retires this wrapper after unlocking.
+        /// Admits the prepared operation into its lane, and returns null if
+        /// the lane rejects it. The caller must hold the issuing resource's
+        /// lock. On success, the lane takes ownership of the prepared adapter
+        /// and result. On rejection, this wrapper still holds them unchanged. In
+        /// both cases, the caller must call `deinit` after it unlocks.
         pub fn admit(self: *Prepared, limit: usize) ?*Operation {
             const owned = self.state();
             const ready = owned.phase.ready;
@@ -84,8 +88,11 @@ pub const Exchange = struct {
             owned.allocator.destroy(owned);
         }
     };
-    /// Success consumes the adapter and result and pins the resource.
-    /// Failure retains both. All allocation precedes admission locking.
+    /// Allocates a prepared operation. On success, the prepared operation takes
+    /// ownership of `adapter` and `result` and takes a reference to the
+    /// resource. On failure, the caller still owns both. This function does all
+    /// of the allocation, so that admission does not allocate while it holds
+    /// the lock.
     pub fn prepare(adapter: OperationBackend, result: *results.Result, lane: *Lane, mode: Mode) error{OutOfMemory}!*Prepared {
         const owned = try adapter.allocator().create(Preparation);
         errdefer adapter.allocator().destroy(owned);
@@ -97,9 +104,11 @@ pub const Exchange = struct {
     fn initialize(self: *Operation, ticket: *Lane.Ticket, adapter: OperationBackend, result: *results.Result, mode: Mode) void {
         self.* = .{ .allocator = adapter.allocator(), .adapter = adapter, .ticket = ticket, .terminal_result = result, .mode = mode };
     }
-    /// Consumes the admitted observer on every path. Success publishes both
-    /// the capability and scope membership before making the lane runnable;
-    /// failure cancels the reservation and retires all provisional storage.
+    /// Creates the exchange value and adds the operation to `scope`. This
+    /// function takes ownership of the admitted operation on every path. On
+    /// success, it publishes the exchange value and the scope membership
+    /// before it makes the lane's ticket runnable. On failure, it cancels the
+    /// lane's reservation and retires all provisional storage.
     pub fn publish(self: *Operation, identity: u64, scope: *scheduler.TaskScope) error{ OutOfMemory, ScopeClosing }!Value {
         const item = exchanges.Exchange.create(Operation, identity, self) catch |err| {
             self.close();
@@ -283,9 +292,10 @@ pub const Exchange = struct {
             unlock(&self.mutex);
             return;
         }
-        // The resource's lane list contains only outstanding exchanges.
-        // Abort their ownership explicitly; a completed exchange has its own
-        // scope lifetime and must not infer abortion from resource closure.
+        // The resource's lane list contains only outstanding exchanges, and
+        // this code cancels their ownership explicitly. A completed exchange
+        // has its own task scope lifetime, so it must not treat the closing
+        // of its resource as a cancellation.
         if (self.lifetime == .open) self.lifetime = .closing;
         self.ticket.requestCancellation();
         self.notifyLocked();

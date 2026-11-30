@@ -1,32 +1,34 @@
 //! Slow, exhaustive allocation-failure coverage across initialized sessions.
 //!
-//! Each logical standard-library, module-search, and host surface owns an independent
-//! failure window. Operations in one module still share its publication cost;
-//! unrelated modules never run as prefixes of one another's allocation
-//! ordinals. Package policy uses these same public facilities from ECL.
+//! Each standard-library, module-search, and host area has its own failure
+//! window. Operations in one module still share that module's publication
+//! cost, but an unrelated module never runs as a prefix of another module's
+//! probe, so it never shifts that module's allocation ordinals. Package
+//! policy uses these same public facilities from ECL.
 //!
-//! Component-level probes elsewhere inject failures into a directly
-//! constructed subject (`list.zig`, `dict.zig`, `env.zig`, `equal.zig`, the
-//! reader, formatter, line-editor, registry, and native-validation probes);
-//! none of them bootstraps a Session. These are the only sweeps over fully
-//! initialized Sessions, so a surface reachable only through one — a
-//! word, a prelude definition, a module, reflection, the loader, the
-//! scheduler — has no allocation-failure coverage unless a snippet below
-//! reaches it, and its behavioral tests still pass. Adding such a surface
-//! means adding a snippet here; see `test_heap.zig` for the allocator
+//! Component-level probes elsewhere inject failures into a subject that they
+//! construct directly (`list.zig`, `dict.zig`, `env.zig`, `equal.zig`, and
+//! the reader, formatter, line-editor, registry, and native-validation
+//! probes). None of them bootstraps a Session. These are the only sweeps over
+//! fully initialized Sessions. Therefore code that only a Session can reach,
+//! such as a word, a prelude definition, a module, reflection, the loader, or
+//! the scheduler, has no allocation-failure coverage unless a snippet below
+//! reaches it, even though its behavioral tests pass. When such code is
+//! added, a snippet must be added here. `test_heap.zig` states the allocator
 //! policy.
 //!
-//! `checkAllAllocationFailures` re-runs the whole probe once per allocation
-//! ordinal, so a snippet's cost is multiplied by the total allocation count.
-//! Keep additions short and reaching: one line through a
-//! path is coverage; a hundred lines through it is the same coverage, slower.
-//! Snippets must leave the stack clean (`pop` what they push) and propagate
-//! errors, or the sweep silently stops testing what follows. The core and
-//! project probes exhaust their distinct Session initialization paths once;
-//! the standard-library and host probes begin their failure windows after
-//! initialization instead of repeating those same ordinals. Each probe
-//! partitions its ordinals between four workers, matching the release-candidate
-//! runner while preserving exhaustive failure injection.
+//! `checkAllAllocationFailures` runs the whole probe again once for each
+//! allocation ordinal, so a snippet's cost is multiplied by the total
+//! allocation count. Keep additions short but make them reach the code they
+//! cover: one line through a path gives the same coverage as a hundred lines
+//! through it, and runs faster. Snippets must leave the stack clean (`pop`
+//! what they push) and propagate errors. Otherwise the sweep silently stops
+//! testing what follows. The core and project probes exhaust their separate
+//! Session initialization paths once. The standard-library and host probes
+//! start their failure windows after initialization, instead of repeating
+//! the same ordinals. Each probe divides its ordinals among four workers, as
+//! the release-candidate runner does, and the failure injection stays
+//! exhaustive.
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
 const session = @import("../session.zig");
@@ -36,10 +38,11 @@ const native_fixture = @import("native_fixture_options");
 const archive_fixtures = @import("archive_fixture_options");
 const process_fixture = @import("process_fixture_options");
 
-/// Keep every OOM test in one compiled artifact while letting build and CI
-/// runners select independent families at execution time. `@src().fn_name`
-/// contains the declared test name, so a substring filter does not have to be
-/// duplicated beside the declaration it selects.
+/// Skips the calling test unless its name contains `ECL_OOM_FILTER`. This
+/// keeps every OOM test in one compiled artifact, while the build and CI
+/// runners still select separate families when the tests run.
+/// `@src().fn_name` contains the declared test name, so the filter does not
+/// have to be repeated beside the declaration it selects.
 fn requireSelectedOomTest(source: std.builtin.SourceLocation) !void {
     const filter = std.testing.environ.getPosix("ECL_OOM_FILTER") orelse return;
     if (std.mem.indexOf(u8, source.fn_name, filter) == null) return error.SkipZigTest;
@@ -175,12 +178,13 @@ const LockedAllocator = struct {
 
 /// Logs the failure before discarding it, and consumes it either way.
 ///
-/// The sweep replays a probe once per allocation point, so a bare "produced an
-/// unexpected language error" leaves nothing to act on: the only way forward is
-/// to bisect the probe by hand. The dict reports the word and the message
-/// directly. Rendering allocates from the same injected allocator, so it can
-/// legitimately fail mid-sweep — but a deterministic bug shows up on the first,
-/// uninjected replay, which is exactly where rendering succeeds.
+/// The sweep replays a probe once per allocation point. Therefore a bare
+/// "produced an unexpected language error" gives nothing to act on, and the
+/// only way forward would be to bisect the probe by hand. The dict reports the
+/// word and the message directly. Rendering allocates from the same injected
+/// allocator, so it can legitimately fail during the sweep. However, a
+/// deterministic bug shows up on the first, uninjected replay, which is
+/// exactly where rendering succeeds.
 fn reportUnexpectedFailure(
     runtime: *session.Session,
     name: []const u8,
@@ -350,12 +354,12 @@ fn checkPostInitAllocationFailureShard(
 
 /// Exhausts only allocations after a probe has initialized its Session.
 ///
-/// `probe` returns the allocator ordinal where its distinct surface begins and
-/// sets `fail_index` to that ordinal plus `failure_offset` when the offset is
-/// non-null. Session initialization itself is already exhausted by the core
-/// and project-session probes; replaying those same ordinals for every
-/// standard-library, module-search, and host bundle multiplied the slow gate without
-/// adding coverage.
+/// `probe` returns the allocator ordinal where its own code begins, and sets
+/// `fail_index` to that ordinal plus `failure_offset` when the offset is not
+/// null. The core and project-session probes already exhaust Session
+/// initialization. Replaying those same ordinals for every standard-library,
+/// module-search, and host bundle would multiply the slow gate's run time
+/// without adding coverage.
 fn checkAllPostInitAllocationFailuresParallel(
     backing_allocator: std.mem.Allocator,
     comptime probe: anytype,
@@ -369,19 +373,20 @@ fn checkAllPostInitAllocationFailuresParallel(
     );
 }
 
-/// Concurrent controllers can elide wait allocations. Sweep the observed
-/// allocation high-water mark, requiring propagation and complete reclamation
-/// for every induced failure; shorter executions must also reclaim everything.
+/// Sweeps the highest allocation ordinal that any run reached, because
+/// concurrent controllers can skip wait allocations. Every injected failure
+/// must propagate and must leave everything reclaimed. Shorter executions
+/// must also reclaim everything.
 fn checkConcurrentPostInitAllocationFailures(backing_allocator: std.mem.Allocator, comptime probe: anytype) !void {
     return checkPostInitAllocationFailureOrdinalShard(backing_allocator, probe, 0, 1, .concurrent);
 }
 
 /// Exhausts one residue class of a probe's post-init allocation ordinals.
 ///
-/// Distinct test declarations can select every index in `ordinal_shard_count`
-/// and run on independent CI workers. Each declaration still uses the normal
-/// four local workers for its own offsets, so their union is exactly the
-/// unsharded sweep without overlap.
+/// Separate test declarations can select every index in `ordinal_shard_count`
+/// and run on separate CI workers. Each declaration still uses the normal four
+/// local workers for its own offsets. Therefore the union of the shards is
+/// exactly the unsharded sweep, with no overlap.
 fn checkPostInitAllocationFailureOrdinalShard(
     backing_allocator: std.mem.Allocator,
     comptime probe: anytype,
@@ -533,8 +538,8 @@ fn fullSessionAllocationProbe(allocator: std.mem.Allocator) !void {
             "(5 6 +) @attempt pop " ++
             "(7 8 +) @spawn task.await pop " ++
             "(1 2) @attempt pop " ++
-            // This re-scoped body reaches ConstructionDriver allocation
-            // after the re-scope cursor owns its source. Exhausting that exact
+            // This relinked body reaches ConstructionDriver allocation
+            // after the relink cursor owns its source. Exhausting that exact
             // allocation proves cleanup remains with only one movable owner.
             "(9 10 + `x set) `oom-rescoped @defm oom-rescoped.x pop",
     );
@@ -642,14 +647,14 @@ fn fullSessionAllocationProbe(allocator: std.mem.Allocator) !void {
             "((21 1 +) `oom-leftover @defm) @attempt pop " ++
             // Calls, failures inside calls, and reloads each have their own
             // allocation-failure paths through registration. A module whose
-            // body refers to an undefined word seals; that word and an explicit
-            // lookup fail only when they run.
+            // body refers to an undefined word is still sealed, and both that
+            // word and an explicit lookup fail only when they run.
             "((missing) `f def) `oom-unbound @defm (oom-unbound.f) @attempt pop " ++
             "((1) `bump def (`missing execute) `boom def (7) `peek def) `oom-calls @defm " ++
             "oom-calls.bump pop (oom-calls.boom) @attempt pop " ++
             "oom-calls.peek 7 match? pop " ++
-            // Namespaced registration plus branded qualification and ordinary
-            // late-bound execution each have Session-only allocation paths.
+            // Namespaced registration, qualification, and ordinary late-bound
+            // execution each have allocation paths that only a Session reaches.
             "((33) `dynamic def) `oom.namespaced @defm " ++
             "`oom.namespaced `dynamic qualify execute pop " ++
             "3 (dup) first execute pop pop",
@@ -659,12 +664,12 @@ fn fullSessionAllocationProbe(allocator: std.mem.Allocator) !void {
         "oom-module-registration.ecl",
         // The registration record and the generation publication each have
         // their own ordinals. Two definitions and one reload reach both, and a
-        // failed body releases its candidate; its failure propagates, so the
-        // probe observes it as a result.
+        // failed body releases its candidate image. Its failure propagates, so
+        // the probe receives it as a result.
         "((1) `one def) `oom-left @defm ((1) `one def) `oom-right @defm " ++
             "((2) `one def) `oom-left @defm ((\"x\" fail) `oom-failed @defm) @attempt pop " ++
-            // A word's cell is filled when the word first resolves, stored
-            // by a definition of its name, and emptied by a registration.
+            // A word's cell is filled when the word first resolves, written by
+            // a definition of its name, and emptied by a registration.
             "(1) `oom-cell def oom-cell pop (2) `oom-cell def oom-cell pop " ++
             "`oom-left (one) import one pop ((3) `one def) `oom-left @defm one pop",
     );
@@ -791,9 +796,10 @@ fn stdlibSessionAllocationProbe(
             .data = "(`importlater (seven) importp (seven) `answer def) `importprobe @defm ((7) `seven def) `importlater @defm",
         });
     }
-    // Paths and source strings are borrowed test scaffolding outside Session
-    // ownership. Keep their construction outside the injected allocator so
-    // the sweep enumerates live Session paths rather than this helper's writer.
+    // Paths and source strings are test scaffolding that the Session does not
+    // own. Their construction uses a different allocator than the injected
+    // one, so that the sweep enumerates the Session's own allocation paths
+    // rather than this helper's writer.
     const scaffold_allocator = std.testing.allocator;
     const scratch_path = scratch.path;
     const process_path = if (surface == .process)
@@ -1055,16 +1061,16 @@ fn stdlibSessionAllocationProbe(
         .net => try runOk(
             &runtime,
             "oom-net.ecl",
-            // One granted bind read back and closed twice, one denied port,
-            // and one listener released by its child scope.
+            // One granted bind, read back and closed twice; one denied port;
+            // and one listener that its child's task scope releases.
             "net.core.listener {address \"127.0.0.1\" port 0} port.open dup net.local-address pop " ++
                 "dup port.shutdown port.shutdown " ++
                 "({address \"127.0.0.1\" port 1} net.listen) @attempt pop " ++
                 "({address \"127.0.0.1\" port 0} net.listen net.local-address) @spawn task.await pop",
         ),
-        // Listener closure cancels an accept with no peer. Accepted socket
-        // construction and stream transport have separate controlled-peer
-        // probes below using concurrent allocation-failure replay.
+        // Closing the listener cancels an accept that has no peer. Accepted
+        // socket construction and stream transport have separate probes below,
+        // with controlled peers, that use concurrent allocation-failure replay.
         .net_connection => try runOk(
             &runtime,
             "oom-net-connection.ecl",
@@ -1221,9 +1227,9 @@ test "oom: core: full-session surfaces propagate every allocation failure" {
     );
 }
 
-const rescoped_construction_source = "() `oom-driver @defm";
+const relinked_construction_source = "() `oom-driver @defm";
 
-fn rescopedConstructionAllocationCount() !usize {
+fn relinkedConstructionAllocationCount() !usize {
     var failing = FailingAllocator.init(std.testing.allocator, .{});
     var runtime_inputs = try runtime_fixture.Fixture.init();
     defer runtime_inputs.deinit();
@@ -1233,20 +1239,20 @@ fn rescopedConstructionAllocationCount() !usize {
     const before = failing.alloc_index;
     try std.testing.expectEqual(
         .ok,
-        try runtime.runUnit("oom-driver-count.ecl", rescoped_construction_source),
+        try runtime.runUnit("oom-driver-count.ecl", relinked_construction_source),
     );
     return failing.alloc_index - before;
 }
 
 test "oom: core: construction driver allocation failure transfers its cursor once" {
     try requireSelectedOomTest(@src());
-    const allocation_count = try rescopedConstructionAllocationCount();
+    const allocation_count = try relinkedConstructionAllocationCount();
     try std.testing.expect(allocation_count != 0);
 
     // Bootstrap outside the failure window, then exhaust every allocation in
-    // the smallest public operation that re-scopes a body and installs a
+    // the smallest public operation that relinks a body and installs a
     // ConstructionDriver. In particular, failure of the driver's own pending
-    // allocation must destroy its re-scope cursor once, without leaving a
+    // allocation must destroy its relink cursor once, without leaving a
     // second local owner to destroy the same source header again.
     for (0..allocation_count) |offset| {
         var failing = FailingAllocator.init(std.testing.allocator, .{});
@@ -1256,7 +1262,7 @@ test "oom: core: construction driver allocation failure transfers its cursor onc
         defer runtime.deinit();
 
         failing.fail_index = failing.alloc_index + offset;
-        const result = runtime.runUnit("oom-driver-failure.ecl", rescoped_construction_source);
+        const result = runtime.runUnit("oom-driver-failure.ecl", relinked_construction_source);
         try std.testing.expect(failing.has_induced_failure);
         try std.testing.expectError(error.OutOfMemory, result);
     }
@@ -2273,7 +2279,7 @@ test "oom: standard-library and host: native instance message budgets" {
             defer inputs.deinit();
             var runtime = try session.Session.init(locked.allocator(), &.{}, inputs.inputs(.{
                 .ecl_path = native_fixture.directory,
-                .native_instances = &.{.{ .name = "instanceprobe", .bytes = "A", .port_limits = .{ .message_limits = .{ .nodes = 32, .bytes = 256 }, .builder_slots = 4 } }},
+                .native_instances = &.{.{ .name = "instanceprobe", .bytes = "A", .port_limits = .{ .message_limits = .{ .nodes = 32, .bytes = 256 }, .builder_stack_capacity = 4 } }},
             }), .cooperative, .evaluate);
             defer runtime.deinit();
             const first = failing.alloc_index;

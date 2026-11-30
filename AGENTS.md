@@ -17,6 +17,10 @@ normative guidance.
 - [Embedded prelude](agent-guides/embedded-prelude.md): required block layout,
   navigation comments, annotations, and audit behavior. Read before changing
   `src/prelude.ecl` or its scanner.
+- [Technical writing](agent-guides/writing.md): the standard for code
+  comments, doc comments, ECL docstrings, and design documents, and the
+  rule that project terms come from the glossary in `design/INTERPRETER.md`.
+  Read for every change that writes or edits prose.
 - [Runtime architecture](agent-guides/runtime-architecture.md): structural
   invariants, ownership and capabilities, bounded work and scheduling,
   publication and reclamation, and architectural enforcement. Read before any

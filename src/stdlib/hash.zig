@@ -18,7 +18,7 @@ pub const words = [_]env.BuiltinWord{
     .{
         .name = "sha256",
         .effect = "bytes -- lowercase-hex",
-        .doc = "Return the SHA-256 digest of an integer byte list. Every item must be an integer in `0..255`; strings are not byte vectors and are not coerced.",
+        .doc = "Return the SHA-256 digest of an integer byte list. Every element must be an integer in `0..255`. A string is not a byte list, and it is not converted.",
         .primitive = sha256,
     },
 };

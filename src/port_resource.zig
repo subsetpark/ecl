@@ -1,6 +1,8 @@
-//! Registered resource lifecycle and provisional publication. Adapters bind
-//! semantic callbacks at construction; the core owns their identity and pins
-//! without depending on any concrete backend type.
+//! Resource ports for registered native ports: their lifecycle, and the
+//! provisional publication of child resources. An adapter supplies its
+//! callbacks when the resource is constructed. This file holds the resource's
+//! identity and references, and it does not depend on any concrete backend
+//! type.
 const std = @import("std");
 const scheduler = @import("scheduler.zig");
 const heap = @import("heap.zig");
@@ -19,9 +21,12 @@ const AuthorityState = struct {
     phase: union(enum) { provisional: *scheduler.ExternalGroup, published, revoked: *scheduler.ExternalGroup },
 };
 
-/// Service-owned authority. All transitions require the service mutex; group
-/// arbitration additionally requires the group's publication lock. Revocation
-/// retains only a reclamation pin, never permission to attach a membership.
+/// The authority to publish a provisional child resource into its parent's
+/// group. The resource service owns it. Every change of phase requires the
+/// service mutex, and a decision that involves the group also requires the
+/// group's publication lock. After revocation, the authority still holds a
+/// reference to the group so that the group can be reclaimed later, but it no
+/// longer permits attaching a membership.
 pub const PublicationAuthority = opaque {
     fn state(self: *@This()) *AuthorityState {
         return @ptrCast(@alignCast(self));
@@ -45,7 +50,9 @@ pub const PublicationAuthority = opaque {
             self.state().phase = .{ .revoked = group };
         }
     }
-    /// Transfers the original group pin to the transaction's retirement.
+    /// Marks the authority as published. The reference to the group that the
+    /// authority held now belongs to the publication transaction, which
+    /// releases it.
     pub fn publishLocked(self: *@This()) void {
         if (self.state().phase != .provisional) @panic("publication authority already consumed");
         self.state().phase = .published;
@@ -88,7 +95,9 @@ const State = struct {
 };
 fn Bridge(comptime Adapter: type) type {
     return struct {
-        // Mutable storage gives each adapter a nominal, non-mergeable identity.
+        // A mutable variable has a distinct address for each adapter type, and
+        // the compiler cannot merge two of them, so its address identifies
+        // the adapter type.
         var identity: u8 = 0;
         fn typed(raw: *anyopaque) *Adapter {
             return @ptrCast(@alignCast(raw));
@@ -140,14 +149,16 @@ fn Bridge(comptime Adapter: type) type {
     };
 }
 
-/// Registered resource semantics, shared by every adapter. Only registration
-/// sees its concrete type; consumers cannot recover backend authority.
+/// A registered resource, with the behaviour that every adapter shares. Only
+/// registration knows the adapter's concrete type, so code that uses the
+/// resource cannot obtain the backend's authority.
 pub const Resource = opaque {
     fn state(self: *Resource) *State {
         return @ptrCast(@alignCast(self));
     }
-    /// Success consumes one adapter reference. Failure retains that reference.
-    /// Allocation authority is derived from the adapter's owning resource.
+    /// Creates a resource port value for `adapter`. On success, the port takes
+    /// ownership of one adapter reference. On failure, the caller still holds
+    /// that reference. The allocator comes from the adapter's owning resource.
     pub fn create(comptime Adapter: type, comptime publication: PublicationMode, identity: u64, adapter: *Adapter) error{OutOfMemory}!Value {
         const allocator = adapter.resourceAllocator();
         const owned = try allocator.create(State);
@@ -162,8 +173,10 @@ pub const Resource = opaque {
         if (item != .port) return null;
         return heap.portPayload(Resource, .resource, item.port);
     }
-    /// Adapter-side typed projection. A different registered adapter cannot
-    /// reinterpret a resource, including after its backend has closed.
+    /// Returns the resource's adapter as an `Adapter`, or null if the resource
+    /// was registered with a different adapter type. As a result, one adapter
+    /// can never reinterpret another adapter's resource, even after the
+    /// backend has closed.
     pub fn project(comptime Adapter: type, item: Value) ?*Adapter {
         const self = fromValue(item) orelse return null;
         if (self.state().type_id != &Bridge(Adapter).identity) return null;
@@ -204,8 +217,10 @@ pub const Resource = opaque {
     }
 };
 
-/// Registration explicitly grants provisional publication authority. Sharing
-/// an already-published resource never changes its owning scope.
+/// A resource that was registered with staged publication, and so may still
+/// be provisional. Only registration grants the authority to publish it.
+/// Sharing a resource that is already published never changes the task scope
+/// that owns it.
 const ProvisionalResource = struct {
     resource: *Resource,
 
@@ -245,9 +260,14 @@ const ProvisionalResource = struct {
     }
 };
 
-/// A fixed ownership snapshot for an atomic message/result claim. Snapshot
-/// pins and replaced memberships retire only after all publication locks are
-/// released. A changed snapshot retries; revoked authority is terminal.
+/// A snapshot of the ownership of the provisional resources in a message or a
+/// result, taken for one atomic claim. The references that the snapshot holds,
+/// and the memberships that publication replaces, are released only after
+/// every publication lock is released. If the ownership has changed since the
+/// snapshot, the claim retries. If any publication authority was revoked, the
+/// claim is rejected. Each entry retains the common resource handle, and
+/// through it the adapter, so releasing the last language value cannot
+/// invalidate a claim that is in progress.
 const PublicationState = struct {
     const Entry = struct {
         cell: ProvisionalResource,
@@ -398,9 +418,13 @@ pub const Publication = opaque {
         owned.* = snapshot;
         return owned.capability();
     }
-    /// Delivery owners supply locked identity validation, detachment and commit.
-    /// Rejection detaches under locks; each owner retires the detached envelope
-    /// after this call returns. Prepared allocation failure leaves it available.
+    /// Publishes the provisional resources in `attachments` to `scope`
+    /// together with the delivery that `owner` performs, in one atomic step.
+    /// `owner` supplies the validation of its own identity under the locks, the
+    /// detachment, and the commit. On rejection, the owner detaches its
+    /// envelope under the locks, and it releases the envelope after this
+    /// function returns. If allocation fails while this function prepares, the
+    /// envelope stays available.
     pub fn deliver(host: *const heap.HostCleanup, attachments: []const ?*heap.PortHandle, scope: *scheduler.TaskScope, owner: anytype) error{ OutOfMemory, ScopeClosing, Overflow }!void {
         const handoff = try init(host, attachments);
         defer if (handoff) |publication| publication.deinit();
@@ -456,8 +480,9 @@ pub const Publication = opaque {
     }
 };
 
-// Registration-backed fixture: the test observes real queue/result delivery,
-// scope membership, cancellation callbacks, and allocator leak accounting.
+// A test fixture that uses a real registration, so the tests check real queue
+// and result delivery, task scope membership, cancellation callbacks, and
+// allocator leak accounting.
 const PublicationProbe = struct {
     const Parent = struct {
         pub fn retainReadiness(_: *@This()) void {}
@@ -550,8 +575,9 @@ const PublicationProbe = struct {
         }
     };
     const Schedule = enum { publication_first, cancellation_first, snapshot_prepared, membership_prepared, competing_publication };
-    // Inject closure at real allocator boundaries, outside all publication
-    // locks. This covers a stale snapshot without adding production test hooks.
+    // Closes the group at a real allocation, outside every publication lock.
+    // This tests a stale snapshot without adding test hooks to production
+    // code.
     const InterleavingAllocator = struct {
         backing: std.mem.Allocator,
         trigger: ?struct {
@@ -615,7 +641,8 @@ const PublicationProbe = struct {
         members[0] = child.resourceMember();
         try std.testing.expect(try group.publish(members, &initial));
         const value = try Resource.create(Child, .staged, 1, &child);
-        // Settle heap ownership before the stack-backed registered adapter dies.
+        // Release the value before the registered adapter, which lives on the
+        // stack, goes out of scope.
         defer cleanup.releaseValue(value);
         const message_api = @import("port_message.zig");
         const messages = @import("port_messages.zig");
@@ -641,8 +668,9 @@ const PublicationProbe = struct {
             try std.testing.expect(result.replace(envelope));
             result.complete(.success);
         } else try std.testing.expect(pair.queue.send(envelope) == .accepted);
-        // Close the publication group without advancing its cancellation walk:
-        // the authority still looks provisional, but rejection must be terminal.
+        // Close the publication group without advancing its cancellation walk.
+        // The authority then still appears provisional, but the claim must be
+        // rejected.
         switch (schedule) {
             .publication_first => {},
             .competing_publication => interleaving.trigger = .{

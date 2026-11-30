@@ -1,13 +1,14 @@
 ### module http.response
-(: "Words over the response dictionary `{status headers body}`: the value `http.send` returns and
-    the value an `http.server` handler leaves. They build a response, read its headers by name
-    regardless of letter case, classify its status, and return updated copies. `valid?` accepts
-    every well-shaped value; the wire rules a server enforces (no 1xx, reserved header names, no CR
-    or LF) belong to `http.server.render-response`. A word given a value that is not a response
-    dictionary, a status outside `100...599`, or a name that is not a string is `` `type ``.")
+(: "Words for the response dictionary `{status headers body}`, which `http.send` returns and which
+    an `http.server` handler leaves. The words build a response, read its headers by name regardless
+    of letter case, classify its status, and return updated copies. `valid?` accepts every
+    well-shaped value. The wire rules that a server enforces (no 1xx status, reserved header names,
+    no CR or LF) are checked by `http.server.render-response`. A word given a value that is not a
+    response dictionary, a status outside `100...599`, or a name that is not a string raises ``
+    `type ``.")
 (
  ### defp type-error
- (message -- error : "Build a `type error with the message.")
+ (message -- error : "Build a `type error with `message`.")
  (`type error.new swap error.with-message) `type-error defp
 
  ### defp status?
@@ -38,7 +39,7 @@
  (value -- bool :
   "Return 1 for a response dictionary: exactly `` `status ``, `` `headers ``, and `` `body ``, with
    an integer status in `100...599`, a headers dictionary from string names to a string or a list of
-   strings, and a string or byte-list body. Never raises.")
+   strings, and a string or byte-list body. Return 0 for any other value; `valid?` never raises.")
  (dup type `dict match?
   (dup [status headers body] dict.keys-exactly?
    (dup `status at status? over `headers at headers? and over `body at body? and nip)
@@ -62,13 +63,14 @@
 
  ### def new
  (status -- response :
-  "Return `{status status headers {} body \"\"}`. A status outside `100...599` is `` `type ``.")
+  "Return `{status status headers {} body \"\"}`. A status outside `100...599` raises `` `type ``.")
  (checked-status `status swap `headers {} `body "" 6 pack dict.from-kvs) `new def
 
  ### def text
  (status string -- response :
   "Return a response with the string as its body and `{\"content-type\" (\"text/plain;
-   charset=utf-8\")}` as its headers. A bad status or a non-string body is `` `type ``.")
+   charset=utf-8\")}` as its headers. An invalid status, or a body that is not a string, raises ``
+   `type ``.")
  (dup str.str? "http.response.text expects a string body" type-error assert
   swap checked-status swap
   (|status body|
@@ -79,8 +81,8 @@
  ### def json
  (status value -- response :
   "Return a response whose body is the value rendered with `json.emit` and whose headers are
-   `{\"content-type\" (\"application/json\")}`. A bad status is `` `type ``; a value `json.emit`
-   rejects fails as `json.emit` does.")
+   `{\"content-type\" (\"application/json\")}`. An invalid status raises `` `type ``, and a value
+   that `json.emit` rejects fails as `json.emit` does.")
  (swap checked-status swap
   (|status value|
    `status status `headers {"content-type" ("application/json")} `body value json.emit 6 pack
@@ -90,7 +92,7 @@
  ### def redirect
  (location -- response :
   "Return a 302 response with `{\"location\" (location)}` as its headers and an empty body. A
-   non-string location is `` `type ``.")
+   location that is not a string raises `` `type ``.")
  (dup str.str? "http.response.redirect expects a string location" type-error assert
   (|location| `status 302 `headers "location" location wrap pair dict.from-kvs `body "" 6 pack
    dict.from-kvs)
@@ -102,7 +104,8 @@
 
  ### defp values-of
  (pair name -- values :
-  "Return the entry's values as a list when its name matches ignoring case, else ().")
+  "Return the entry's values as a list when its name matches `name` regardless of case, and ()
+   otherwise.")
  (over first str.lower swap str.lower match?
   (1 at dup str.str? (wrap) () if)
   (pop ())
@@ -111,8 +114,8 @@
  ### def header
  (response name -- values :
   "Return every value of a header as a list, matching the name regardless of letter case; a string
-   value counts as one. `()` when the header is absent. A non-response or non-string name is ``
-   `type ``.")
+   value counts as one value. Return `()` when the header is absent. A value that is not a response,
+   or a name that is not a string, raises `` `type ``.")
  (checked-name swap checked `headers at dict.pairs swap (values-of) cons each raze) `header def
 
  ### def header?
@@ -129,20 +132,22 @@
 
  ### def with-status
  (response status -- response :
-  "Return the response with a new status. A bad status is `` `type ``.")
+  "Return the response with a new status. An invalid status raises `` `type ``.")
  (checked-status swap checked `status rolldown put) `with-status def
 
  ### def with-body
  (response body -- response :
-  "Return the response with a new string or byte-list body; another kind is `type.")
+  "Return the response with a new string or byte-list body. A value of another kind raises `` `type
+   ``.")
  (dup body? "http.response.with-body expects a string or byte list" type-error assert
   swap checked `body rolldown put) `with-body def
 
  ### def with-header
  (response name value -- response :
-  "Return the response with a value added under the header name exactly as given: a string or a list
-   of strings, appended to any values already under that name; an existing string value, even the
-   empty string, counts as one. A non-string name or a bad value is `` `type ``.")
+  "Return the response with a value added under the header name exactly as given. The value is a
+   string or a list of strings, and it is appended to any values already under that name; an
+   existing string value, even the empty string, counts as one value. A name that is not a string,
+   or a value of another kind, raises `` `type ``.")
  (dup header-values? "http.response.with-header expects a string or a list of strings" type-error
   assert
   dup str.str? (wrap) () if
@@ -156,9 +161,9 @@
 
  ### def with-headers
  (response headers -- response :
-  "Return the response with a headers dictionary merged over its own; a right-hand name replaces a
-   left-hand one exactly. A value that is not a dictionary of string names to header values is ``
-   `type ``.")
+  "Return the response with a headers dictionary merged over its own; a name on the right replaces
+   the same name on the left exactly. A value that is not a dictionary from string names to header
+   values raises `` `type ``.")
  (dup headers? "http.response.with-headers expects a dict of headers" type-error assert
   swap checked dup `headers at rolldown dict.merge `headers swap put) `with-headers def
 ) `http.response @defm

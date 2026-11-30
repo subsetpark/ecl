@@ -1,4 +1,5 @@
-# The buffer stays dependent on the device through native worker completion.
+# The buffer remains dependent on the device while the native worker runs and
+# after it completes.
 (
  portprobe.device [] port.open `device set
  device portprobe.buffer 3 port.call `buffer set

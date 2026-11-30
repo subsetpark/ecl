@@ -1,7 +1,8 @@
-//! What a quotation does to the stack, read from its words before it runs:
-//! how many values it takes from beneath and how many it leaves. A summary
-//! exists only when every word's effect is exact, so whatever acts on one may
-//! skip the dynamic accounting that would have found the same counts.
+//! Stack summaries. A stack summary records what a quotation does to the
+//! stack, computed from the quotation's words before it runs: how many values
+//! the quotation takes from beneath and how many it leaves. A summary exists
+//! only when every word's effect is exact, so code that uses a summary may
+//! skip the dynamic accounting that would have computed the same counts.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -15,29 +16,31 @@ const Fiber = machine.Fiber;
 
 pub const Summary = lower.Counts;
 
-/// A quotation longer than this is not summarized.
+/// The longest quotation, in forms, that is summarized.
 const max_forms = 16;
-/// A word body longer than this has no summary.
+/// The longest word body, in forms, that can have a summary.
 const max_body_forms = 64;
-/// Forms one walk may visit across the quotations and word bodies it
-/// descends into, which bounds the walk by a constant rather than by the
-/// program. A walk that runs out records nothing, so a later one resumes
-/// from the bodies this one finished.
+/// The number of forms that one walk may visit across the quotations and
+/// word bodies it descends into. This limit bounds the walk by a constant
+/// rather than by the size of the program. A walk that reaches the limit
+/// records nothing for the unfinished bodies, so a later walk resumes from
+/// the bodies that this walk finished.
 const max_visited = 128;
-/// How far a walk descends through nested quotations and word bodies.
+/// The greatest depth to which a walk descends through nested quotations
+/// and word bodies.
 const max_depth = 8;
-/// The most a summary may consume or leave.
+/// The largest number of values that a summary may consume or leave.
 const max_values = 32;
 
-/// The summary of a quotation, or null when any word
-/// leaves the counts to run time: a word that does not resolve, a native
-/// word, a word behind a checked module boundary, a builtin whose
-/// effect holds a row and has no rule here, or a combinator whose quotation
-/// is not a literal.
+/// Returns the summary of a quotation, or null when any word's counts are
+/// known only at run time. That is the case for a word that does not
+/// resolve, a native word, a word behind a checked module boundary, a
+/// builtin whose effect holds a row variable and has no rule here, and a
+/// combinator whose quotation is not a literal.
 ///
-/// A word's body is summarized once per definition, and a quotation's answer
-/// is remembered by the fiber; either lasts until a publication, so a
-/// redefinition is read as redefined.
+/// A word's body is summarized once per definition, and the fiber caches the
+/// result for a quotation. Both results are kept only until the next
+/// publication, so a redefinition is taken into account.
 pub fn of(fiber: *Fiber, quotation: *Header) error{OutOfMemory}!?Summary {
     if (quotation.length() > max_forms) return null;
     const publication = fiber.currentPublication();
@@ -46,24 +49,26 @@ pub fn of(fiber: *Fiber, quotation: *Header) error{OutOfMemory}!?Summary {
     const summary: ?Summary = switch (try summarize(Kept, fiber, &visited, quotation, 0)) {
         .exact => |summary| summary,
         .none => null,
-        // A later walk resumes from the bodies this one finished, so the
-        // answer is not yet known.
+        // A later walk resumes from the bodies that this walk finished, so
+        // the result is not yet known.
         .exhausted => return null,
     };
-    // Words read under different publications say nothing together.
+    // Results for words read under different publications cannot be
+    // combined.
     if (fiber.currentPublication() != publication) return null;
     try fiber.summaries.remember(fiber.allocator, fiber.releases, quotation, publication, summary);
     return summary;
 }
 
-/// The bounds of `read`, which are a flattening rewrite's own: the longest
-/// list it looks at and the forms one rewrite may visit.
+/// The bounds that `read` uses, which are the bounds of a flattening
+/// rewrite: the longest list that the rewrite examines, and the number of
+/// forms that one rewrite may visit.
 pub const read_bounds = .{ .max_forms = 128, .max_visited = 1024 };
 
-/// The summary of a quotation literal, read under
-/// `read_bounds` and not remembered: for a reader that looks at a list once
-/// and may look at longer quotations than a summary is kept for. A word's
-/// body is read as `of` reads it.
+/// Returns the summary of a quotation literal, computed under `read_bounds`
+/// and not cached. This function is for a caller that examines a list once
+/// and may examine longer quotations than `of` summarizes. A word's body is
+/// summarized the same way that `of` summarizes it.
 pub fn read(fiber: *Fiber, quotation: *Header) error{OutOfMemory}!?Summary {
     if (quotation.length() > read_bounds.max_forms) return null;
     const publication = fiber.currentPublication();
@@ -79,14 +84,14 @@ pub fn read(fiber: *Fiber, quotation: *Header) error{OutOfMemory}!?Summary {
         .exact => |summary| summary,
         .none, .exhausted => return null,
     };
-    // Words read under different publications say nothing together.
+    // Results for words read under different publications cannot be
+    // combined.
     if (fiber.currentPublication() != publication) return null;
     return summary;
 }
 
-/// Whether `word` has a summary. A
-/// word that has one moves only the values its counts say, and leaves no
-/// local bound.
+/// Whether `word` has a summary. A word that has a summary moves only the
+/// values that its counts state, and it leaves no local bound.
 pub fn wordHasSummary(fiber: *Fiber, word: value.Symbol) error{OutOfMemory}!bool {
     var visited: usize = 0;
     return switch (try fiber.summaryTarget(word)) {
@@ -97,14 +102,15 @@ pub fn wordHasSummary(fiber: *Fiber, word: value.Symbol) error{OutOfMemory}!bool
     };
 }
 
-/// The place of `address` in a table of `capacity` places that is found by
-/// address: the fiber's tables of what it has read of lists and definitions.
+/// Returns the bucket index of `address` in a table of `capacity` buckets that
+/// is keyed by address. The fiber's caches of list summaries and definition
+/// summaries are such tables.
 pub inline fn place(address: anytype, comptime capacity: usize) usize {
     return @intCast((@as(u64, @intFromPtr(address)) >> 4) *% 0x9E3779B97F4A7C15 >> comptime (64 - std.math.log2(capacity)));
 }
 
-/// Allocates such a table's places, every one `empty`, the first time it is
-/// written.
+/// Allocates the buckets of such a table, each set to `empty`, the first time
+/// the table is written.
 pub fn ensurePlaces(
     comptime Entry: type,
     allocator: std.mem.Allocator,
@@ -118,28 +124,32 @@ pub fn ensurePlaces(
     entries.* = made;
 }
 
-/// The failure of a word that was running its quotations by their summaries
-/// when a publication changed what those summaries rested on.
+/// Returns the failure for a word that was running its quotations by their
+/// summaries when a publication changed the definitions that those summaries
+/// depended on.
 pub fn failDefinitionsChanged(fiber: *Fiber) machine.MachineError {
     return fiber.fail(.domain, "definitions changed while a quotation was running by its stack summary");
 }
 
-/// What a fiber has read of the quotations it applied, all in one
-/// publication: a quotation applied again in the same root is answered
-/// without a walk. An entry holds its quotation, so the address it is found
-/// by stays that quotation's.
+/// The fiber's cache of summaries for the quotations it applied, all
+/// computed in one publication. When the fiber applies a quotation again,
+/// wherever it runs, the summary comes from the cache without a walk, because
+/// a summary depends only on the quotation and the publication. An entry
+/// holds a reference to its quotation, so the address that the entry is
+/// keyed by cannot be reused by another quotation.
 ///
-/// A fixed number of places, and a quotation is looked for in the `reach`
-/// places from its own, so quotations that share a place each keep an entry
-/// and two of them applied in one loop do not walk afresh on every turn. One
-/// that finds all of those taken replaces the first, so the fiber holds at
-/// most `capacity` quotations it would otherwise have let go, and every
-/// operation is bounded by `reach`.
+/// The cache has a fixed number of buckets, and a quotation is searched for in
+/// the `reach` buckets starting at its own bucket. Because of this, quotations
+/// whose buckets collide each keep an entry, and two of them applied in one
+/// loop are not walked again on every iteration. A quotation that finds all
+/// of those buckets taken replaces the entry in its own bucket. As a result, the
+/// fiber holds references to at most `capacity` quotations that it would
+/// otherwise have released, and every operation is bounded by `reach`.
 pub const Cache = struct {
     const capacity = 128;
     const reach = 8;
     const Entry = struct {
-        /// Null for an empty place.
+        /// The quotation, or null for an empty bucket.
         quotation: ?*Header = null,
         exact: bool = false,
         consumed: u8 = 0,
@@ -149,10 +159,11 @@ pub const Cache = struct {
     pub const Known = struct { summary: ?Summary };
 
     entries: []Entry = &.{},
-    /// The publication every present entry was read in.
+    /// The publication that every present entry was computed in.
     publication: u64 = 0,
 
-    /// What was read of `quotation` in `publication`, if anything.
+    /// Returns the cached result for `quotation` in `publication`, or null when
+    /// there is none.
     pub inline fn find(self: *const Cache, quotation: *const Header, publication: u64) ?Known {
         if (self.publication != publication or self.entries.len == 0) return null;
         const entry = self.entryFor(quotation) orelse return null;
@@ -160,9 +171,10 @@ pub const Cache = struct {
         return .{ .summary = if (entry.exact) .{ .consumed = entry.consumed, .produced = entry.produced } else null };
     }
 
-    /// The entry holding `quotation`, or the first empty one in
-    /// reach of its place; null when every place in reach holds another.
-    /// Entries leave only all together, so an empty place ends the search.
+    /// Returns the entry that holds `quotation`, or the first empty entry within
+    /// `reach` of its bucket. Returns null when every bucket within reach holds
+    /// another quotation. Entries are removed only all together, so an empty bucket
+    /// ends the search.
     inline fn entryFor(self: *const Cache, quotation: *const Header) ?*Entry {
         var index = place(quotation, capacity);
         for (0..reach) |_| {
@@ -174,7 +186,8 @@ pub const Cache = struct {
         return null;
     }
 
-    /// Records what a walk in `publication` found, null for no summary.
+    /// Records the result of a walk in `publication`. A null `summary` records
+    /// that the quotation has no summary.
     pub fn remember(
         self: *Cache,
         allocator: std.mem.Allocator,
@@ -213,44 +226,57 @@ pub const Cache = struct {
     }
 };
 
-/// What is known of a source definition's stack summary.
+/// The cached state of a source definition's stack summary.
 const BodySummary = union(enum) {
     unread,
-    /// A walk of the body is in progress: a word that reaches itself has no
-    /// summary.
+    /// A walk of the body is in progress. A word whose walk reaches the word
+    /// itself therefore has no summary.
     reading,
     none,
     exact: struct { consumed: u8, produced: u8 },
 };
 
-/// What a fiber has read of the bodies of the source words its summaries
-/// called, all in one publication. A body's summary depends on what the
-/// body's own words denote, which no reader can see change without a
-/// publication, and on the root the body runs in, which decides whether a
-/// module word it calls is behind a checked boundary.
+/// The fiber's cache of summaries for the bodies of the source words that
+/// its summaries called, all computed in one publication. A body's summary
+/// depends on two things. First, it depends on what the body's own words
+/// refer to, which changes only through a publication. Second, it depends on
+/// the root that the body runs in, which decides whether a module word that
+/// the body calls is behind a checked boundary.
 ///
-/// An entry is found by its definition's address and holds no reference.
-/// Invariant: an entry found under the publication value it was recorded
-/// under is of the definition asked about. The recording turn kept its
-/// definition alive, so another definition took the address only after the
-/// record, and a reader can see it only in a publication, which advances the
-/// value before its first visible store: whoever reads the later definition
-/// from a cell or a directory then reads a later value.
+/// What the cache holds: entries keyed by the address of a definition. An
+/// entry does not hold a reference to its definition.
 ///
-/// One entry per place and a fixed number of places, so every operation is
-/// bounded by that constant. A body that lands on an occupied place replaces
-/// what was there, a walk in progress included: such a walk is then bounded
-/// by the forms it may visit, as every walk is.
+/// Who writes and reads it: only the owning fiber, during its turns.
+///
+/// Invariant: an entry that is found under the publication value it was
+/// recorded under belongs to the definition being looked up. The invariant
+/// holds because of this sequence:
+///
+/// 1. The turn that records an entry keeps the entry's definition alive, so
+///    another definition can occupy the same address only after the entry
+///    was recorded.
+/// 2. A reader can reach that other definition only through a publication.
+/// 3. A publication advances the publication value before its first store
+///    that a reader can load.
+/// 4. Therefore any fiber that loads the later definition from a cell or a
+///    directory also loads a later publication value, and the old entry no
+///    longer matches.
+///
+/// The cache has one entry per bucket and a fixed number of buckets, so every
+/// operation is bounded by that constant. A body whose bucket is occupied
+/// replaces the entry there, even an entry for a walk in progress. Such a
+/// walk is then still bounded by the number of forms it may visit, as every
+/// walk is.
 pub const Bodies = struct {
     const capacity = 64;
     const Entry = struct {
-        /// Null for an empty place.
+        /// The definition, or null for an empty bucket.
         definition: ?*const env.Definition = null,
         summary: BodySummary = .unread,
     };
 
     entries: []Entry = &.{},
-    /// The publication every present entry was read in.
+    /// The publication that every present entry was computed in.
     publication: u64 = 0,
 
     fn find(self: *const Bodies, definition: *const env.Definition, publication: u64) BodySummary {
@@ -259,7 +285,7 @@ pub const Bodies = struct {
         return if (entry.definition == definition) entry.summary else .unread;
     }
 
-    /// Records what is known of `definition`'s body in `publication`.
+    /// Records the state of `definition`'s body summary in `publication`.
     fn record(
         self: *Bodies,
         allocator: std.mem.Allocator,
@@ -275,7 +301,7 @@ pub const Bodies = struct {
         self.entries[place(definition, capacity)] = .{ .definition = definition, .summary = summary };
     }
 
-    /// Leaves `definition`'s body unread.
+    /// Removes the entry for `definition`, so its body is unread again.
     fn forget(self: *Bodies, definition: *const env.Definition) void {
         if (self.entries.len == 0) return;
         const entry = &self.entries[place(definition, capacity)];
@@ -290,18 +316,19 @@ pub const Bodies = struct {
 
 const Result = union(enum) {
     exact: Summary,
-    /// Some word has no summary.
+    /// At least one word has no summary.
     none,
-    /// The walk ran out before it could tell.
+    /// The walk reached its limit before it could decide.
     exhausted,
 };
 
-/// The summary of `code` with nothing known beneath it.
+/// Returns the summary of `code`, assuming nothing about the values beneath
+/// it.
 fn summarize(comptime Reader: type, fiber: *Fiber, visited: *usize, code: *Header, depth: usize) error{OutOfMemory}!Result {
     var counting: Reader = .{};
     var walker: lower.Walker(Reader) = .{ .fiber = fiber, .mode = &counting, .visited = visited };
-    // The values beneath, one more than a summary may consume, so a walk
-    // that takes them all has gone too far.
+    // The walk starts with one more value beneath than a summary may consume,
+    // so a walk that takes them all has gone too far.
     const floor = max_values + 1;
     @memset(walker.open(floor), .{});
     walker.run(code, depth) catch |err| switch (err) {
@@ -314,9 +341,10 @@ fn summarize(comptime Reader: type, fiber: *Fiber, visited: *usize, code: *Heade
     return .{ .exact = counts };
 }
 
-/// The summary of a source word's body, read from what the
-/// fiber remembers of its definition or walked and recorded there. The walk is within one turn,
-/// which is what keeps the definition and its body.
+/// Returns the summary of a source word's body. The summary comes from the
+/// fiber's cache entry for the definition, or the body is walked and the
+/// result is recorded there. The walk happens within one turn, and the turn
+/// keeps the definition and its body alive.
 fn body(
     fiber: *Fiber,
     visited: *usize,
@@ -333,7 +361,8 @@ fn body(
         return .none;
     }
     try fiber.bodies.record(fiber.allocator, source.definition, publication, .reading);
-    // A walk that fails leaves the body unread, not mid-read forever.
+    // A walk that fails must leave the body unread, rather than marked as
+    // being read forever.
     errdefer fiber.bodies.forget(source.definition);
     const result = try summarize(Kept, fiber, visited, source.code, 1);
     const recorded: BodySummary = switch (result) {
@@ -341,7 +370,8 @@ fn body(
         .none => .none,
         .exhausted => .unread,
     };
-    // Words read under different publications say nothing together.
+    // Results for words read under different publications cannot be
+    // combined.
     if (recorded == .unread or fiber.currentPublication() != publication)
         fiber.bodies.forget(source.definition)
     else
@@ -349,7 +379,7 @@ fn body(
     return result;
 }
 
-/// The reader whose answers are remembered, under the bounds of a summary.
+/// The reader whose results are cached, under the bounds of a summary.
 const Kept = Counting(.{
     .capacity = 2 * max_values + 1,
     .max_operand_forms = max_forms,
@@ -358,15 +388,16 @@ const Kept = Counting(.{
     .branches = true,
 });
 
-/// The reader that only counts: it keeps nothing of a value. A word's body
-/// is read under a summary's bounds whatever the reader's own, since its
-/// answer is recorded with the word.
+/// Returns a reader that only counts values and keeps nothing of them. A
+/// word's body is always read under a summary's bounds, whatever this
+/// reader's own bounds are, because the body's result is cached with the
+/// word.
 fn Counting(comptime bounds: lower.Policy) type {
     return struct {
         const Self = @This();
         pub const Payload = void;
         pub const policy = bounds;
-        const Item = lower.Slot(void);
+        const Item = lower.StackValue(void);
 
         pub fn constant(_: *Self, _: value.Value) ?void {}
 

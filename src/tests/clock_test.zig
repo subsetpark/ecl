@@ -1,10 +1,11 @@
 //! Clock policy and scheduler-backed sleep through the public Session.
 //!
 //! Every timing assertion runs under a manual scheduler clock that the test
-//! advances explicitly, so a passing case means "the sleep completed at the
-//! instant it was due", never "the host happened to be slow enough". Cases
-//! pass only source strings to their Session and run on the traceless session
-//! heap (see `test_heap.zig`); the shutdown cases count allocations instead.
+//! advances explicitly. Therefore a passing case means "the sleep completed at
+//! the instant it was due", and never "the host happened to be slow enough".
+//! The cases pass only source strings to their Session, and they run on the
+//! traceless session heap (`test_heap.zig` explains why). The shutdown cases
+//! count allocations instead.
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
 const session = @import("../session.zig");
@@ -16,9 +17,9 @@ const Options = struct {
     clock: session.ClockPolicy = .{ .monotonic = .manual },
 };
 
-/// One Session plus the host writers it borrows. The writers are created in
+/// One Session, plus the host writers that it uses. The writers are created in
 /// place inside the `open` phase, so the Session's pointers to them stay valid
-/// for exactly as long as that phase exists; there is no state in which a
+/// for exactly as long as that phase exists. There is no state in which a
 /// writer exists without the Session that reads it.
 const Fixture = struct {
     inputs: ?runtime_fixture.Fixture = null,
@@ -40,8 +41,9 @@ const Fixture = struct {
 
     fn openWith(self: *Fixture, allocator: std.mem.Allocator, options: Options) !*session.Session {
         std.debug.assert(self.phase == .closed);
-        // A `consumed` Session is the handle type's own "no session" state;
-        // construction below replaces it or `errdefer` retires the phase.
+        // A `consumed` Session is the handle type's own "no session" state.
+        // The construction below replaces it, or the `errdefer` resets the
+        // phase to `closed`.
         self.phase = .{ .open = .{
             .output = .init(&self.output_buffer),
             .diagnostics = .init(&self.diagnostics_buffer),
@@ -63,7 +65,7 @@ const Fixture = struct {
         return &active.runtime;
     }
 
-    /// Tear the Session down and return to `closed`; the heap stays usable.
+    /// Tears the Session down and returns to `closed`. The heap stays usable.
     fn closeSession(self: *Fixture) void {
         switch (self.phase) {
             .closed => {},
@@ -115,11 +117,11 @@ fn advance(runtime: *session.Session, milliseconds: u64) !void {
     try runtime.advanceManualClock(milliseconds);
 }
 
-/// Wait until the scheduler holds exactly `count` timer entries. Progress
-/// depends only on the worker registering its sleep, not on host time, so
-/// the loop terminates as soon as that step has happened. The bound turns a
-/// worker that never registers into a diagnosed failure instead of a hang;
-/// it is far above any legitimate registration latency.
+/// Waits until the scheduler holds exactly `count` timer entries. Progress
+/// depends only on the worker registering its sleep, not on host time, so the
+/// loop ends as soon as the worker has registered. The iteration bound turns a
+/// worker that never registers into a diagnosed failure instead of a hang. The
+/// bound is far above any legitimate registration latency.
 fn awaitTimerEntries(runtime: *session.Session, count: usize) void {
     const max_polls: usize = 20_000;
     var polls: usize = 0;
@@ -240,7 +242,7 @@ test "clock: sleep completes exactly when the manual clock reaches its deadline"
     try runOk(runtime, "(100 clock.sleep clock.now) @spawn `sleeper set");
     awaitTimerEntries(runtime, 1);
     try advance(runtime, 99);
-    // A zero deadline is decided at registration, so this observes the
+    // A zero deadline is decided at registration, so this case checks the
     // sleeper's state without waiting on anything.
     try expectDisplay(runtime, "sleeper 0 task.await-for `err at `kind at", "timeout");
     try advance(runtime, 1);
@@ -331,7 +333,7 @@ test "clock: await-for deadlines follow the same manual clock as sleep" {
     defer fixture.close();
     const runtime = try fixture.open(.{ .config = .{ .worker_pool = 1 } });
     try runOk(runtime, "((1) () while) @spawn `spinner set");
-    // The root parks on the deadline; a helper advances the clock once the
+    // The root parks on the deadline. A helper advances the clock after the
     // timer entry exists, so the timeout fires at exactly 50 and never sooner.
     const Advancer = struct {
         fn run(target: *session.Session) void {

@@ -1,38 +1,50 @@
-//! Module search: the source files the search path supplies. Each entry is
-//! a directory scanned recursively, skipping dot-directories, except a
-//! startup directory outside any project, whose own files alone are read.
-//! Every `.ecl` file is parsed without running it, and its literal top-level
-//! module declarations are the modules it may register; a file that is too
-//! large, unreadable, or unparsable declares nothing. Nothing here loads a
-//! module.
+//! Module search: finds the source files in the directories of the search
+//! path. Each search-path entry is a directory, and the search scans it
+//! recursively, but skips directories whose names start with a dot. The one
+//! exception is a startup directory outside any project: the search reads
+//! only the files directly inside it.
+//!
+//! The search parses every `.ecl` file without running it. The literal
+//! top-level module declarations in a file are the modules that the file may
+//! register. A file that is too large, cannot be read, or does not parse
+//! declares nothing. Nothing in this file loads a module.
+//!
+//! A scan finds declarations with `reader.DeclarationScan`, the same inert
+//! scanner that public source inspection uses. Each step of `ScanCursor`
+//! inspects at most one directory entry and reads and parses at most one
+//! file. A scan that exceeds a bound still completes with a catalog, which
+//! records the reason in `Catalog.failure`. That catalog is published like
+//! any other, so every later lookup in the Session reports the same failure
+//! instead of scanning again.
 const std = @import("std");
 const heap = @import("heap.zig");
 const reader = @import("reader.zig");
 const intern = @import("intern.zig");
 const poll = @import("poll.zig");
 
-/// Bounds on one scan. A file over `max_file_bytes` declares nothing;
-/// passing any other bound fails the lookup that started the scan, and every
-/// later one, with the reason.
+/// The bounds on one scan. A file larger than `max_file_bytes` declares
+/// nothing. If the scan exceeds any of the other bounds, the lookup that
+/// started the scan fails, and so does every later lookup, with the reason.
 pub const max_file_bytes = 16 * 1024 * 1024;
 pub const max_source_bytes = 64 * 1024 * 1024;
 pub const max_files = 4096;
 pub const max_exports = 65_536;
 pub const max_entries = 1_000_000;
 
-/// A file's index in its catalog, which a Session publishes once.
+/// The index of a file in its catalog. A Session publishes its catalog only
+/// once.
 pub const FileId = enum(u32) { _ };
 
 const File = struct {
-    /// The entry joined with the path beneath it.
+    /// The search-path entry joined with the file's path relative to it.
     path: []u8,
-    /// The search-path entry the file was found under; zero is the project
-    /// root.
+    /// The index of the search-path entry that the file was found under.
+    /// Zero is the project root.
     entry: u32,
-    /// Sorted by id.
+    /// The module names that the file declares, sorted by id.
     exports: []intern.ModuleName,
-    /// Whether a load of the file completed, after which it is never loaded
-    /// again by a lookup or by `ecl test`.
+    /// Whether a load of the file has completed. After a load completes,
+    /// neither a lookup nor `ecl test` loads the file again.
     loaded: std.atomic.Value(bool) = .init(false),
     id: FileId = @fromBackingInt(0),
 
@@ -42,7 +54,8 @@ const File = struct {
     }
 };
 
-/// One file the search found: what it may register, and where it is.
+/// One file that the search found: the modules it may register, and its
+/// path.
 pub const Source = opaque {
     fn file(self: *const Source) *File {
         return @ptrCast(@alignCast(@constCast(self)));
@@ -59,8 +72,9 @@ pub const Source = opaque {
     pub fn loaded(self: *const Source) bool {
         return self.file().loaded.load(.acquire);
     }
-    /// Whether the file declares `name`. Exports are capped, so this takes
-    /// at most 17 comparisons.
+    /// Whether the file declares `name`. The number of declarations is at
+    /// most `max_exports`, so this binary search makes at most 17
+    /// comparisons.
     pub fn exports(self: *const Source, name: intern.ModuleName) bool {
         const names = self.file().exports;
         var low: usize = 0;
@@ -74,19 +88,19 @@ pub const Source = opaque {
     }
 };
 
-/// What a name finds: no file, one, or the first two of several that
-/// declare it.
+/// The result of looking up a module name: no file, one file, or the first
+/// two of several files that declare the name.
 pub const Found = union(enum) {
     none,
     file: *const Source,
     duplicate: [2]*const Source,
 };
 
-/// The result of one scan, immutable once published.
+/// The result of one scan. A catalog never changes after it is published.
 pub const Catalog = struct {
     allocator: std.mem.Allocator,
     files: []File,
-    /// Why the scan stopped, when it passed a bound.
+    /// The reason the scan stopped, if it exceeded a bound.
     failure: ?[]u8 = null,
 
     fn deinit(self: *Catalog) void {
@@ -100,7 +114,9 @@ pub const Catalog = struct {
         return @ptrCast(&self.files[@backingInt(id)]);
     }
 
-    /// The files declaring `name`. Bounded by the export cap.
+    /// Returns the files that declare `name`. The work is bounded because
+    /// the number of files is at most `max_files` and each file's exports
+    /// are capped by `max_exports`.
     pub fn find(self: *const Catalog, name: intern.ModuleName) Found {
         var first: ?*const Source = null;
         for (self.files) |*item| {
@@ -112,15 +128,17 @@ pub const Catalog = struct {
         return if (first) |only| .{ .file = only } else .none;
     }
 
-    /// Records that a file's load completed. Only a loading lease keyed to
-    /// the file mints the authority.
+    /// Records that a file's load completed. `commit` is the authority to do
+    /// so, and only a loading lease for the file can create it.
     pub fn markLoaded(self: *const Catalog, commit: @import("modules.zig").ArtifactCommit) void {
         self.files[@backingInt(commit.artifact())].loaded.store(true, .release);
     }
 
-    /// The project root's own files that declare a module, in path order:
-    /// what `ecl test` loads. Tests are declared only in module bodies, and
-    /// a file that declares no module is a script, which is never run.
+    /// Returns a cursor over the project root's own files that declare a
+    /// module, in path order. Files found through `.ecl/packages` or
+    /// `ECL_PATH` are not included. These are the files that `ecl test` loads.
+    /// Tests are declared only in module bodies. A file that declares no
+    /// module is a script, so `ecl test` never runs it.
     pub fn projectSources(self: *const Catalog) ProjectSourceCursor {
         return .{ .catalog = self };
     }
@@ -139,21 +157,23 @@ pub const ProjectSourceCursor = struct {
     }
 };
 
-/// A Session's search path and the one catalog scanned from it. Fibers
-/// borrow both for the Session's life.
+/// A Session's search path and the one catalog scanned from it. Fibers hold
+/// borrowed pointers to both for the life of the Session.
 pub const Search = struct {
     host: *const heap.HostCleanup,
     io: std.Io,
     entries: [][]u8,
-    /// Whether the first entry is a startup directory outside any project,
-    /// whose own files alone are searched.
+    /// Whether the first entry is a startup directory outside any project.
+    /// If so, the search reads only the files directly inside it.
     flat: bool,
     catalog: std.atomic.Value(?*Catalog) = .init(null),
 
-    /// The project root is `root` when given, and otherwise the nearest
-    /// ancestor of `start` holding `ecl.pkg`. The path is the project root
-    /// and its `.ecl/packages`, or, with no project, `start` alone and flat;
-    /// then each `ECL_PATH` entry.
+    /// Creates the search path. The project root is `root` if it is given,
+    /// and otherwise the nearest ancestor of `start` that contains
+    /// `ecl.pkg`. The search path starts with the project root and its
+    /// `.ecl/packages` directory. If there is no project, it starts with
+    /// `start` alone, searched without recursion. Each `ECL_PATH` entry
+    /// follows.
     pub fn init(host: *const heap.HostCleanup, io: std.Io, start: []const u8, root: ?[]const u8, ecl_path: ?[]const u8) error{OutOfMemory}!*Search {
         const allocator = host.allocator();
         var entries: std.ArrayList([]u8) = .empty;
@@ -178,9 +198,10 @@ pub const Search = struct {
             var parts = std.mem.splitScalar(u8, list, std.fs.path.delimiter);
             while (parts.next()) |part| {
                 if (part.len == 0) continue;
-                // The real path, so a file the project root also reaches has
-                // one spelling; an entry that cannot be resolved is kept as
-                // given, and supplies nothing.
+                // The entry is stored as its real path, so that a file that
+                // the project root also contains has one spelling. An entry
+                // that cannot be resolved is kept as given, and the scan finds
+                // nothing in it.
                 var real: [std.Io.Dir.max_path_bytes]u8 = undefined;
                 const resolved = if (std.Io.Dir.cwd().realPathFile(io, part, &real)) |length| real[0..length] else |_| part;
                 const owned = try allocator.dupe(u8, resolved);
@@ -198,7 +219,8 @@ pub const Search = struct {
         return result;
     }
 
-    /// The nearest ancestor of `start` holding `ecl.pkg`, or null.
+    /// Returns the nearest ancestor of `start` that contains `ecl.pkg`, or
+    /// null if there is none.
     fn projectRoot(allocator: std.mem.Allocator, io: std.Io, start: []const u8) error{OutOfMemory}!?[]u8 {
         var directory = start;
         while (true) {
@@ -222,13 +244,15 @@ pub const Search = struct {
         allocator.destroy(self);
     }
 
-    /// The published catalog, or null before the first scan completes.
+    /// Returns the published catalog, or null before the first scan
+    /// completes.
     pub fn current(self: *const Search) ?*const Catalog {
         return self.catalog.load(.acquire);
     }
 
-    /// Publishes a completed scan unless another completed first, and
-    /// returns the one published. Consumes `built`.
+    /// Publishes a completed scan, unless another scan was published first,
+    /// and returns the published catalog. Takes ownership of `built`, and
+    /// frees it if another catalog was published first.
     pub fn publish(self: *Search, built: *Catalog) *const Catalog {
         if (self.catalog.cmpxchgStrong(null, built, .acq_rel, .acquire)) |winner| {
             built.deinit();
@@ -242,8 +266,9 @@ pub const Search = struct {
     }
 };
 
-/// One scan of the search path. Each advance inspects one directory entry,
-/// reading and parsing at most one bounded file.
+/// One scan of the search path. Each call to `advance` inspects at most one
+/// directory entry, and reads and parses at most one file, whose size is
+/// bounded.
 pub const ScanCursor = struct {
     search: *const Search,
     entry: u32 = 0,
@@ -280,7 +305,8 @@ pub const ScanCursor = struct {
         self.walk = null;
     }
 
-    /// Completes with a catalog its caller owns until it publishes it.
+    /// Advances the scan by one step. Completes with a catalog, which the
+    /// caller owns until it publishes the catalog.
     pub fn advance(self: *ScanCursor) error{OutOfMemory}!poll.Progress(*Catalog) {
         const allocator = self.search.host.allocator();
         const host_io = self.io();
@@ -288,7 +314,8 @@ pub const ScanCursor = struct {
             if (self.entry == self.search.entries.len) return .{ .complete = try self.finish(null) };
             const entry = self.search.entries[self.entry];
             const directory = std.Io.Dir.cwd().openDir(host_io, entry, .{ .iterate = true }) catch {
-                // An entry that is absent or not a directory supplies nothing.
+                // An entry that is absent or is not a directory contributes
+                // no files.
                 self.entry += 1;
                 return .pending;
             };
@@ -302,8 +329,8 @@ pub const ScanCursor = struct {
         const walk = &self.walk.?;
         const found = walk.walker.next(host_io) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // An unreadable directory supplies nothing; the walker has
-            // already left it.
+            // A directory that cannot be read contributes no files. The
+            // walker has already left it.
             else => return .pending,
         } orelse {
             self.closeWalk();
@@ -330,7 +357,7 @@ pub const ScanCursor = struct {
         if (!std.mem.endsWith(u8, name, ".ecl")) return .pending;
         const text = walk.directory.readFileAlloc(host_io, name, allocator, .limited(max_file_bytes)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // A file too large or unable to be read declares nothing.
+            // A file that is too large or cannot be read declares nothing.
             error.StreamTooLong => return self.add(name, &.{}),
             else => return self.add(name, &.{}),
         };
@@ -341,8 +368,8 @@ pub const ScanCursor = struct {
         var diag: reader.Diag = .{};
         var forms = switch (reader.read(self.search.host, name, text, &diag) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // A file that does not parse declares nothing; loading it
-            // reports why.
+            // A file that does not parse declares nothing. Loading the file
+            // reports the parse error.
             else => return self.add(name, &.{}),
         }) {
             .complete => |complete| complete,
@@ -370,8 +397,9 @@ pub const ScanCursor = struct {
             return .{ .complete = try self.failFmt("module search found more than 65536 module declarations at `{s}`", .{relative}) };
         const path = try std.fs.path.join(allocator, &.{ self.search.entries[self.entry], relative });
         errdefer allocator.free(path);
-        // A file two entries reach, as when an entry lies beneath the project
-        // root, is one file.
+        // Two search-path entries can contain the same file, for example
+        // when an entry lies beneath the project root. The file is recorded
+        // only once.
         for (self.files.items) |prior| if (std.mem.eql(u8, prior.path, path)) {
             allocator.free(path);
             self.export_count -= names.len;
@@ -393,8 +421,9 @@ pub const ScanCursor = struct {
         return self.finish(text);
     }
 
-    /// Takes the files found, ordered by entry and then path, which fixes
-    /// which two files a duplicate reports. Consumes `failure`.
+    /// Returns a catalog of the files found, sorted by entry and then by
+    /// path. This order determines which two files a duplicate declaration
+    /// reports. Takes ownership of `failure`.
     fn finish(self: *ScanCursor, failure: ?[]u8) error{OutOfMemory}!*Catalog {
         const allocator = self.search.host.allocator();
         errdefer if (failure) |text| allocator.free(text);

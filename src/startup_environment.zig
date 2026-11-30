@@ -1,4 +1,10 @@
-//! Immutable startup environment shared by evaluation and child processes.
+//! The host's environment variables as they were when the Session started.
+//! `getenv` reads only this copy, and the copy never changes, so a program
+//! reads one fixed environment and no primitive races with a change to the
+//! process environment. A child process does not inherit the copy: each
+//! process specification supplies its child's complete environment, so an
+//! entry reaches a child only through a value that the program read with
+//! `getenv`.
 const std = @import("std");
 const poll = @import("poll.zig");
 
@@ -9,8 +15,10 @@ pub const View = struct {
 
     entries: []const Entry = &.{},
 
-    /// Resumable lookup: the environment block is host-sized rather than
-    /// constant, so the scan yields on the ordinary polled budget.
+    /// A resumable lookup of one variable. The host determines the size of
+    /// the environment, so the size is not a constant. Therefore the scan
+    /// charges the work budget for each entry and returns `pending` when the
+    /// budget runs out.
     pub const LookupCursor = struct {
         entries: []const Entry,
         name: []const u8,
@@ -32,8 +40,8 @@ pub const View = struct {
     }
 };
 
-/// One owned copy of the host environment. Names and values live in a single
-/// byte block so teardown is two frees regardless of how large the
+/// An owned copy of the host environment. All names and values are stored in
+/// one byte block, so `deinit` makes two frees, however large the
 /// environment was.
 pub const Snapshot = struct {
     allocator: std.mem.Allocator,

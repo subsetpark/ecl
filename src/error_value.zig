@@ -1,5 +1,6 @@
-//! Resumable materialization of a pending failure into its language error
-//! value: the ordinary error dict and the raised-value form.
+//! The cursors that build a pending failure's language error value in
+//! resumable steps. There are two forms: the ordinary error dict, and the
+//! form for a value that a program raised.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -131,7 +132,8 @@ const OrdinaryErrorCursor = struct {
     resolved: ResolvedTrace,
     location: ?spans.LocatedSpan,
     names: [10]u32 = @splat(0),
-    // Every recorded datum plus the three location fields and `sites`.
+    // Room for every recorded datum, plus the three location fields and
+    // `sites`.
     data_pairs: [10]dict.Pair = @splat(.{ .{ .int = 0 }, .{ .int = 0 } }),
     outer_pairs: [5]dict.Pair = @splat(.{ .{ .int = 0 }, .{ .int = 0 } }),
     state: State = .{ .names = 0 },
@@ -195,8 +197,9 @@ const OrdinaryErrorCursor = struct {
             .builder = builder,
         } };
     }
-    /// Own transitions draw one unit each; the value builders draw on the
-    /// same allowance themselves, so a hand-off is not charged twice.
+    /// Advances the cursor. Each of the cursor's own transitions charges one
+    /// unit. The value builders charge the same work budget themselves, so a
+    /// transfer of work to a builder is not charged twice.
     fn advance(self: *OrdinaryErrorCursor, work: *poll_api.WorkBudget) error{OutOfMemory}!ErrorValueProgress {
         while (true) {
             const delegating = switch (self.state) {
@@ -383,9 +386,10 @@ const OrdinaryErrorCursor = struct {
 };
 
 const RaisedErrorCursor = struct {
-    /// Replacement fields are independently optional because a raised dict
-    /// may already supply any subset of them. Their presence is semantic
-    /// input-dependent state independently of the execution phase.
+    /// The replacement fields that the cursor has built. Each field is
+    /// optional on its own, because a raised dict may already supply any
+    /// subset of them. Whether a field is present depends on the input value,
+    /// not on the cursor's phase.
     const BuiltValues = struct {
         message: ?Value = null,
         trace: ?Value = null,
@@ -489,7 +493,8 @@ const RaisedErrorCursor = struct {
     names: [9]u32 = @splat(0),
     fields: [5]?Value = @splat(null),
     message_bytes: [512]u8 = @splat(0),
-    /// The raised data's own `source`, `line`, `col`, and `sites`.
+    /// The `source`, `line`, `col`, and `sites` fields that the raised data
+    /// already has.
     data_fields: [4]?Value = @splat(null),
     built: BuiltValues = .{},
     state: State = .{ .names = 0 },
@@ -529,8 +534,9 @@ const RaisedErrorCursor = struct {
             self.state = .{ .data_fields = 0 };
         }
     }
-    /// The call sites describe the trace this cursor builds; a raised value
-    /// that brought its own trace keeps whatever data it had.
+    /// Whether the cursor adds `sites` to the data. The call sites describe
+    /// the trace that this cursor builds, so a raised value that brought its
+    /// own trace keeps whatever data it had.
     fn addsSites(self: *const RaisedErrorCursor) bool {
         return self.resolved.sites != null and self.fields[3] == null;
     }
@@ -640,8 +646,9 @@ const RaisedErrorCursor = struct {
             .builder = builder,
         } };
     }
-    /// Own transitions draw one unit each; the value builders draw on the
-    /// same allowance themselves, so a hand-off is not charged twice.
+    /// Advances the cursor. Each of the cursor's own transitions charges one
+    /// unit. The value builders charge the same work budget themselves, so a
+    /// transfer of work to a builder is not charged twice.
     fn advance(self: *RaisedErrorCursor, work: *poll_api.WorkBudget) error{OutOfMemory}!ErrorValueProgress {
         while (true) {
             const delegating = switch (self.state) {
@@ -867,7 +874,7 @@ pub const ErrorValueCursor = union(enum) {
         };
     }
 };
-/// The spellings a failure value needs, already interned. Qualifying a
+/// The spellings that a failure value needs, already interned. Qualifying a
 /// module-local trace word allocates, so it happens in the resumable failure
 /// driver rather than inside the value builder. `sites` is the list of each
 /// trace entry's call site, borrowed from the driver that built it.
@@ -877,9 +884,10 @@ pub const ResolvedTrace = struct {
     sites: ?Value = null,
 };
 
-/// Builds the `sites` list: for each trace entry, a dict with the `source`,
-/// `line`, and `col` of the call that entered it, or an empty dict where no
-/// call site is known. Entries from one source share its name string.
+/// A cursor that builds the `sites` list. For each trace entry, the list
+/// holds a dict with the `source`, `line`, and `col` of the call that
+/// entered it, or an empty dict when no call site is known. Entries from one
+/// source share that source's name string.
 pub const SitesCursor = struct {
     const Progress = poll_api.Progress(Value);
     const State = union(enum) {
@@ -895,13 +903,14 @@ pub const SitesCursor = struct {
 
     allocator: std.mem.Allocator,
     releases: *heap.ReleaseDomain,
-    /// Borrowed from the failure driver for the cursor's lifetime.
+    /// Each entry's located call site, borrowed from the failure driver for
+    /// the cursor's lifetime.
     located: []const ?spans.LocatedSpan,
     names: [3]u32 = @splat(0),
-    /// The entry dicts built so far. Retiring it is one heap root, never a
-    /// walk of the entries, however deep the trace.
+    /// The entry dicts built so far. Retiring them releases one heap root
+    /// and never walks the entries, however deep the trace is.
     items: heap.OwnedValueBuffer = .moved,
-    /// The most recent source name and the string built for it.
+    /// The most recent source name, and the string value built for it.
     source: ?struct { name: []const u8, text: Value } = null,
     pairs: [3]dict.Pair = @splat(.{ .{ .int = 0 }, .{ .int = 0 } }),
     state: State = .{ .names = 0 },
@@ -914,7 +923,8 @@ pub const SitesCursor = struct {
         return .{ .allocator = allocator, .releases = releases, .located = located };
     }
 
-    /// Releases everything built so far, after completion as well.
+    /// Releases everything built so far. This is also called after
+    /// completion.
     pub fn retire(self: *SitesCursor) void {
         const releases = self.releases;
         switch (self.state) {
@@ -941,14 +951,15 @@ pub const SitesCursor = struct {
             self.pairs[2] = .{ .{ .symbol = .{ .name = self.names[2] } }, .{ .int = at.span.col } };
             count = 3;
         }
-        // Build first: a failing `try` inside the state literal would leave the
-        // tag set over an undefined builder for `retire` to free.
+        // The builder is created first, because a failing `try` inside the state
+        // literal would leave the tag set over an undefined builder, which
+        // `retire` would then free.
         const builder = try dict.Materializer.init(self.allocator, self.pairs[0..count], false);
         self.state = .{ .entry_build = .{ .index = index, .builder = builder } };
     }
 
-    /// Own transitions draw one unit each; the value builders draw on the
-    /// same allowance themselves.
+    /// Advances the cursor. Each of the cursor's own transitions charges one
+    /// unit, and the value builders charge the same work budget themselves.
     pub fn advance(self: *SitesCursor, work: *poll_api.WorkBudget) error{OutOfMemory}!Progress {
         while (true) {
             const delegating = switch (self.state) {
@@ -1005,7 +1016,7 @@ pub const SitesCursor = struct {
                 .complete => |text| result: {
                     const index = source.index;
                     source.builder.deinit();
-                    // The builder is gone: leave no state that retires it.
+                    // The builder has been consumed, so no remaining state may retire it.
                     self.state = .{ .entry = index };
                     const name = self.located[index].?.source_name;
                     if (self.source) |previous| self.releases.releaseValue(previous.text);

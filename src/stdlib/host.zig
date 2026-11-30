@@ -12,7 +12,7 @@ pub const doc =
 ;
 
 pub const words = [_]env.BuiltinWord{
-    .{ .name = "cwd", .effect = "-- path", .doc = "Return the absolute startup directory captured by the Session host.", .primitive = cwd },
+    .{ .name = "cwd", .effect = "-- path", .doc = "Return the absolute startup directory, which the host recorded when the session started.", .primitive = cwd },
     .{ .name = "executable", .effect = "-- path", .doc = "Return the absolute path to the currently executing ecl binary.", .primitive = executable },
 };
 

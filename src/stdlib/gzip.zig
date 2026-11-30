@@ -1,4 +1,4 @@
-//! Hostile-input-safe gzip decompression over ECL byte lists.
+//! Gzip decompression of ECL byte lists, safe against hostile input.
 const std = @import("std");
 const heap = @import("../heap.zig");
 const env = @import("../env.zig");
@@ -12,21 +12,21 @@ const max_output_bytes: usize = 1_073_741_824;
 
 /// The module's documentation, which `module-doc` reflects.
 pub const doc =
-    \\Hostile-input-safe gzip decompression. Binary payloads are ordinary lists of integers in
-    \\`0...255`.
+    \\Gzip decompression that is safe against hostile input. Binary payloads are ordinary lists of
+    \\integers in `0...255`.
 ;
 
 pub const words = [_]env.BuiltinWord{
     .{
         .name = "decompress",
         .effect = "bytes -- bytes",
-        .doc = "Decompress one gzip member and return its payload. The payload is limited to 1,073,741,824 bytes. Malformed gzip data, trailing input, a size or checksum that disagrees with the footer, an over-limit payload, and invalid byte items are `` `domain ``; a non-list input is `` `type ``.",
+        .doc = "Decompress one gzip member and return its payload. The payload is limited to 1,073,741,824 bytes. Malformed gzip data, trailing input, a size or checksum that disagrees with the footer, a payload over the limit, or an element that is not an integer in `0...255` raises `` `domain ``; an input that is not a list raises `` `type ``.",
         .primitive = decompress,
     },
     .{
         .name = "decompress-within",
         .effect = "bytes maximum -- bytes",
-        .doc = "Like `decompress`, with the payload limited to `maximum` bytes (itself at most 1,073,741,824) instead. The footer's declared size is checked against `maximum` before any output is allocated, so a small archive cannot cost more than `maximum`. A negative or over-limit `maximum` is `` `domain ``; a non-int `maximum` is `` `type ``.",
+        .doc = "Decompress like `decompress`, but limit the payload to `maximum` bytes, which may be at most 1,073,741,824. The size that the footer declares is checked against `maximum` before any output is allocated, so a small archive cannot use more than `maximum` bytes. A `maximum` that is negative or over 1,073,741,824 raises `` `domain ``; a `maximum` that is not an integer raises `` `type ``.",
         .primitive = decompressWithin,
     },
 };
@@ -90,8 +90,10 @@ const Decoder = struct {
     }
 };
 
-/// Encodes the input, sizes the output from the footer, inflates and checks
-/// it, then copies it into a byte list; every phase spends the work budget.
+/// The driver for `decompress`. First, it encodes the input as bytes. Next, it
+/// sizes the output from the footer, and then it inflates and checks the
+/// output. Finally, it copies the output into a byte list. Every phase charges
+/// the work budget.
 const DecompressDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
 

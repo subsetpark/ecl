@@ -260,7 +260,7 @@ test "measured: above and below restore what the quotation consumed" {
         .{ .name = "rotating beneath the region is bounded work", .source = "20000 (1) times (10000 (pop) times 5) below 20001 pack dup len swap last", .expected = "20001 5" },
         .{ .name = "sweeping returned originals is bounded work", .source = "20000 (1) times ((10000 (pop) times 0) (pop) while 7) below 20001 pack dup len swap last", .expected = "20001 7" },
         .{ .name = "a guard's restore is bounded work", .source = "20000 (1) times (10000 (pop) times 0) (pop) while 20000 pack len 20000 (1) times [(10000 (pop) times 0) (pop) (pop)] cond 19999 pack len", .expected = "20000 19999" },
-        .{ .name = "originals and results outgrow their inline slots", .source = "1 2 3 4 5 6 [(+ + + + +) (1 2 3 4 5 6)] cleave 1 2 3 4 5 6 (+ + + + +) above", .expected = "21 1 2 3 4 5 6 21 1 2 3 4 5 6" },
+        .{ .name = "originals and results outgrow their inline positions", .source = "1 2 3 4 5 6 [(+ + + + +) (1 2 3 4 5 6)] cleave 1 2 3 4 5 6 (+ + + + +) above", .expected = "21 1 2 3 4 5 6 21 1 2 3 4 5 6" },
         .{ .name = "a cleave resumes after a suspended restore", .source = "70000 (1) times [(70000 (pop) times) (7)] cleave", .expected = "7" },
         .{ .name = "a cleave resumes after a suspended drop and push", .source = "70000 (1) times [(70000 (pop) times 8)] cleave", .expected = "8" },
         .{ .name = "a cleave's collect and drop are bounded work", .source = "20000 (1) times [(10000 (pop) times 7) ()] cleave 10001 pack dup len swap last", .expected = "10001 7" },
@@ -274,10 +274,10 @@ test "measured: above and below restore what the quotation consumed" {
     });
 }
 
-// A cleave whose quotations have exact stack summaries runs them in place;
-// one with a guard, branches that disagree, or a quotation taken from a
-// local runs over the soft floor. Both must leave the same stack, so the
-// cases pair or mix them.
+// A cleave whose quotations have exact stack summaries runs them in place. A
+// cleave with a guard, with branches that disagree, or with a quotation taken
+// from a local runs over the soft floor. Both ways must leave the same stack,
+// so the cases pair them or mix them.
 test "cleave: summarized and measured quotations agree" {
     try support.expectStacks(&.{
         .{ .name = "builtins against locals", .source = "1 2 (+) (-) bi 1 2 (|a b| a b +) (|a b| a b -) bi", .expected = "3 -1 3 -1" },
@@ -295,7 +295,7 @@ test "cleave: summarized and measured quotations agree" {
         .{ .name = "a list of eight quotations", .source = "1 2 3 4 5 6 7 8 9 (+) (-) (*) (pop) (dup) (swap) (over) (nip) 8 pack cleave", .expected = "1 2 3 4 5 6 7 17 -1 72 9 9 9 8 8 9 8 9" },
         .{ .name = "a list of nine quotations", .source = "1 2 (+) (-) (*) (pop) (dup) (swap) (over) (nip) (id) 9 pack cleave", .expected = "3 -1 2 2 2 2 1 1 2 1 2 2" },
         .{ .name = "a redefined word is read as redefined", .source = "(x y -- z) (pop pop 9) `over def 1 2 (over) (+) bi", .expected = "9 3" },
-        .{ .name = "a quotation that consumes more than one inline slot", .source = "1 2 3 4 5 6 (+ + + + +) (id) bi", .expected = "21 6" },
+        .{ .name = "a quotation that consumes more than one inline position", .source = "1 2 3 4 5 6 (+ + + + +) (id) bi", .expected = "21 6" },
         .{ .name = "a guard inside a quotation", .source = "1 2 ((0 >) (1 -) while) (id) bi", .expected = "1 0 2" },
         .{ .name = "a session word, with and without a declared effect", .source = "(1 +) `inc def (x -- y) (2 +) `inc2 def 5 (inc) (inc2 inc) bi", .expected = "6 8" },
         .{ .name = "a session word through another", .source = "(+) `add def (add add) `add3 def 1 2 3 (add3) (add) bi", .expected = "6 5" },
@@ -339,7 +339,7 @@ test "spread: each quotation takes its own inputs, last to first" {
         .{ .name = "several results each", .source = "1 2 3 4 [(swap) (swap)] spread 1 2 3 4 [([(0 <) (swap) (swap)] cond) (swap)] spread", .expected = "2 1 4 3 2 1 4 3" },
         .{ .name = "empty quotations and an empty list", .source = "1 2 [() ()] spread 3 [] spread", .expected = "1 2 3" },
         .{ .name = "locals", .source = "1 2 3 [(|a b| a b +) (|c| c c)] spread", .expected = "3 3 3" },
-        .{ .name = "more quotations than have counted slots", .source = "1 2 3 4 5 6 7 8 9 [(1 +) (1 +) (1 +) (1 +) (1 +) (1 +) (1 +) (1 +) (1 +)] spread", .expected = "2 3 4 5 6 7 8 9 10" },
+        .{ .name = "more quotations than have counted positions", .source = "1 2 3 4 5 6 7 8 9 [(1 +) (1 +) (1 +) (1 +) (1 +) (1 +) (1 +) (1 +) (1 +)] spread", .expected = "2 3 4 5 6 7 8 9 10" },
         .{
             .name = "inside a measured word",
             .source = "5 6 ([(1 +) (2 +)] spread) below 5 6 ([(1 +) (2 +)] spread) above " ++
@@ -423,9 +423,9 @@ const deep_plan_source = source: {
 
 test "combinators: finite iterations reuse what they decided of a phrase and still check each application" {
     // Every word reads its cell each time it is reached. An iteration keeps
-    // only the idiom match of a phrase a word offers, for the publication;
-    // what depends on an application's operands is still decided per
-    // application.
+    // only the idiom match for a phrase that starts at a word, and it keeps
+    // that match only for the current publication. Whatever depends on an
+    // application's operands is still decided for each application.
     try support.expectStacks(&.{
         .{ .name = "source and builtin", .source = "(dup *) `sq def [1 2 3 4 5] (sq 1 +) each", .expected = "[2 5 10 17 26]" },
         .{ .name = "zip-with fold scan", .source = "[1 2] [3 4] (+ 1 +) zip-with [1 2 3] 0 (+) fold [1 2 3] 0 (+) scan", .expected = "[5 7] 6 [1 3 6]" },
@@ -433,30 +433,31 @@ test "combinators: finite iterations reuse what they decided of a phrase and sti
         // A redefinition between calls reaches the next one.
         .{ .name = "next apply", .source = "(1) `k def [1 2] (pop k) each (2) `k def [1 2] (pop k) each", .expected = "[1 1] [2 2]" },
         .{ .name = "next infra apply", .source = "(1) `k def [1 2] (pop k) infra (2) `k def [1 2] (pop k) infra", .expected = "[1 1] [1 2]" },
-        // A kept match still meets each row's operand classes.
+        // A kept match is still checked against each row's operand classes.
         .{ .name = "kept match across classes", .source = "[[1 2 3] [4.5 5.5] [7]] ((+) fold1) each", .expected = "(6 10.0 7)" },
         // A body longer than one page of plan entries is planned throughout.
         .{ .name = "long body", .source = "[1 2] (1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + ) each", .expected = "[21 22]" },
         .{ .name = "deep body", .source = deep_plan_source, .expected = "[601]" },
-        // A word `execute` dispatches runs at `execute`'s position and takes
-        // none of its plan entry.
+        // A word that `execute` dispatches runs at `execute`'s position, and
+        // it uses none of that position's plan entry.
         .{ .name = "dispatched word", .source = "[1 2 3] (dup (+) first execute) each", .expected = "[2 4 6]" },
-        // A different phrase offered at the same word is matched afresh.
+        // A different phrase that starts at the same word is matched again.
         .{ .name = "fresh phrase", .source = "[[1 2 3] [2 3 4]] [(+) (*)] (fold1) zip-with", .expected = "[6 24]" },
     });
     try support.expectErrors(&.{
-        // A call that fails partway releases what it kept with the call.
+        // A call that fails partway releases what it kept for the call.
         .{ .name = "failure partway", .source = "(dup *) `sq def [1 2 x] (sq 1 +) each", .kind = "type", .word = "*" },
         .{ .name = "for failure partway", .source = "(dup *) `sq def [1 2 x] (sq pop) for", .kind = "type", .word = "*" },
-        // An application whose operands the kept match does not admit declines
-        // to the generic path, which reports its own error.
+        // An application whose operands the kept match does not accept falls
+        // back to the generic path, which reports its own error.
         .{ .name = "kept match declined", .source = "[[1 2 3] [] [4]] ((+) fold1) each", .kind = "domain", .word = "fold1" },
     });
 }
 
 test "combinators: every application keeps its caller's right to define" {
     // Whether a word may define does not depend on which combinator reached
-    // it: each body below defines into the session, and later code sees it.
+    // it: each body below defines into the session, and later code finds the
+    // definition.
     try support.expectStacks(&.{
         .{ .name = "each", .source = "[1 2 3] (dup `k set) each pop k", .expected = "3" },
         .{ .name = "zip-with", .source = "[1] [2] (pop dup `k set) zip-with pop k", .expected = "1" },
@@ -467,15 +468,16 @@ test "combinators: every application keeps its caller's right to define" {
         .{ .name = "stencil", .source = "[1] 1 (dup `k set) stencil pop k", .expected = "[1]" },
         .{ .name = "unfold", .source = "0 (7 `k set pop 0) () unfold k", .expected = "0 () 7" },
         .{ .name = "import", .source = "[1] (`result (ok) import pop) for (1) result.ok", .expected = "{ok [1]}" },
-        // A definition is an environment effect: it survives the failure of
-        // the @attempt that made it, as IO does.
+        // A definition is an effect on the environment, so it survives the
+        // failure of the @attempt that made it, as IO does.
         .{ .name = "attempt success", .source = "(1 `k set) @attempt pop k", .expected = "1" },
         .{ .name = "attempt failure", .source = "(1 `k set missing) @attempt pop k", .expected = "1" },
         // Redefinition inside a body reaches the next element.
         .{ .name = "redefinition reaches the next element", .source = "(1) `f def [1 2 3] (pop f (2) `f def) each", .expected = "[1 2 2]" },
     });
     try support.expectErrors(&.{
-        // A task runs in its spawner's root without owning it.
+        // A task runs in the root of the code that spawned it, but it does
+        // not own that root, so it cannot define there.
         .{ .name = "task", .source = "(1 `k set) @spawn task.await `err at raise", .kind = "domain", .word = "def" },
         .{ .name = "task import", .source = "(`result (ok) import) @spawn task.await `err at raise", .kind = "domain", .word = "import" },
         .{ .name = "task inside each", .source = "[1] (pop (1 `k set) @spawn task.await `err at raise) each", .kind = "domain", .word = "def" },
@@ -768,11 +770,11 @@ test "linrec: depth is a count under one frame and cancellation reaches guard re
 }
 
 test "nested in-place applications finish in one unwind" {
-    // An inner application completing inside an outer one resumes the outer
-    // continuation in the same unwind; each finished continuation spends
-    // dispatch fuel, so the unwind is bounded like a run of forms. `dip`
-    // recognition made the shape ordinary, since `bi` and `tri` apply a
-    // quotation beneath one.
+    // When an inner application completes inside an outer one, the outer
+    // continuation resumes in the same unwind. Each finished continuation
+    // spends dispatch fuel, so the unwind is bounded like a run of forms.
+    // Because `dip` is recognized and applied in place, this shape is common:
+    // `bi` and `tri` apply a quotation beneath a `dip`.
     try support.expectStacks(&.{
         .{ .name = "nested times", .source = "1 2 (1 (10 *) times) times", .expected = "100" },
         .{ .name = "nested dip", .source = "1 (2 (3 (4 5 +) dip) dip) dip", .expected = "9 3 2 1" },
@@ -889,9 +891,9 @@ test "combinators: vector reductions reuse only accumulators they own" {
 }
 
 test "combinators: body words resolve as in the caller" {
-    // A body word carries the stamp of the root that read it, so it resolves
-    // exactly as it would in the caller, and a redefinition between
-    // applications reaches the next one.
+    // A body word is linked to the root that read it, so it resolves exactly
+    // as it would in the caller, and a redefinition between applications
+    // reaches the next application.
     try support.expectStacks(&.{
         .{ .name = "plain body", .source = "[1 2 3] (dup *) each", .expected = "[1 4 9]" },
         .{ .name = "nested application", .source = "[1 2 3] ((1 +) apply dup *) each", .expected = "[4 9 16]" },
@@ -1022,10 +1024,10 @@ test "slots: implicit locals bind up to the highest slot their list writes" {
 
 test "locals: the reserved backend words behave and blame as before" {
     // The reader lowers `|a b|` into single-form locals operations named
-    // `_ll`, `_gl`, and `_dl`. The names stay reserved from every publication,
-    // and are not words a program can write: only the lowering produces the
-    // operations. Values, nesting, sharing a body between applications, and
-    // the blamed word on failure are what a program can observe.
+    // `_ll`, `_gl`, and `_dl`. No publication may use these names, and a
+    // program cannot write them as words: only the lowering produces the
+    // operations. A program can see the values, the nesting, the sharing of a
+    // body between applications, and the word blamed on failure.
     try support.expectStacks(&.{
         .{ .name = "read twice", .source = "[1 2 3] (|x| x x *) each", .expected = "[1 4 9]" },
         .{ .name = "two names", .source = "3 4 (|a b| b a -) apply", .expected = "1" },
@@ -1035,8 +1037,9 @@ test "locals: the reserved backend words behave and blame as before" {
         .{ .name = "locals under zip-with", .source = "[1 2] [10 20] (|x y| y x -) zip-with", .expected = "[9 18]" },
         .{ .name = "a list is one value", .source = "[] (|x| x) apply", .expected = "()" },
     });
-    // Every read shares one word name; its index is what it says. Quotations
-    // that read different locals are different values and different keys.
+    // Every read uses one word name, and its index identifies the local.
+    // Quotations that read different locals are different values and
+    // different keys.
     try support.expectStacks(&.{
         .{ .name = "different reads do not match", .source = "(|a b| a) (|a b| b) match?", .expected = "0" },
         .{ .name = "different bind counts do not match", .source = "(|a| a) (|a b| a) match?", .expected = "0" },
@@ -1054,8 +1057,9 @@ test "locals: the reserved backend words behave and blame as before" {
         },
     });
     try support.expectErrors(&.{
-        // A binder opening a word's body is that word's arity check, so the
-        // word fails as a primitive would; any other binder fails as itself.
+        // A binder at the start of a word's body checks that word's arity, so
+        // the word fails as a primitive would. Any other binder fails as
+        // itself.
         .{
             .name = "a definition's binder blames the definition",
             .source = "(|x| x) `f def f",
@@ -1206,9 +1210,9 @@ test "idioms: automatic hits and forced generic preserves behavior" {
     try expectStack(&executable_form, "[1 2 3] (dup *) each", "[1 4 9]");
 }
 
-// A rebound word is reached through a quotation, which resolves where its
-// invoker runs, so the rebinding really is what executes and a recognizer that
-// assumed the core builtin would be wrong.
+// A redefined word is reached through a quotation, whose words resolve in the
+// root where they were written. Therefore the redefinition is what executes,
+// and a recognizer that assumed the core builtin would be wrong.
 test "idioms: a foreign stamp keeps recognition off" {
     var runtime_heap: test_heap.SessionHeap = .init;
     defer test_heap.retire(&runtime_heap);
@@ -1217,19 +1221,21 @@ test "idioms: a foreign stamp keeps recognition off" {
     var runtime = try session.Session.init(runtime_heap.allocator(), &.{}, runtime_inputs10.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
 
-    // A module shadows `+` and hands out a quotation over it. Applied under
-    // `fold` from the session, the quotation's words are stamped with the
-    // module's image, which is on no chain the recognizer is about to resolve
-    // in -- so recognition must stand down and let dispatch honor the stamp.
-    // Recognizing it substituted the core builtin and returned 6.
+    // A module shadows `+` and returns a quotation that uses it. The session
+    // applies the quotation under `fold`, but the quotation's words are linked
+    // to the module's root, which is not the root that the recognizer checks.
+    // Therefore recognition must not fuse the phrase, and dispatch must follow
+    // the link. Recognizing the phrase would substitute the core builtin and
+    // return 6.
     try expectStack(
         &runtime,
         "((pop pop 42) `+ def ((+)) `q def) `m @defm [1 2 3] 0 m.q fold",
         "42",
     );
 
-    // The mirror: a quotation written where it is applied still recognizes, so
-    // the gate is not simply switching recognition off for module code.
+    // The converse case: a quotation written where it is applied is still
+    // recognized, so the check does not simply switch recognition off for
+    // module code.
     var native_heap: test_heap.SessionHeap = .init;
     defer test_heap.retire(&native_heap);
     var runtime_inputs11 = try runtime_fixture.Fixture.init();
@@ -1238,8 +1244,8 @@ test "idioms: a foreign stamp keeps recognition off" {
     defer native.deinit();
     try expectStack(&native, "[1 2 3] 0 (+) fold", "6");
 
-    // And a quotation stamped in one module applied inside another resolves in
-    // the chain it was written in independently of the surrounding shadow.
+    // A quotation linked to one module and applied inside another resolves in
+    // the root it was written in, whatever the surrounding module shadows.
     var across_heap: test_heap.SessionHeap = .init;
     defer test_heap.retire(&across_heap);
     var runtime_inputs12 = try runtime_fixture.Fixture.init();
@@ -1304,9 +1310,9 @@ test "idioms: an offered phrase answered from what the fiber remembers sees a re
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(runtime_heap.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // One `(+)`, offered three times in one submission: the later checks are
-    // answered from memory. Redefining `+` must still reach the next application, while
-    // the builtin `sum` keeps its own addition.
+    // One `(+)` is passed to `fold1` three times in one submission, so the
+    // later checks reuse the remembered match. Redefining `+` must still reach
+    // the next application, while the builtin `sum` keeps its own addition.
     try expectStack(
         &runtime,
         "((+) fold1) `f def [1 2] f [3 4] f [5 6] f [1 2 3] sum " ++
@@ -1316,9 +1322,9 @@ test "idioms: an offered phrase answered from what the fiber remembers sees a re
 }
 
 test "idioms: a phrase matched earlier in an iteration sees a redefinition" {
-    // The inner `(+)` is offered at one position once per outer element, so
-    // the later offers are answered from what the iteration remembers.
-    // Redefining `+` after the first must still reach the second and third.
+    // The inner `(+)` reaches one position once per outer element, so the
+    // later checks reuse the match that the iteration remembers. Redefining
+    // `+` after the first element must still reach the second and third.
     try expectFreshStack("[1 2 3] (pop [1 2 3] 0 (+) fold (-) `+ def) each", "[6 -6 -6]");
 }
 
@@ -1332,9 +1338,10 @@ fn expectFreshStack(source: []const u8, expected: []const u8) !void {
     try expectStack(&runtime, source, expected);
 }
 
-// A task inherits no historical view: each word of its body resolves when it
-// is reached, against the definitions current then, so a redefinition the
-// parent makes after the spawn reaches the task.
+// A task does not keep the definitions that existed when it was spawned. Each
+// word of its body resolves when it is reached, against the definitions that
+// are current then. Therefore a redefinition that the parent makes after the
+// spawn reaches the task.
 test "bindings: a running task sees definitions made after its spawn" {
     // The task resolves `f` when it reaches it, after the root redefined it.
     try expectFreshStack("(1) `f def (20 clock.sleep f) `body def (body) @spawn (2) `f def task.await", "{ok [2]}");
@@ -1350,15 +1357,17 @@ test "bindings: a running task sees definitions made after its spawn" {
 
 test "bindings: a task spawned after a definition observes it" {
     try expectFreshStack("(1) `f def (2) `f def (f) @spawn task.await", "{ok [2]}");
-    // The defining unit itself sees its definitions as it makes them.
+    // The defining unit itself reaches its definitions as soon as it makes
+    // them.
     try expectFreshStack("(1) `f def f (2) `f def f", "1 2");
 }
 
 test "task.cancel-self requests cancellation of the current task" {
-    // Outside a task there is nothing to cancel, including in an `@attempt`
-    // of the root unit, which shares its scope.
+    // Outside a task there is nothing to cancel. This includes an `@attempt`
+    // in the root unit, which shares the root unit's task scope.
     try expectFreshStack("(task.cancel-self) @attempt `err at `kind at", "domain");
-    // A request: the task runs on to its next safe point, where it observes it.
+    // The word only requests cancellation: the task runs on to its next safe
+    // point, where it finds the request.
     try expectFreshStack("(task.cancel-self 0 100000 (1 +) times) @spawn task.await `err at `kind at", "cancelled");
 }
 
@@ -1370,9 +1379,10 @@ test "bindings: a redefinition reaches the next use of a word its unit has run" 
 }
 
 test "bindings: a word the implementation built for itself runs core's binding each time" {
-    // An error's `word` is a symbol the implementation built, so it means
-    // core's word whatever the session defines, the first time it runs and
-    // after; a symbol the session wrote means the session's.
+    // An error's `word` is a symbol that the implementation built, so it
+    // refers to core's word whatever the session defines, both the first time
+    // it runs and afterwards. A symbol that the session wrote refers to the
+    // session's word.
     try expectFreshStack(
         "(id) @attempt `err at `word at (pop 42) `id def 5 swap dup (execute) dip execute 5 `id execute",
         "5 42",
@@ -1381,8 +1391,8 @@ test "bindings: a word the implementation built for itself runs core's binding e
 
 test "while restores a checkpoint deeper than one turn's budget" {
     // 100,000 operands exceed a turn's 65,536 units, so capture and restore
-    // suspend under a driver; a condition that consumes the stack still
-    // leaves it as it found it.
+    // suspend under a work driver. A condition that consumes the stack still
+    // leaves the stack as it found it.
     try expectFreshStack(
         "(100000 (7) times 0 (dup 3 < swap pop) (1 +) while stack len) @spawn task.await `ok at last",
         "100001",

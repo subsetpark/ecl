@@ -1,4 +1,5 @@
-//! Root module of the Zig-only `ecl-native` author SDK.
+//! The root module of `ecl-native`, the SDK that extension authors use to
+//! write native modules in Zig.
 
 const std = @import("std");
 pub const abi = @import("ecl-native-abi");
@@ -46,8 +47,9 @@ pub const CallbackResult = error{ OutOfMemory, InvalidValue }!Outcome;
 pub const InstanceProgress = enum { complete, pending };
 pub const InstanceResult = error{ OutOfMemory, Failed }!InstanceProgress;
 
-/// Instance-owned native storage authority. May be retained in extension state
-/// until its final retirement slice; it exposes no interpreter allocator.
+/// The authority to allocate native storage, which the module instance owns.
+/// An extension may keep it in its state until the final slice of retirement.
+/// It never exposes an interpreter allocator.
 pub const NativeMemory = opaque {
     fn wire(self: *const NativeMemory) *const abi.NativeMemory {
         return @ptrCast(@alignCast(self));
@@ -57,9 +59,10 @@ pub const NativeMemory = opaque {
         const pointer = handle.allocate(handle.context, length) orelse return error.OutOfMemory;
         return pointer[0..length];
     }
-    /// A native-storage allocator for std and native dependencies. It retains
-    /// this authority's accounting and lifetime, supports alignments through 64
-    /// bytes, and never grants access to interpreter values or heap ownership.
+    /// Returns an allocator over native storage, for use with std and with
+    /// native dependencies. Its allocations are counted and freed with this
+    /// authority's, it supports alignments up to 64 bytes, and it never grants
+    /// access to interpreter values or to ownership of heap values.
     pub fn allocator(self: *const NativeMemory) std.mem.Allocator {
         return .{ .ptr = @constCast(self), .vtable = &.{
             .alloc = allocateStorage,
@@ -77,15 +80,16 @@ pub const NativeMemory = opaque {
         const self: *const NativeMemory = @ptrCast(@alignCast(raw));
         self.release(@alignCast(bytes));
     }
-    /// Consumes a slice allocated by this authority, on every return.
+    /// Frees a slice that this authority allocated. Release cannot fail.
     pub fn release(self: *const NativeMemory, bytes: []align(64) u8) void {
         const handle = self.wire();
         handle.release(handle.context, bytes.ptr, bytes.len);
     }
 };
 
-/// Borrowed only during one lifecycle slice. Native storage belongs to the
-/// issuing instance, whose retirement follows every call and resource pin.
+/// The context of one lifecycle slice, valid only during that slice. Native
+/// storage belongs to the issuing instance, and the instance is retired only
+/// after every call and every resource reference to it has ended.
 pub const InstanceContext = opaque {
     const Adapter = struct { table: *const abi.InstanceTable, context: *anyopaque, budget: u32 };
     fn adapter(self: *InstanceContext) *Adapter {
@@ -95,8 +99,10 @@ pub const InstanceContext = opaque {
         const table = self.adapter().table;
         return table.configuration_ptr[0..@intCast(table.configuration_len)];
     }
-    /// Set the immutable byte capacity of one resource endpoint during instance
-    /// initialization. Capacity must fit the issuing instance's host ceiling.
+    /// Sets the byte capacity of one resource endpoint. It may be called only
+    /// during instance initialization, and the capacity cannot change later.
+    /// The capacity must not exceed the maximum that the host set for the
+    /// issuing instance.
     pub fn configureEndpoint(self: *InstanceContext, comptime P: type, comptime name: P.Endpoints.Name, capacity: usize) error{ OutOfMemory, Failed }!void {
         const endpoint = comptime P.Endpoints.get(name);
         comptime if (endpoint.owner != .resource or endpoint.transport != .bytes)
@@ -117,7 +123,7 @@ pub const InstanceContext = opaque {
     pub fn allocate(self: *InstanceContext, length: usize) error{OutOfMemory}![]align(64) u8 {
         return self.memory().allocate(length);
     }
-    /// Consumes storage allocated by this instance; release cannot fail.
+    /// Frees storage that this instance allocated. Release cannot fail.
     pub fn release(self: *InstanceContext, bytes: []align(64) u8) void {
         self.memory().release(bytes);
     }
@@ -126,10 +132,12 @@ pub const InstanceContext = opaque {
     }
 };
 
-/// Lifecycle supplies State, init(), initialize(*State, *InstanceContext),
-/// and retire(*State, *InstanceContext). Every slice must obey consume().
-/// Retirement also runs after failed or cancelled initialization, and returns
-/// true only after all extension-owned storage has been released.
+/// Returns the declaration of a module instance with per-instance state.
+/// `Lifecycle` supplies `State`, `init()`, `initialize(*State,
+/// *InstanceContext)`, and `retire(*State, *InstanceContext)`. Every slice
+/// must stop when `consume()` returns false. Retirement also runs after a
+/// failed or cancelled initialization, and it returns true only after all
+/// extension-owned storage has been released.
 pub fn Instance(comptime Lifecycle: type) type {
     return struct {
         pub const State = Lifecycle.State;
@@ -184,8 +192,9 @@ fn portOperation(comptime P: type, comptime name: P.Operations.Name) type {
     return overload(P.Operations.publicName(name), P.Operations.get(name).doc, .{.{ P, name }});
 }
 
-/// Export one operation selector over distinct declared resource kinds.
-/// Every member is a pair .{Port, operation}; each kind occurs exactly once.
+/// Returns the declaration of one exported operation selector that covers
+/// several declared resource kinds. Every member is a pair `.{Port,
+/// operation}`, and each resource kind occurs exactly once.
 pub fn overload(comptime binding_name: []const u8, comptime document: []const u8, comptime members: anytype) type {
     if (!identifier(binding_name) or document.len == 0) @compileError("ecl-native: operation selector requires a name and documentation");
     if (members.len == 0 or members.len > abi.max_port_definitions) @compileError("ecl-native: operation selector requires 1 to 64 resource kinds");
@@ -327,8 +336,9 @@ pub fn Call(comptime effect_source: []const u8) type {
             return @ptrCast(&self.state().views[index].?);
         }
 
-        /// Observe the nominal kind of a same-instance input resource, including
-        /// a closed resource. This grants neither a state borrow nor admission.
+        /// Whether input `index` is a resource of port type `P` from this
+        /// instance. A closed resource also counts. The check grants neither
+        /// access to the resource's state nor admission.
         pub fn inputIsResource(self: *Self, comptime P: type, comptime index: usize) bool {
             if (index >= EffectSpec.inputs.len) @compileError("ecl-native: input index exceeds the declared effect");
             if (!@hasDecl(P, "ecl_port_marker")) @compileError("ecl-native: resource observation requires a declared Port type");
@@ -343,8 +353,9 @@ pub fn Call(comptime effect_source: []const u8) type {
             return @ptrCast(@alignCast(get(invocation.context, I.identity()) orelse return null));
         }
 
-        /// Copies a bounded run of Unicode scalar values or bytes into caller
-        /// storage. No borrowed host pointer escapes this invocation.
+        /// Copies a bounded run of Unicode scalar values or bytes into the
+        /// caller's storage, so no pointer into host storage outlives this
+        /// call.
         pub fn readUnits(self: *Self, comptime index: usize, start: u64, output: []u32) error{OutOfMemory}!UnitRead {
             if (index >= EffectSpec.inputs.len) @compileError("input index exceeds effect");
             if (output.len > abi.max_bulk_units) return .invalid;
@@ -388,9 +399,10 @@ pub fn Call(comptime effect_source: []const u8) type {
         }
 
         /// Reads one value nested inside a declared aggregate input. The path
-        /// is the whole position, so it lives happily in continuation state
-        /// and a yield between reads costs nothing. The returned view borrows
-        /// per-input storage and is valid until the next read of that input.
+        /// is the whole position, so it can be stored in continuation state,
+        /// and a yield between reads costs nothing. The returned view points
+        /// into storage that belongs to the input, and it is valid until the
+        /// next read of that input.
         pub fn nested(
             self: *Self,
             comptime index: usize,
@@ -433,9 +445,10 @@ pub fn Call(comptime effect_source: []const u8) type {
             return @fromBackingInt(@intCast(output));
         }
 
-        /// Forward a nested input without decoding or rebuilding it. The
-        /// candidate is invocation-local, including when it denotes a port.
-        /// A port view grants no access to its private backend state.
+        /// Forwards a nested input as a candidate, without decoding or
+        /// rebuilding it. The candidate is valid only during this call, even
+        /// when it denotes a port. A view of a port grants no access to the
+        /// port's private backend state.
         pub fn forwardNested(
             self: *Self,
             comptime index: usize,
@@ -506,8 +519,9 @@ pub fn word(
     comptime word_documentation: []const u8,
     comptime callback_fn: anytype,
 ) type {
-    // A module's word declarations share one comptime evaluation budget.
-    // Set it at the factory, before the enclosing module can be evaluated.
+    // All of a module's word declarations share one comptime evaluation
+    // budget, so the quota is set here in the factory, before the enclosing
+    // module is evaluated.
     @setEvalBranchQuota(100_000);
     if (word_documentation.len == 0) @compileError("ecl-native: word documentation must not be empty");
     if (!identifier(word_name)) @compileError("ecl-native: word name must be a nonempty identifier");
@@ -653,10 +667,11 @@ fn writeAdapterFailure(
     }
 }
 
-/// How a module reaches its host. A dynamically loaded extension is found
-/// through the ABI entry symbol, so exactly one may define it per image; a
-/// module linked into a host is handed to the loader as a descriptor and must
-/// not export the symbol at all, which is what lets one image carry several.
+/// How a module reaches its host. The host finds a dynamically loaded
+/// extension through the ABI entry symbol, so each binary may contain at most
+/// one such module. A module linked into the host is given to the loader as a
+/// descriptor, and it must not export the symbol. Because of this, one binary
+/// can contain several statically linked modules.
 pub const Linkage = enum { dynamic, static };
 
 fn portBindingCount(comptime Ports: anytype) usize {
@@ -753,8 +768,9 @@ pub fn module(comptime spec: anytype) type {
             if (Ports.len != 0) result[requirement_count - 1] = .{ .id = @backingInt(abi.CapabilityId.ports) };
             break :requirements result;
         };
-        // The entry point returns this graph after its stack frame is gone;
-        // mutable storage forces image-lifetime data symbols on every target.
+        // The entry point returns this descriptor graph after its stack frame
+        // is gone. Declaring the storage mutable forces it into data symbols
+        // that live as long as the binary, on every target.
         var descriptor_storage = abi.Descriptor{
             .module_name_ptr = ModuleName.ptr,
             .module_name_len = ModuleName.len,
@@ -793,9 +809,9 @@ pub fn module(comptime spec: anytype) type {
         }
 
         comptime {
-            // Only a dynamically loaded extension claims the ABI entry
+            // Only a dynamically loaded extension exports the ABI entry
             // symbol, so several statically linked modules can coexist in one
-            // image without colliding on it.
+            // binary without a symbol collision.
             if (module_linkage == .dynamic)
                 @export(&entryPoint, .{ .name = abi.entry_symbol });
         }
@@ -840,9 +856,9 @@ fn effectCounts(comptime source: []const u8) EffectCounts {
             before = false;
             continue;
         }
-        // A native `complete` requires the exact output tuple, so the row
-        // token — which exists to leave the after row unchecked — has no
-        // meaning here and is rejected rather than silently treated as a slot.
+        // A native `complete` requires the exact output tuple. The row token
+        // `...` exists to leave the stack after `--` unchecked, so it has no
+        // meaning here, and it is rejected rather than treated as a slot name.
         if (std.mem.eql(u8, token, "..."))
             @compileError("ecl-native: effect rows are exact; `...` is not a native slot");
         if (!identifier(token)) @compileError("ecl-native: effect contains a non-identifier slot");

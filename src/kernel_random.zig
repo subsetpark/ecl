@@ -1,25 +1,29 @@
-//! Counter-based pseudorandom kernels and the one entropy capability.
+//! Counter-based pseudorandom kernels, and the one word that reads host
+//! entropy.
 //!
-//! Generator state is plain ECL data — a two-int list `[key counter]` — and
-//! every word here is a pure function of it. Identical states therefore
-//! produce identical results, which is what makes these values rather than
-//! effects: a program is reproducible unless it explicitly mixes in
-//! `rand.entropy`.
+//! A generator state is plain ECL data: a list of two integers,
+//! `[key counter]`. Every word in this file except `rand.entropy` is a pure
+//! function of that state, so identical states produce identical results. This
+//! is why random draws are values rather than effects: a program is
+//! reproducible unless it explicitly uses `rand.entropy`.
 //!
-//! The construction is counter-based rather than iterated: draw `i` comes from
+//! The construction is counter-based rather than iterated. Draw `i` comes from
 //! `SplitMix64.init(key +% ((counter + i) *% gamma))`, so element `i` of a
-//! vector depends only on its own index. Filling is order-independent, a
-//! bounded refill needs no replay, and two tasks can split a stream by using
-//! distinct keys with no coordination.
+//! vector depends only on its own index. As a result, the elements can be
+//! filled in any order, a bounded refill does not need to replay earlier draws,
+//! and two tasks can split a stream without coordination by using distinct
+//! keys.
 //!
-//! **Not cryptographic.** SplitMix64 is a fast mixer with a 64-bit period per
-//! key; `rand.entropy` is the only word that reaches the host CSPRNG.
+//! **This generator is not cryptographic.** SplitMix64 is a fast mixer with a
+//! 64-bit period for each key. `rand.entropy` is the only word that reads the
+//! host's cryptographically secure random number generator.
 //!
-//! The bounding and float conversion below are deliberately *ours* rather than
-//! `std.Random`'s helpers. std's bounded-int routine documents itself as
-//! "Lemire's (with an extra tweak from me)," which is only an implementation
-//! choice. These sequences are a language-level stability promise
-//! pinned by the snapshot corpus.
+//! The bounding and the float conversion below are written in this file rather
+//! than taken from `std.Random`'s helpers. The documentation of std's
+//! bounded-integer routine describes it as "Lemire's (with an extra tweak from
+//! me)", so its exact output is only an implementation choice of std. The
+//! sequences that these words produce are a stability guarantee of the
+//! language, and the snapshot corpus records them.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -32,8 +36,9 @@ const Value = value.Value;
 const Fiber = machine.Fiber;
 const MachineError = machine.MachineError;
 
-/// The golden-ratio odd constant SplitMix64 advances by; reused here as the
-/// per-counter stride so consecutive counters land in unrelated sub-streams.
+/// The odd constant, derived from the golden ratio, by which SplitMix64
+/// advances its state. This file also uses it as the stride between counters,
+/// so that consecutive counters start unrelated sub-streams.
 const gamma: u64 = 0x9E3779B97F4A7C15;
 
 pub fn intForModule(fiber: *Fiber) MachineError!void {
@@ -60,8 +65,8 @@ pub fn shuffleForModule(fiber: *Fiber) MachineError!void {
     return randShuffle(fiber);
 }
 
-/// One decoded generator state. The ECL representation stays a plain list;
-/// this is only the host-side view of it.
+/// One decoded generator state. The ECL representation remains a plain list,
+/// and this struct is only the interpreter's view of it.
 const State = struct {
     key: u64,
     counter: u64,
@@ -78,15 +83,16 @@ const State = struct {
         return .{ .key = self.key, .counter = self.counter +% draws };
     }
 
-    /// The sub-stream for one absolute draw index.
+    /// Returns the sub-stream for one absolute draw index.
     fn mixer(self: State, index: u64) std.Random.SplitMix64 {
         return .init(self.key +% ((self.counter +% index) *% gamma));
     }
 };
 
-/// Uniform in `[0, bound)` by rejection, so no residue class is favoured the
-/// way a bare modulo would favour the low ones. Rejections pull further from
-/// the *same* sub-stream, which keeps draw `i` a function of `i` alone.
+/// Returns draw `index`, uniform in `[0, bound)`. The function uses rejection
+/// sampling, so it does not favour the low residues the way a plain modulo
+/// would. A rejected value is replaced by the next value from the *same*
+/// sub-stream, so draw `i` still depends only on `i`.
 fn boundedDraw(state: State, index: u64, bound: u64) u64 {
     var stream = state.mixer(index);
     const threshold = (0 -% bound) % bound;
@@ -95,7 +101,8 @@ fn boundedDraw(state: State, index: u64, bound: u64) u64 {
     return drawn % bound;
 }
 
-/// 53 significant bits, the most a f64 represents exactly, scaled into [0,1).
+/// Returns draw `index` as a uniform float in [0, 1). The float has 53
+/// significant bits, which is the most that an f64 represents exactly.
 fn floatDraw(state: State, index: u64) f64 {
     var stream = state.mixer(index);
     return @as(f64, @floatFromInt(stream.next() >> 11)) * 0x1.0p-53;
@@ -119,8 +126,10 @@ fn popState(fiber: *Fiber) MachineError!State {
         fiber.typeError("a generator state of two integers");
 }
 
-/// The two rejections read differently: a non-integer never could have been a
-/// count, while an integer below the minimum is a count that is out of range.
+/// Pops a count, which must be an integer no less than `minimum`. The two
+/// failures differ. A non-integer raises a type error, because it could never
+/// have been a count. An integer below `minimum` raises a domain error, because
+/// it is a count that is out of range.
 fn popCount(fiber: *Fiber, minimum: i64, what: []const u8) MachineError!u64 {
     var item = try fiber.popValue();
     defer item.deinit();
@@ -153,26 +162,27 @@ fn randInts(fiber: *Fiber) MachineError!void {
     const bound = try popCount(fiber, 1, "a positive bound");
     const count = try popCount(fiber, 0, "a nonnegative draw count");
     const state = try popState(fiber);
-    // The advanced state is pushed before the vector so the driver's single
-    // output lands on top, matching ( state n m -- state' list ).
+    // The advanced state is pushed before the vector, so that the kernel's
+    // result lands on top as the effect ( state n m -- state' list ) requires.
     try fiber.pushOwned(try stateValue(fiber, state.advanced(count)));
-    // A zero-length draw has no element to type, and the representation of an
-    // empty result is the value layer's existing choice: it stays the generic
-    // empty list this word has always produced.
+    // A zero-length draw has no element whose type could choose a
+    // representation, so the empty result is the value layer's generic empty
+    // list.
     if (count == 0) {
         return fiber.pushOwned(try list.fromValues(fiber.allocator, &.{}));
     }
-    // Every element of a draw vector is an int: the output representation is
-    // known before the first draw, so the fill writes the typed buffer directly
-    // and nothing is profiled afterwards.
+    // Every element of a draw vector is an integer, so the output
+    // representation is known before the first draw. The fill therefore writes
+    // the typed buffer directly, and nothing scans the elements afterwards to
+    // choose a representation.
     try support.Kernel(DrawKernel).run(fiber, .{}, .{ .state = state, .bound = bound }, @intCast(count));
 }
 
-/// Fills an exact-size typed draw vector under the ordinary kernel budget.
-/// Because element `i` comes from counter `+ i`, a resumed fill needs no replay
-/// of what earlier ranges produced, and because every element is an int the
-/// fill writes `leaf_i64` storage directly rather than boxing a cell per draw
-/// and profiling the result afterwards.
+/// A kernel that fills a typed draw vector of exact size under the ordinary
+/// kernel budget. Element `i` comes from counter `+ i`, so a resumed fill does
+/// not need to replay the earlier ranges. Every element is an integer, so the
+/// fill writes `leaf_i64` storage directly instead of boxing each draw and
+/// choosing the representation afterwards.
 const DrawKernel = struct {
     pub const arity = 0;
     pub const Params = struct { state: State, bound: u64 };
@@ -180,28 +190,29 @@ const DrawKernel = struct {
     pub const result: ?support.ResultShape = .{ .kind = .leaf_i64, .overwritable = &.{} };
 
     pub fn chunk(params: Params, _: [0]Value, output: *Output, range: flat.Chunk, _: *Fiber) MachineError!void {
-        for (output.range(range.start, range.len()), range.start..) |*slot, index|
-            slot.* = @bitCast(boundedDraw(params.state, index, params.bound));
+        for (output.range(range.start, range.len()), range.start..) |*target, index|
+            target.* = @bitCast(boundedDraw(params.state, index, params.bound));
     }
 
     pub const finish = Output.finish;
 };
 
-/// The displaced indices of a partial Fisher-Yates over a virtual range: an
-/// open-addressed table sized once from the number of positions dealt, so a
-/// deal never allocates in proportion to its pool and never rehashes.
+/// The displaced indices of a partial Fisher-Yates shuffle over a virtual
+/// range. The table uses open addressing, and it is sized once from the number
+/// of positions dealt. As a result, a deal never allocates memory in proportion
+/// to its pool, and the table never rehashes.
 const Displacements = struct {
     allocator: std.mem.Allocator,
-    /// `std.math.maxInt(u64)` marks an empty bucket; a virtual index can
-    /// never be that large, since a pool fits in `i64`.
+    /// `std.math.maxInt(u64)` marks an empty bucket. A virtual index can
+    /// never be that large, because a pool size fits in `i64`.
     keys: []u64,
     values: []u64,
 
     const empty_key = std.math.maxInt(u64);
 
     fn init(allocator: std.mem.Allocator, count: usize) error{OutOfMemory}!Displacements {
-        // Each dealt position displaces at most one index, and a quarter-full
-        // table keeps probes short.
+        // Each dealt position displaces at most one index, and a table that is
+        // at most a quarter full keeps probe sequences short.
         const wanted = std.math.mul(usize, count, 4) catch return error.OutOfMemory;
         const capacity = std.math.ceilPowerOfTwo(usize, @max(wanted, 8)) catch return error.OutOfMemory;
         const keys = try allocator.alloc(u64, capacity);
@@ -211,7 +222,7 @@ const Displacements = struct {
         return .{ .allocator = allocator, .keys = keys, .values = values };
     }
 
-    fn slot(self: *const Displacements, key: u64) usize {
+    fn bucket(self: *const Displacements, key: u64) usize {
         var position: usize = @intCast(std.hash.Wyhash.hash(0, std.mem.asBytes(&key)) & (self.keys.len - 1));
         while (self.keys[position] != empty_key and self.keys[position] != key)
             position = (position + 1) & (self.keys.len - 1);
@@ -219,12 +230,12 @@ const Displacements = struct {
     }
 
     fn lookup(self: *const Displacements, index: u64) u64 {
-        const position = self.slot(index);
+        const position = self.bucket(index);
         return if (self.keys[position] == empty_key) index else self.values[position];
     }
 
     fn record(self: *Displacements, index: u64, displaced: u64) void {
-        const position = self.slot(index);
+        const position = self.bucket(index);
         self.keys[position] = index;
         self.values[position] = displaced;
     }
@@ -235,11 +246,12 @@ const Displacements = struct {
     }
 };
 
-/// A partial Fisher-Yates over the virtual range `0..pool`, one position per
-/// step: position `i` swaps with `i + draw(i)`, and only displaced indices are
-/// recorded, so work and memory follow the number of positions dealt, never
-/// the pool. Draw `i` comes from counter `+ i`, like every other kernel here,
-/// so the state advances by the count.
+/// A partial Fisher-Yates shuffle over the virtual range `0..pool`, one
+/// position per step. Position `i` swaps with position `i + draw(i)`. The
+/// dealer records only the displaced indices, so its work and memory grow with
+/// the number of positions dealt and not with the pool size. As in every other
+/// kernel in this file, draw `i` comes from counter `+ i`, so the state
+/// advances by the count.
 const Dealer = struct {
     displaced: Displacements,
 
@@ -247,15 +259,15 @@ const Dealer = struct {
         return .{ .displaced = try Displacements.init(allocator, count) };
     }
 
-    /// Deals positions `range.start..range.end` into `out`; the ranges
-    /// arrive in order.
+    /// Deals positions `range.start..range.end` into `out`. The caller passes
+    /// the ranges in increasing order.
     fn deal(self: *Dealer, state: State, pool: u64, range: flat.Chunk, out: []i64) void {
-        for (out, range.start..) |*slot, position| {
+        for (out, range.start..) |*target, position| {
             const index: u64 = @intCast(position);
             const chosen = index + boundedDraw(state, index, pool - index);
             const drawn = self.displaced.lookup(chosen);
             if (chosen != index) self.displaced.record(chosen, self.displaced.lookup(index));
-            slot.* = @bitCast(drawn);
+            target.* = @bitCast(drawn);
         }
     }
 
@@ -264,8 +276,8 @@ const Dealer = struct {
     }
 };
 
-/// The dealer as a kernel output: the permutation goes straight into the
-/// typed result.
+/// The output of `DealKernel`: the dealer, and the typed result into which
+/// the dealer writes the permutation directly.
 const DealOutput = struct {
     dealer: Dealer,
     writer: heap.LeafWriter(.leaf_i64),
@@ -276,7 +288,8 @@ const DealOutput = struct {
     }
 };
 
-/// `( state count pool -- state results )`: `count` distinct ints below `pool`.
+/// Implements `( state count pool -- state results )`: draws `count` distinct
+/// integers below `pool`.
 fn randDeal(fiber: *Fiber) MachineError!void {
     try fiber.require(3);
     const pool = try popCount(fiber, 0, "a nonnegative pool size");
@@ -290,8 +303,8 @@ fn randDeal(fiber: *Fiber) MachineError!void {
     try support.Kernel(DealKernel).run(fiber, .{}, .{ .state = state, .pool = pool }, @intCast(count));
 }
 
-/// The dealer as a kernel: ranges are charged to the budget in order, and the
-/// displaced-index map lives in the output across them.
+/// The dealer as a kernel. Its ranges are charged to the budget in order, and
+/// the table of displaced indices stays in the output between ranges.
 const DealKernel = struct {
     pub const arity = 0;
     pub const Params = struct { state: State, pool: u64 };
@@ -313,11 +326,12 @@ const DealKernel = struct {
     }
 };
 
-/// `( state values -- state values )`: a uniformly selected permutation of a
-/// list. One kernel in two phases: a full deal over the list's indices, then
-/// a gather of the elements through that permutation, so every element kind
-/// is permuted and a typed leaf keeps its representation. The state advances
-/// by the length.
+/// Implements `( state values -- state values )`: returns a uniformly selected
+/// permutation of a list. One kernel runs in two phases. First, it deals a full
+/// permutation of the list's indices. Second, it gathers the elements through
+/// that permutation. As a result, a list of any element kind can be permuted,
+/// and a typed leaf keeps its representation. The state advances by the
+/// length.
 fn randShuffle(fiber: *Fiber) MachineError!void {
     try fiber.require(2);
     var values = try fiber.popValue();
@@ -344,8 +358,9 @@ const leaf_kinds = [_]value.HeapKind{
     .leaf_char4,
 };
 
-/// `kind` is the source's leaf representation, which the result shares, or
-/// null for a boxed source, whose elements are retained into a new spine.
+/// Returns the shuffle kernel for one source representation. `kind` is the
+/// source's leaf representation, which the result shares, or null for a boxed
+/// source, whose elements are retained into a new list.
 fn ShuffleKernel(comptime kind: ?value.HeapKind) type {
     return struct {
         pub const arity = 1;
@@ -389,8 +404,8 @@ fn ShuffleKernel(comptime kind: ?value.HeapKind) type {
                     const permutation = output.permutation[range.start..range.end];
                     if (kind) |leaf| {
                         const elements = heap.leafElements(leaf, source.list);
-                        for (output.result.unpublishedRange(range.start, range.len()), permutation) |*slot, position|
-                            slot.* = elements[@intCast(position)];
+                        for (output.result.unpublishedRange(range.start, range.len()), permutation) |*target, position|
+                            target.* = elements[@intCast(position)];
                     } else {
                         for (permutation) |position|
                             output.result.appendBorrowed(list.atUnchecked(source, @intCast(position)));
@@ -399,8 +414,9 @@ fn ShuffleKernel(comptime kind: ?value.HeapKind) type {
             }
         }
 
-        /// The deal is over when its cursor is; the gather then runs over
-        /// the same length.
+        /// Returns the length of the next phase. After the deal phase, the
+        /// gather phase runs over the same length. After the gather phase, the
+        /// function returns null because the result is ready.
         pub fn next(_: *Fiber, output: *Output) MachineError!?usize {
             switch (output.phase) {
                 .deal => {
@@ -419,7 +435,9 @@ fn ShuffleKernel(comptime kind: ?value.HeapKind) type {
     };
 }
 
-/// The one impure word reads the process CSPRNG through runtime I/O.
+/// Pushes a random integer from the process's cryptographically secure random
+/// number generator, which it reads through the runtime's I/O interface. This
+/// is the only impure word in this file.
 fn entropy(fiber: *Fiber) MachineError!void {
     const io = fiber.inherited.runtime().host_io;
     var bytes: [8]u8 = undefined;

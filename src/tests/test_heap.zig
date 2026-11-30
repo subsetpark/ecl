@@ -1,12 +1,12 @@
 //! Allocator policy for tests, and the session heap that implements the
 //! default half of it.
 //!
-//! ## Which allocator, and what it buys you
+//! ## Which allocator, and what it provides
 //!
 //! Five allocators appear in this test tree. They are not interchangeable:
-//! each one is the only thing that makes a particular class of assertion
-//! possible, and choosing the wrong one silently removes coverage rather
-//! than failing.
+//! each one is the only allocator that makes a particular class of assertion
+//! possible. Choosing the wrong one silently removes coverage, rather than
+//! making a test fail.
 //!
 //! | allocator | where | provides | costs |
 //! |---|---|---|---|
@@ -18,18 +18,19 @@
 //! | `page_allocator` | `source_audit` | no bookkeeping; it never frees | nothing to assert |
 //!
 //! No allocator here records allocation sites by default. `Session.init`
-//! replays the embedded prelude — thousands of small allocations — and a
-//! traced allocator captures a stack trace on every one: ~267ms a session
-//! against ~14ms without. Turning off `safety` recovers almost nothing
-//! (~190ms); the traces are the whole cost. One build option,
+//! evaluates the embedded prelude, which makes thousands of small
+//! allocations, and a traced allocator captures a stack trace for every one.
+//! A session then takes about 267ms to start instead of about 14ms. Turning
+//! off `safety` recovers almost nothing (about 190ms), because the traces are
+//! the whole cost. One build option,
 //! `-Dalloc-trace-frames`, sets the frame count for `std.testing.allocator`
 //! (through `test/test_runner.zig`), every `DebugAllocator` in the tree
 //! (through `stack_trace_frames` below), and the Debug CLI. It defaults to 0.
 //!
 //! ## Putting a test in the wrong place produces a false negative
 //!
-//! These suites do not fail when they are the wrong home for an assertion.
-//! They pass, having tested less than you think:
+//! These suites do not fail when an assertion is in the wrong suite. They
+//! pass, having tested less than you think:
 //!
 //! - **An allocation-failure path is only covered by a
 //!   `checkAllAllocationFailures` probe.** Ordinary tests run each
@@ -37,57 +38,60 @@
 //!   their component (`list.zig`, `dict.zig`, `env.zig`, `equal.zig`, and
 //!   the reader, formatter, line-editor, registry, and native-validation
 //!   probes) and construct their subject directly. `oom_test` is the only
-//!   sweep over an initialized Session, so a surface reachable only through
-//!   a live one — a word, a prelude definition, a module, reflection, the
-//!   scheduler — is covered only if a snippet in its *enumerated* probe
-//!   reaches it. This is the easiest false negative in the tree to create:
-//!   you add a feature, you add behavioral tests, they pass, and the
-//!   failure path was never run.
+//!   sweep over an initialized Session. Therefore code that only a live
+//!   Session can reach, such as a word, a prelude definition, a module,
+//!   reflection, or the scheduler, is covered only if a snippet in one of
+//!   its listed probes reaches it. This is the easiest false negative in the
+//!   tree to create: you add a feature, you add behavioral tests, they pass,
+//!   and the failure path was never run.
 //! - **A bounded-memory claim needs a counting allocator.** Only
-//!   `enable_memory_limit` populates `total_requested_bytes`. Asserting
-//!   "retirement stays bounded" anywhere else is unwriteable, and asserting
-//!   it against a fixed number instead of a measured delta passes for the
-//!   wrong reason.
+//!   `enable_memory_limit` populates `total_requested_bytes`. Therefore
+//!   "retirement stays bounded" cannot be asserted with any other allocator.
+//!   An assertion against a fixed number, instead of a measured difference,
+//!   passes for the wrong reason.
 //! - **A leak-attribution need is not a leak-detection need.** Every
 //!   allocator here detects leaks, and none says where one came from until
-//!   asked. When you have a leak to chase, build with
-//!   `-Dalloc-trace-frames=7`: that restores attribution across every suite
-//!   at once, which is what you want, since the leak is never in the suite
-//!   you predicted.
+//!   asked. When you have a leak to find, build with
+//!   `-Dalloc-trace-frames=7`. That option restores attribution across every
+//!   suite at once. This is what you want, because the leak is rarely in the
+//!   suite you expect.
 //!
 //! ## The rule the compiler cannot check
 //!
-//! A session must own every value it will free. A test that builds a heap
-//! value with one allocator and hands it to a session backed by another —
-//! `define`, `pushOwned`, `publishTop`, `publishModule` — frees across
-//! allocators and aborts with "Invalid free" at teardown, from inside
-//! `heap.destroyObject`, far from the line at fault.
+//! A session must own every value it will free. Suppose a test builds a heap
+//! value with one allocator and gives it to a session backed by another, for
+//! example through `define`, `pushOwned`, `publishTop`, or `publishModule`.
+//! The session then frees the value with the wrong allocator, and the test
+//! aborts with "Invalid free" at teardown, from inside `heap.destroyObject`,
+//! far from the line at fault.
 //!
-//! So this heap suits suites that only run source strings through a session
-//! (`kernel_test_support`, `combinator_test`, `machine_test`,
-//! `module_source_test`). Suites that mix host-built values into a session
-//! (definition_test, module_test) stay on `std.testing.allocator`, where
-//! the value and the session already agree. If you move a test here and it
-//! aborts on a free, this allocator rule caused it; the code under test may be sound.
+//! Therefore this heap suits suites that only run source strings through a
+//! session (`kernel_test_support`, `combinator_test`, `machine_test`,
+//! `module_source_test`). Suites that give host-built values to a session
+//! (`definition_test`, `module_test`) use `std.testing.allocator`, so that
+//! the value and the session use the same allocator. If you move a test here
+//! and it aborts on a free, this allocator rule caused the abort, and the
+//! code under test may be correct.
 //!
-//! The rule divides whole *files*, so tests needing both homes must live in two files.
-//! `module_test.zig` was one file until the same-home TCO walk was measured:
-//! twenty thousand activations under a tracing allocator cost 15.4s against
-//! 4.2s untraced, and none of that file's source-only tests read a stack
-//! trace. Splitting `module_source_test.zig` out took the local gate from
-//! 103s to 81s. When a slow test's allocator is not load-bearing, move the
-//! test rather than shrinking the proof.
+//! The rule applies to whole *files*, so tests that need both allocators
+//! must be split into two files. For example, `module_test.zig` and
+//! `module_source_test.zig` are separate files: the tail-call walk within one
+//! module runs twenty thousand activations, which take 15.4s under a tracing
+//! allocator and 4.2s without one, and none of the source-only tests reads a
+//! stack trace. When a slow test does not depend on its allocator, move the
+//! test rather than weakening the proof.
 const std = @import("std");
 
-/// Allocation-site attribution for every test allocator, from
-/// `-Dalloc-trace-frames`. Costs roughly 19x on session bootstrap.
+/// The number of stack frames that every test allocator records for each
+/// allocation, from `-Dalloc-trace-frames`. A nonzero value makes session
+/// bootstrap roughly 19 times slower.
 pub const stack_trace_frames = @import("alloc_options").trace_frames;
 
 pub const SessionHeap = std.heap.DebugAllocator(.{ .stack_trace_frames = stack_trace_frames });
 
-/// Tear down a session heap, failing loudly if the session leaked. Declare
-/// the `defer` for this *before* the session it backs, so the session is
-/// destroyed before its allocator is checked.
+/// Tears down a session heap, and panics if the session leaked. Declare the
+/// `defer` for this *before* the session that the heap backs, so that the
+/// session is destroyed before its allocator is checked.
 pub fn retire(heap: *SessionHeap) void {
     if (heap.deinit() == .leak) std.debug.panic("test session leaked memory", .{});
 }
@@ -98,10 +102,12 @@ pub fn retire(heap: *SessionHeap) void {
 /// This is `std.testing.FailingAllocator` without its stack capture. That
 /// allocator unwinds the stack on every induced failure, and Zig's ELF
 /// unwinder caches each loaded object's address range and `.eh_frame_hdr`
-/// without noticing `dlclose`. When concurrent Sessions load and unload native
-/// modules, a later library mapped over a stale range resolves to unmapped
-/// unwind tables: the capture faults, and the fault handler deadlocks on the
-/// unwinder lock the faulting thread still holds. No sweep reads the trace.
+/// without detecting `dlclose`. When concurrent Sessions load and unload
+/// native modules, a later library can be mapped over a stale range, and the
+/// cached range then resolves to unmapped unwind tables. The capture faults,
+/// and the fault handler deadlocks on the unwinder lock that the faulting
+/// thread still holds. No sweep reads the trace, so this allocator does not
+/// capture it.
 pub const FailingAllocator = struct {
     internal_allocator: std.mem.Allocator,
     fail_index: usize,

@@ -1,9 +1,25 @@
-//! Fixed-storage cursors for resumable, non-relocating traversals.
+//! Cursors with fixed storage for resumable traversals that never relocate
+//! their state, together with the work budget that bounds each step.
+//!
+//! A small cursor returns `Progress(T)`, and a stream returns
+//! `StreamProgress(T)`. A traversal whose pending work grows with its input
+//! keeps that work in a `ChunkStack` or a `ChunkList`, whose chunks never
+//! move, so a cancelled traversal never holds user data in a buffer that is
+//! being reallocated.
+//!
+//! A `WorkBudget` belongs to an owner, and only an owner creates one. The
+//! machine creates one for each turn of a fiber. The scheduler and the port
+//! builder each create one for their own steps. A blocking helper calls
+//! `unbounded` for work that no fiber owns, over an input whose size its
+//! caller bounds. Every other cursor charges the budget that its caller
+//! passes, at the time it does the work, and passes the same budget to the
+//! cursors that it drives. The source audit checks which files create a
+//! budget and which call `unbounded`.
 const std = @import("std");
 const heap = @import("heap.zig");
 
-/// The common result of polling a finite cursor. `void` results carry no
-/// payload, so completion remains an ordinary enum value.
+/// The common result of polling a finite cursor. A `void` result has no
+/// payload, so completion is then an ordinary enum value.
 pub fn Progress(comptime T: type) type {
     return if (T == void)
         enum { pending, complete }
@@ -11,19 +27,21 @@ pub fn Progress(comptime T: type) type {
         union(enum) { pending, complete: T };
 }
 
-/// The common result of polling a stream: completion and production of one
-/// item are distinct states.
+/// The common result of polling a stream. Producing one item and completing
+/// the stream are distinct states.
 pub fn StreamProgress(comptime T: type) type {
     return union(enum) { pending, complete, item: T };
 }
 
-/// A shared, decrementing allowance for one scheduler step's work. Every part
-/// of a resumable traversal — element rewriting, hashing, index copying, and
-/// each nested cursor — draws from the same budget, so no phase can start an
-/// independent unbounded pass inside a step that has already spent its slice.
+/// The amount of work that one scheduler step may still do, which decreases as
+/// work is charged. Every part of a resumable traversal charges the same
+/// budget: element rewriting, hashing, index copying, and each nested cursor.
+/// Therefore no phase can start its own unbounded pass inside a step that has
+/// already spent its budget.
 ///
-/// A cursor that takes a `*WorkBudget` rather than a count cannot be given one
-/// budget per phase by accident: there is nothing to pass but the caller's.
+/// A cursor that takes a `*WorkBudget` rather than a count cannot be given a
+/// separate budget for each phase by accident, because the only budget the
+/// caller can pass is its own.
 pub const WorkBudget = struct {
     remaining: usize,
 
@@ -43,13 +61,15 @@ pub const WorkBudget = struct {
         return true;
     }
 
-    /// For a transition its caller already paid one unit for: at least one of
-    /// `remaining` items, and as many more as this budget can pay for.
+    /// Returns how many of `remaining` items to process in a transition that
+    /// the caller has already paid one unit for: at least one, and as many
+    /// more as this budget can pay for.
     pub fn chunk(self: *WorkBudget, remaining: usize) usize {
         return @min(remaining, 1) + self.take(remaining -| 1);
     }
 
-    /// Charges the largest slice of `wanted` this budget can still pay for.
+    /// Charges, and returns, the largest part of `wanted` that this budget can
+    /// still pay for.
     pub fn take(self: *WorkBudget, wanted: usize) usize {
         const granted = @min(wanted, self.remaining);
         self.remaining -= granted;
@@ -57,17 +77,18 @@ pub const WorkBudget = struct {
     }
 };
 
-/// The allowance for work no unit owns: a blocking constructor or setup path
-/// that runs on its caller's thread and drives a cursor to completion. Its
-/// inputs must be bounded by that caller. A unit's user-sized work draws on
-/// the unit's own budget instead.
+/// Returns the budget for work that no unit owns, such as a blocking
+/// constructor or a setup path that runs on its caller's thread and drives a
+/// cursor to completion. The caller must bound the inputs of that work. Work
+/// in a unit whose size depends on a program's input is charged to the unit's
+/// own budget instead.
 pub fn unbounded() WorkBudget {
     return .{ .remaining = std.math.maxInt(usize) };
 }
 
-/// One unit of a budgeted cursor, as one transition of a single-step cursor
-/// whose caller charges one unit per call. This is the only budget a
-/// production caller may create outside an owner's allowance.
+/// Advances a budgeted cursor with a budget of one unit, so that it makes one
+/// transition. The caller charges one unit for each call. This is the only
+/// budget that production code may create outside an owner's budget.
 pub fn advanceOne(cursor: anytype) AdvanceResult(@TypeOf(cursor)) {
     var work: WorkBudget = .{ .remaining = 1 };
     return cursor.advance(&work);
@@ -78,23 +99,24 @@ fn AdvanceResult(comptime Pointer: type) type {
     return @typeInfo(@TypeOf(Cursor.advance)).@"fn".return_type.?;
 }
 
-/// Test-only budgets and drivers that exercise a cursor's resumption at a
-/// chosen grain. They exist only in test builds, so production code cannot
-/// use them to mint an allowance of its own.
+/// Budgets and drivers for tests, which exercise a cursor's resumption in
+/// slices of a chosen size. They exist only in test builds, so production code
+/// cannot use them to create a budget of its own.
 pub const testing = if (@import("builtin").is_test) struct {
     pub fn budget(units: usize) WorkBudget {
         return .{ .remaining = units };
     }
 
-    /// Advances a cursor against a private allowance of `units`.
+    /// Advances a cursor with a private budget of `units`.
     pub fn advanceWithin(cursor: anytype, units: usize) AdvanceResult(@TypeOf(cursor)) {
         var work: WorkBudget = .{ .remaining = units };
         return cursor.advance(&work);
     }
 
-    /// Drive a fallible cursor to completion, lending it a fresh allowance of
-    /// `units` on each advance. For callers that exercise a cursor's resumption at
-    /// a small grain; a shared finite budget would stall once spent.
+    /// Drives a fallible cursor to completion, and gives it a fresh budget of
+    /// `units` on each advance. Tests use it to exercise a cursor's resumption
+    /// in small slices; a single finite budget would stop the cursor once it
+    /// was spent.
     pub fn driveInSlices(comptime T: type, cursor: anytype, units: usize) !T {
         while (true) {
             var work: WorkBudget = .{ .remaining = units };
@@ -106,7 +128,8 @@ pub const testing = if (@import("builtin").is_test) struct {
     }
 } else struct {};
 
-/// Drive a non-failing finite cursor to its observable result.
+/// Drives a finite cursor that cannot fail to completion, and returns its
+/// result.
 pub fn drive(comptime T: type, cursor: anytype, args: anytype) T {
     const Cursor = @TypeOf(cursor.*);
     while (true) switch (@call(.auto, Cursor.advance, .{cursor} ++ args)) {
@@ -115,7 +138,8 @@ pub fn drive(comptime T: type, cursor: anytype, args: anytype) T {
     };
 }
 
-/// Drive a fallible finite cursor to its observable result.
+/// Drives a finite cursor that can fail to completion, and returns its
+/// result.
 pub fn driveFallible(comptime T: type, cursor: anytype, args: anytype) !T {
     const Cursor = @TypeOf(cursor.*);
     while (true) switch (try @call(.auto, Cursor.advance, .{cursor} ++ args)) {
@@ -185,9 +209,10 @@ pub fn MergeSortCursor(comptime T: type, comptime Comparator: type) type {
             return if (self.comparator) |*comparator| comparator else null;
         }
 
-        /// Each merge step draws one unit, spent before its comparison so a
-        /// completed comparison is never lost to an exhausted allowance; the
-        /// comparator draws its own work from the same budget.
+        /// Advances the sort within `work`. Each merge step charges one unit,
+        /// and the unit is charged before the step's comparison, so a
+        /// completed comparison is never lost because the budget ran out. The
+        /// comparator charges its own work to the same budget.
         pub fn advance(self: *Self, work: *WorkBudget) Comparator.Error!Progress(void) {
             while (true) {
                 if (self.width >= self.items.len) {
@@ -248,10 +273,10 @@ pub fn MergeSortCursor(comptime T: type, comptime Comparator: type) type {
     };
 }
 
-/// Exact-capacity, non-rehashing map used by runtime publication snapshots
-/// and binding's dependency sets. Its key is nominal in entries and cursors;
-/// conversion to an integer is confined to the hash-slot adapter. An
-/// `enum(usize)` key is an identity, such as an address, whose low bits carry
+/// A map with exact capacity that is never rehashed. Directories and the
+/// locals map use it. The key keeps its enum type in entries and cursors, and
+/// only the adapter that computes the hash bucket converts it to an integer. An
+/// `enum(usize)` key is an identity, such as an address, whose low bits hold
 /// alignment rather than entropy.
 pub fn FixedMap(comptime K: type, comptime V: type) type {
     const key_info = switch (@typeInfo(K)) {
@@ -265,11 +290,11 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
         pub const Entry = struct { key: K, value: V };
 
         allocator: std.mem.Allocator,
-        slots: []?Entry,
+        buckets: []?Entry,
         count_value: usize = 0,
 
         pub fn deinit(self: *Self) void {
-            self.allocator.free(self.slots);
+            self.allocator.free(self.buckets);
             self.* = undefined;
         }
 
@@ -279,17 +304,17 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
 
         pub const RawEntryProgress = StreamProgress(Entry);
         pub const RawEntryCursor = struct {
-            slots: []const ?Entry,
+            buckets: []const ?Entry,
             index: usize = 0,
             pub fn advance(self: *RawEntryCursor) RawEntryProgress {
-                if (self.index == self.slots.len) return .complete;
-                const maybe_entry = self.slots[self.index];
+                if (self.index == self.buckets.len) return .complete;
+                const maybe_entry = self.buckets[self.index];
                 self.index += 1;
                 return if (maybe_entry) |entry| .{ .item = entry } else .pending;
             }
         };
         pub fn rawEntries(self: *const Self) RawEntryCursor {
-            return .{ .slots = self.slots };
+            return .{ .buckets = self.buckets };
         }
 
         pub const RawLookupProgress = Progress(?V);
@@ -300,9 +325,9 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
             remaining: usize,
             pub fn advance(self: *RawLookupCursor) RawLookupProgress {
                 if (self.remaining == 0) return .{ .complete = null };
-                const maybe_entry = self.map.slots[self.index];
+                const maybe_entry = self.map.buckets[self.index];
                 self.remaining -= 1;
-                self.index = (self.index + 1) & (self.map.slots.len - 1);
+                self.index = (self.index + 1) & (self.map.buckets.len - 1);
                 const entry = maybe_entry orelse return .{ .complete = null };
                 return if (entry.key == self.key) .{ .complete = entry.value } else .pending;
             }
@@ -311,8 +336,8 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
             return .{
                 .map = self,
                 .key = key,
-                .index = slot(key, self.slots.len),
-                .remaining = self.slots.len,
+                .index = bucket(key, self.buckets.len),
+                .remaining = self.buckets.len,
             };
         }
 
@@ -321,14 +346,14 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
             allocator: std.mem.Allocator,
             expected: usize,
             capacity: usize = 1,
-            slots: ?[]?Entry = null,
+            buckets: ?[]?Entry = null,
             clear_index: usize = 0,
             pub fn deinit(self: *InitCursor) void {
-                if (self.slots) |slots| self.allocator.free(slots);
+                if (self.buckets) |buckets| self.allocator.free(buckets);
                 self.* = undefined;
             }
             pub fn advance(self: *InitCursor) error{OutOfMemory}!InitProgress {
-                if (self.slots == null) {
+                if (self.buckets == null) {
                     const doubled = std.math.mul(usize, @max(self.expected, 1), 2) catch
                         return error.OutOfMemory;
                     if (self.capacity < doubled) {
@@ -336,17 +361,17 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
                             return error.OutOfMemory;
                         return .pending;
                     }
-                    self.slots = try self.allocator.alloc(?Entry, self.capacity);
+                    self.buckets = try self.allocator.alloc(?Entry, self.capacity);
                     return .pending;
                 }
-                if (self.clear_index != self.slots.?.len) {
-                    self.slots.?[self.clear_index] = null;
+                if (self.clear_index != self.buckets.?.len) {
+                    self.buckets.?[self.clear_index] = null;
                     self.clear_index += 1;
                     return .pending;
                 }
-                const slots = self.slots.?;
-                self.slots = null;
-                return .{ .complete = .{ .allocator = self.allocator, .slots = slots } };
+                const buckets = self.buckets.?;
+                self.buckets = null;
+                return .{ .complete = .{ .allocator = self.allocator, .buckets = buckets } };
             }
         };
         pub fn initCursor(allocator: std.mem.Allocator, expected: usize) InitCursor {
@@ -362,18 +387,18 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
             remaining: usize,
             pub fn advance(self: *PutCursor) PutProgress {
                 std.debug.assert(self.remaining != 0);
-                if (self.map.slots[self.index]) |*entry| {
+                if (self.map.buckets[self.index]) |*entry| {
                     if (entry.key == self.key) {
                         entry.value = self.value;
                         return .{ .complete = false };
                     }
                 } else {
-                    self.map.slots[self.index] = .{ .key = self.key, .value = self.value };
+                    self.map.buckets[self.index] = .{ .key = self.key, .value = self.value };
                     self.map.count_value += 1;
                     return .{ .complete = true };
                 }
                 self.remaining -= 1;
-                self.index = (self.index + 1) & (self.map.slots.len - 1);
+                self.index = (self.index + 1) & (self.map.buckets.len - 1);
                 return .pending;
             }
         };
@@ -382,12 +407,12 @@ pub fn FixedMap(comptime K: type, comptime V: type) type {
                 .map = self,
                 .key = key,
                 .value = value,
-                .index = slot(key, self.slots.len),
-                .remaining = self.slots.len,
+                .index = bucket(key, self.buckets.len),
+                .remaining = self.buckets.len,
             };
         }
 
-        fn slot(key: K, capacity: usize) usize {
+        fn bucket(key: K, capacity: usize) usize {
             if (key_info.tag_type == usize) {
                 const raw: u64 = @backingInt(key);
                 return @as(usize, @truncate((raw >> 4) *% 0x9E37_79B9_7F4A_7C15 >> 32)) & (capacity - 1);
@@ -427,7 +452,7 @@ pub fn ChunkStack(comptime T: type) type {
         // This owns only the entry. In particular it has no pointer back into
         // Self, so moving a cursor before polling cannot leave an internal
         // link aimed at the cursor's old inline storage. It is a flag beside
-        // an undefined slot rather than a `union(enum) { empty, item: T }`
+        // an undefined element rather than a `union(enum) { empty, item: T }`
         // because assigning the empty variant of a union over a large `T`
         // lowers to a memset of the whole payload, on every pop.
         // SAFETY: `first` is read only while `first_full` is set, after push
@@ -465,9 +490,11 @@ pub fn ChunkStack(comptime T: type) type {
             self.pushHeap(item);
         }
 
-        /// Makes the next `additional` pushes allocation-free. A fresh chunk
-        /// may leave unused tail space in the prior chunk; preserving strong
-        /// ownership on multi-frame transitions matters more than packing it.
+        /// Allocates enough space that the next `additional` pushes do not
+        /// allocate. A new chunk may leave unused space at the end of the
+        /// previous chunk. This is acceptable, because keeping ownership exact
+        /// during transitions that push several frames matters more than
+        /// packing the chunks.
         pub fn reserve(self: *Self, additional: usize) error{OutOfMemory}!void {
             std.debug.assert(additional <= chunk_len);
             const inline_available: usize = if (self.firstEmpty()) 1 else 0;
@@ -476,7 +503,8 @@ pub fn ChunkStack(comptime T: type) type {
             try self.allocateChunk();
         }
 
-        /// Commits one item after `reserve`; ownership transfer cannot fail.
+        /// Pushes one item into space that `reserve` allocated. It cannot fail,
+        /// so the transfer of ownership to the stack always completes.
         pub fn pushReserved(self: *Self, item: T) void {
             if (self.firstEmpty()) {
                 self.first = item;
@@ -526,7 +554,7 @@ pub fn ChunkStack(comptime T: type) type {
 
         fn allocateChunk(self: *Self) error{OutOfMemory}!void {
             const chunk = try self.allocator.create(Chunk);
-            // SAFETY: slots are read only below `len`, after push or
+            // SAFETY: elements are read only below `len`, after push or
             // pushReserved initializes the corresponding element.
             chunk.* = .{ .previous = self.top, .len = 0, .items = undefined };
             self.top = chunk;
@@ -537,10 +565,11 @@ pub fn ChunkStack(comptime T: type) type {
             newer: ?*Chunk,
         };
 
-        /// `reserve` may stage an empty newest chunk while older entries stay
-        /// live. Logical stack access skips that reserved storage without
-        /// consuming it, and remembers the newer link so an older chunk that
-        /// becomes empty can still be unlinked.
+        /// Returns the newest chunk that holds an item. `reserve` may add an
+        /// empty newest chunk while older entries are still live. This function
+        /// skips that reserved chunk without consuming it, and it records the
+        /// newer chunk's link, so that an older chunk that becomes empty can
+        /// still be unlinked.
         fn newestNonemptyChunk(self: *Self) ?ChunkLocation {
             var newer: ?*Chunk = null;
             var chunk = self.top;
@@ -695,8 +724,8 @@ pub fn ChunkList(comptime T: type) type {
         pub fn appendPtr(self: *Self, item: T) error{OutOfMemory}!*T {
             if (self.last == null or self.last.?.len == chunk_len) {
                 const chunk = try self.allocator.create(Chunk);
-                // SAFETY: Only slots below `len` are read, and appendPtr
-                // initializes each slot before incrementing that boundary.
+                // SAFETY: Only elements below `len` are read, and appendPtr
+                // initializes each element before incrementing that boundary.
                 chunk.* = .{ .previous = self.last, .items = undefined };
                 if (self.last) |last| last.next = chunk else self.first = chunk;
                 self.last = chunk;
@@ -720,12 +749,13 @@ pub fn ChunkList(comptime T: type) type {
     };
 }
 
-/// An immutable map from a 32-bit name to `V`, shared between versions. `put`
-/// returns a new version that copies only the nodes on its key's path, at most
-/// `max_depth`, and shares every other node with the version it was made
-/// from; so an edit is bounded work however large the map grows. A key is
-/// its own hash: names are unique 32-bit identities, so two keys always part
-/// within `max_depth` levels and no node holds colliding keys.
+/// An immutable map from a 32-bit name to `V`, whose versions share nodes.
+/// `put` returns a new version that copies only the nodes on its key's path,
+/// which is at most `max_depth` nodes, and shares every other node with the
+/// version it was made from. Therefore an edit is bounded work, however large
+/// the map grows. A key is its own hash. Names are unique 32-bit identities,
+/// so two keys always reach different positions within `max_depth` levels,
+/// and no node holds keys that collide.
 ///
 /// A version owns one reference to its root, and a node one to each child
 /// and, through `Value`, to each value it holds. A node is immutable once it
@@ -750,39 +780,39 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
         root: ?*Node = null,
         count: usize = 0,
 
-        const Slot = union { entry: Entry, child: *Node };
+        const Member = union { entry: Entry, child: *Node };
 
         const Node = struct {
             retirement: heap.ReleaseDomain.Retirement = .{},
             refs: std.atomic.Value(u32) = .init(1),
-            /// The positions, of `fanout`, that hold a slot.
+            /// The bit set of positions, out of `fanout`, that hold a member.
             occupied: u32,
-            /// Of the occupied positions, those whose slot is a child node.
+            /// The bit set of occupied positions whose member is a child node.
             branches: u32,
 
             fn len(self: *const Node) usize {
                 return @popCount(self.occupied);
             }
 
-            fn slots(self: *Node) []Slot {
+            fn members(self: *Node) []Member {
                 const base: [*]u8 = @ptrCast(self);
-                const first: [*]Slot = @ptrCast(@alignCast(base + slots_offset));
+                const first: [*]Member = @ptrCast(@alignCast(base + members_offset));
                 return first[0..self.len()];
             }
 
-            fn slotsConst(self: *const Node) []const Slot {
-                return @constCast(self).slots();
+            fn membersConst(self: *const Node) []const Member {
+                return @constCast(self).members();
             }
 
-            const slots_offset = std.mem.alignForward(usize, @sizeOf(Node), @alignOf(Slot));
-            const alignment: std.mem.Alignment = .of(if (@alignOf(Node) > @alignOf(Slot)) Node else Slot);
+            const members_offset = std.mem.alignForward(usize, @sizeOf(Node), @alignOf(Member));
+            const alignment: std.mem.Alignment = .of(if (@alignOf(Node) > @alignOf(Member)) Node else Member);
 
-            fn bytes(slot_count: usize) usize {
-                return slots_offset + slot_count * @sizeOf(Slot);
+            fn bytes(member_count: usize) usize {
+                return members_offset + member_count * @sizeOf(Member);
             }
 
-            /// A node with `occupied` and `branches` whose slots the caller
-            /// fills before anything can reach it.
+            /// Allocates a node with `occupied` and `branches`. The caller must
+            /// fill the node's members before anything can reach it.
             fn create(allocator: std.mem.Allocator, occupied: u32, branches: u32) error{OutOfMemory}!*Node {
                 const memory = try allocator.alignedAlloc(u8, alignment, bytes(@popCount(occupied)));
                 const node: *Node = @ptrCast(@alignCast(memory.ptr));
@@ -808,28 +838,30 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
                 releases.retire(self, &self.retirement);
             }
 
-            /// Constant work: at most `fanout` children and values.
+            /// Retires the node in one step of constant work: it releases at
+            /// most `fanout` children and values.
             pub fn advanceRetirement(
                 releases: *heap.ReleaseDomain,
                 allocator: std.mem.Allocator,
                 self: *Node,
             ) bool {
-                for (self.slots(), 0..) |slot, index| {
-                    if (self.isBranchAt(index)) slot.child.release(releases) else Value.release(slot.entry.value, releases);
+                for (self.members(), 0..) |member, index| {
+                    if (self.isBranchAt(index)) member.child.release(releases) else Value.release(member.entry.value, releases);
                 }
                 self.destroy(allocator);
                 return true;
             }
 
-            /// Whether the `index`th occupied slot is a child.
+            /// Whether the `index`th occupied member is a child.
             fn isBranchAt(self: *const Node, index: usize) bool {
                 return self.branches & nthSetBit(self.occupied, index) != 0;
             }
 
-            /// A second reference to every slot, for a copy that shares them.
-            fn retainSlot(self: *const Node, index: usize) void {
-                const slot = self.slotsConst()[index];
-                if (self.isBranchAt(index)) slot.child.retain() else Value.retain(slot.entry.value);
+            /// Takes a second reference to the member at `index`, for a copy that
+            /// shares it.
+            fn retainMember(self: *const Node, index: usize) void {
+                const member = self.membersConst()[index];
+                if (self.isBranchAt(index)) member.child.retain() else Value.retain(member.entry.value);
             }
         };
 
@@ -843,27 +875,28 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
             return @truncate(@backingInt(key) >> @intCast(depth * chunk_bits));
         }
 
-        fn slotIndex(occupied: u32, bit: u32) usize {
+        fn memberIndex(occupied: u32, bit: u32) usize {
             return @popCount(occupied & (bit - 1));
         }
 
-        /// The value at `key`, borrowed while this version is held.
+        /// Returns the value at `key`, or null. The value is borrowed, and is
+        /// valid while the caller holds this version.
         pub fn find(self: *const Self, key: K) ?V {
             var node = self.root orelse return null;
             var depth: usize = 0;
             while (true) : (depth += 1) {
                 const bit = @as(u32, 1) << position(key, depth);
                 if (node.occupied & bit == 0) return null;
-                const slot = node.slotsConst()[slotIndex(node.occupied, bit)];
+                const member = node.membersConst()[memberIndex(node.occupied, bit)];
                 if (node.branches & bit != 0) {
-                    node = slot.child;
+                    node = member.child;
                     continue;
                 }
-                return if (slot.entry.key == key) slot.entry.value else null;
+                return if (member.entry.key == key) member.entry.value else null;
             }
         }
 
-        /// A second reference to this version.
+        /// Takes and returns a second reference to this version.
         pub fn retain(self: *const Self) Self {
             if (self.root) |root| root.retain();
             return self.*;
@@ -874,11 +907,12 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
             self.* = .{};
         }
 
-        /// A new version with `key` bound to `value`, taking its own reference
-        /// to `value`; this version is unchanged. Bounded: copies at most
-        /// `max_depth` nodes of at most `fanout` slots. On failure nothing is
-        /// retained. Nodes are allocated from the release domain's allocator, the
-        /// one that frees them on retirement.
+        /// Returns a new version with `key` bound to `value`, and takes its own
+        /// reference to `value`. This version is unchanged. The work is
+        /// bounded: it copies at most `max_depth` nodes of at most `fanout`
+        /// members. On failure, no reference is taken. Nodes are allocated from
+        /// the release domain's allocator, which is the allocator that frees
+        /// them on retirement.
         pub fn put(
             self: *const Self,
             releases: *heap.ReleaseDomain,
@@ -890,13 +924,14 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
             return .{ .root = root, .count = self.count + @intFromBool(added) };
         }
 
-        /// A copy of `node` with the slot at `bit` set to `replacement`, sharing
-        /// every other slot. `replacement` is already owned by the caller.
+        /// Returns a copy of `node` with the member at `bit` set to
+        /// `replacement`, which shares every other member. The caller already
+        /// owns `replacement`.
         fn copyWith(
             allocator: std.mem.Allocator,
             node: ?*const Node,
             bit: u32,
-            replacement: Slot,
+            replacement: Member,
             replacement_is_branch: bool,
         ) error{OutOfMemory}!*Node {
             const old_occupied: u32 = if (node) |old| old.occupied else 0;
@@ -904,18 +939,18 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
             const occupied = old_occupied | bit;
             const branches = if (replacement_is_branch) old_branches | bit else old_branches & ~bit;
             const copy = try Node.create(allocator, occupied, branches);
-            const target = slotIndex(occupied, bit);
-            const slots = copy.slots();
+            const target = memberIndex(occupied, bit);
+            const members = copy.members();
             var from: usize = 0;
-            for (slots, 0..) |*slot, index| {
+            for (members, 0..) |*member, index| {
                 if (index == target) {
-                    slot.* = replacement;
+                    member.* = replacement;
                     if (old_occupied & bit != 0) from += 1;
                     continue;
                 }
                 const old = node.?;
-                slot.* = old.slotsConst()[from];
-                old.retainSlot(from);
+                member.* = old.membersConst()[from];
+                old.retainMember(from);
                 from += 1;
             }
             return copy;
@@ -941,21 +976,21 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
                 added.* = true;
                 return created;
             }
-            const slot = existing.slotsConst()[slotIndex(existing.occupied, bit)];
+            const member = existing.membersConst()[memberIndex(existing.occupied, bit)];
             if (existing.branches & bit != 0) {
-                const child = try putIn(releases, slot.child, depth + 1, entry, added);
+                const child = try putIn(releases, member.child, depth + 1, entry, added);
                 return copyWith(releases.allocator, existing, bit, .{ .child = child }, true) catch |err| {
                     child.release(releases);
                     return err;
                 };
             }
-            if (slot.entry.key == entry.key) {
+            if (member.entry.key == entry.key) {
                 const created = try copyWith(releases.allocator, existing, bit, .{ .entry = entry }, false);
                 Value.retain(entry.value);
                 return created;
             }
-            // Two keys share this position: part them one level down.
-            const child = try pair(releases, depth + 1, slot.entry, entry);
+            // Two keys share this position, so separate them one level down.
+            const child = try pair(releases, depth + 1, member.entry, entry);
             added.* = true;
             return copyWith(releases.allocator, existing, bit, .{ .child = child }, true) catch |err| {
                 child.release(releases);
@@ -963,9 +998,10 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
             };
         }
 
-        /// A node holding `kept`, which another node already holds, and the
-        /// new `entry`, at the first depth their positions differ. Distinct
-        /// 32-bit keys differ by `max_depth`.
+        /// Returns a node that holds `kept`, which another node already holds,
+        /// and the new `entry`, at the first depth where their positions
+        /// differ. Distinct 32-bit keys always differ within `max_depth`
+        /// levels.
         fn pair(
             releases: *heap.ReleaseDomain,
             depth: usize,
@@ -981,22 +1017,22 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
                     child.release(releases);
                     return err;
                 };
-                node.slots()[0] = .{ .child = child };
+                node.members()[0] = .{ .child = child };
                 return node;
             }
             const node = try Node.create(releases.allocator, kept_bit | entry_bit, 0);
-            const slots = node.slots();
+            const members = node.members();
             const kept_first = kept_bit < entry_bit;
-            slots[if (kept_first) 0 else 1] = .{ .entry = kept };
-            slots[if (kept_first) 1 else 0] = .{ .entry = entry };
+            members[if (kept_first) 0 else 1] = .{ .entry = kept };
+            members[if (kept_first) 1 else 0] = .{ .entry = entry };
             Value.retain(kept.value);
             Value.retain(entry.value);
             return node;
         }
 
         pub const RawEntryProgress = StreamProgress(Entry);
-        /// Every entry of one version, one per step; the caller holds the
-        /// version for the cursor's life.
+        /// A cursor that returns every entry of one version, one entry per
+        /// step. The caller must hold the version for the cursor's whole life.
         pub const RawEntryCursor = struct {
             stack: [max_depth]Frame,
             depth: usize,
@@ -1006,19 +1042,19 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
             pub fn advance(self: *RawEntryCursor) RawEntryProgress {
                 while (self.depth != 0) {
                     const frame = &self.stack[self.depth - 1];
-                    const slots = frame.node.slotsConst();
-                    if (frame.index == slots.len) {
+                    const members = frame.node.membersConst();
+                    if (frame.index == members.len) {
                         self.depth -= 1;
                         continue;
                     }
                     const index = frame.index;
                     frame.index += 1;
                     if (frame.node.isBranchAt(index)) {
-                        self.stack[self.depth] = .{ .node = slots[index].child, .index = 0 };
+                        self.stack[self.depth] = .{ .node = members[index].child, .index = 0 };
                         self.depth += 1;
                         continue;
                     }
-                    return .{ .item = slots[index].entry };
+                    return .{ .item = members[index].entry };
                 }
                 return .complete;
             }
@@ -1036,8 +1072,8 @@ pub fn PersistentMap(comptime K: type, comptime V: type, comptime Value: type) t
         }
 
         pub const RawLookupProgress = Progress(?V);
-        /// `find` behind the polling shape lookups share; completes on its
-        /// first step.
+        /// A cursor that performs `find` with the polling interface that all
+        /// lookups share. It completes on its first step.
         pub const RawLookupCursor = struct {
             map: *const Self,
             key: K,

@@ -1,10 +1,28 @@
-//! SDK-only HTTPS snapshot port. The C backend owns its entire native graph.
+//! A port that fetches a snapshot of a Git repository over HTTPS. It uses only
+//! the native SDK. The C backend owns every native object that it creates.
+//!
+//! One `fetch` controller invocation owns the complete libgit2 object graph
+//! and a private scratch repository until the invocation returns, and the
+//! controller is joined before the resource is cleaned up. libgit2's options
+//! and allocator are global to the process. Therefore one library mutex in
+//! `snapshot.c` covers initialization, configuration, allocator selection,
+//! fetch, export, and destruction of the graph. A request never changes the
+//! process environment or working directory.
+//!
+//! Cancellation is checked while the request waits for the library mutex and
+//! throughout the backend work, and the deadline bounds network waits.
+//! Cancellation never releases ownership before the controller has returned.
+//! The allocation budget, the deadline, and cancellation bound a correct
+//! backend. They do not isolate it from the process or terminate it by force.
+//! The snapshot is streamed through the exchange's byte endpoint, and the
+//! structured result holds the resolved commit.
 const std = @import("std");
 const ecl = @import("ecl-native");
 const c = @import("c");
 
-// A library must not bootstrap Zig's host I/O runtime while reporting a fatal
-// programming defect. Keep the diagnostic bounded and preserve safety aborts.
+// The panic handler. A library must not start Zig's host I/O runtime while it
+// reports a fatal programming defect, so this handler writes at most 1024
+// bytes directly to stderr and then aborts.
 pub const panic = std.debug.FullPanic(panicNative);
 fn panicNative(message: []const u8, _: ?usize) noreturn {
     _ = std.c.write(2, message.ptr, @min(message.len, 1024));
@@ -19,7 +37,7 @@ const Snapshot = ecl.Port(.{
             .output = ecl.declarations.Endpoint{ .doc = "Read the deterministic gzip-compressed regular-file archive.", .transport = .bytes, .direction = .output },
         };
         pub const operations = .{
-            .fetch = .{ .doc = "Fetch an HTTPS tag or full commit and stream its snapshot; return the resolved commit.", .handler = fetch, .lane = .operation, .endpoints = .{.output} },
+            .fetch = .{ .doc = "Fetch a tag or a full commit over HTTPS, stream its snapshot, and return the resolved commit.", .handler = fetch, .lane = .operation, .endpoints = .{.output} },
         };
         pub fn init() State {
             return .{};
@@ -82,8 +100,10 @@ const Snapshot = ecl.Port(.{
             ca: [4101]u8,
             scratch: [4101]u8,
         };
-        // Returned strings borrow caller-owned storage through synchronous fetch.
-        // Invalid public data never becomes an SDK capability-contract failure.
+        // The returned strings point into `storage`, which the caller owns and
+        // keeps alive until the synchronous fetch returns. Invalid input from a
+        // program returns `InvalidRequest`; it never becomes a failure of the
+        // SDK's capability contract.
         fn parseRequest(controller: *ecl.Controller, storage: *RequestStorage) RequestError!c.struct_snapshot_request {
             const input = controller.input(&.{}) orelse return error.InvalidRequest;
             if (input.kind() != .dict) return error.InvalidRequest;
@@ -106,7 +126,8 @@ const Snapshot = ecl.Port(.{
                 const key = controller.input(&.{index * 2}) orelse return error.InvalidRequest;
                 const field_name = key.symbol() orelse return error.InvalidRequest;
                 const field = index * 2 + 1;
-                // Views expire on the next lookup, so dispatch before reading values.
+                // A view becomes invalid at the next lookup, so the key must be
+                // compared before the value is read.
                 if (std.mem.eql(u8, field_name, "url")) {
                     request.url = try text(controller, field, &storage.url);
                     required |= 1;

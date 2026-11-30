@@ -105,8 +105,9 @@ const cases = [_]Case{
     .{ .name = "qualify execute", .source = "((41) `f def) `core.utils @defm `core.utils `f qualify execute" },
     .{ .name = "execute type", .source = "1 execute" },
     .{ .name = "doc qualify", .source = "`qualify doc" },
-    // M12 stdlib and host scripting. Deterministic output only: no network,
-    // and no environment dependence beyond an unset-variable error.
+    // The standard library and host scripting. These cases produce only
+    // deterministic output: they use no network, and they depend on the
+    // environment only through an unset-variable error.
     .{ .name = "result ok", .source = "[1 2] result.ok" },
     .{ .name = "result map", .source = "[2 3] result.ok (+) result.map" },
     .{ .name = "result all", .source = "[1] result.ok {kind io} result.err pair result.all" },
@@ -819,7 +820,7 @@ test "promoted Zig CLI behavior matches the reference snapshot" {
         \\exit: 0
         \\stdout:
         \\(... value name -- :
-        \\ "Bind `name` to `value` in the current scope. Accepts an optional annotation below `value` as metadata on the binding.")
+        \\ "Bind `name` to `value` in the current namespace. Accepts an optional annotation below `value` as metadata on the binding.")
         \\(swap wrap swap def)
         \\stderr:
         \\<empty>
@@ -1152,7 +1153,12 @@ fn expectTranscript(expected: []const u8, actual: []const u8) !void {
     while (true) {
         const literal_end = std.mem.indexOf(u8, expected_rest, any_digits) orelse expected_rest.len;
         const literal = expected_rest[0..literal_end];
-        if (!std.mem.startsWith(u8, actual_rest, literal)) break;
+        if (!std.mem.startsWith(u8, actual_rest, literal)) {
+            const common = std.mem.indexOfDiff(u8, actual_rest, literal) orelse literal.len;
+            actual_rest = actual_rest[common..];
+            expected_rest = expected_rest[common..];
+            break;
+        }
         actual_rest = actual_rest[literal.len..];
         expected_rest = expected_rest[literal_end..];
         if (expected_rest.len == 0) {

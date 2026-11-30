@@ -18,9 +18,9 @@ edges. It contains no machine-specific cache or installation paths.
 A fresh checkout containing these two files must reproduce the locked graph.
 
 Ordinary `sync` uses the existing lock without reselecting dependencies or
-resolving tags again. A lock incompatible with the manifest is an error;
-dependency updates require an explicit update operation. An initial sync may
-resolve a graph when no lock exists. Offline sync applies the same selection
+resolving tags again. Sync fails when the lock is incompatible with the
+manifest, and dependency updates require an explicit update operation. An
+initial sync may resolve a graph when no lock exists. Offline sync applies the same selection
 rules and fails when the exact pinned artifacts are unavailable.
 
 The portable lock uses format 3 with exactly `format`, `root`, `root-requires`,
@@ -43,9 +43,9 @@ direct edges.
 
 Initial resolution and explicit updates inspect the reachable declared minimum
 artifacts and select the highest reached version of each package. The resulting
-lock retains only packages reachable through the selected manifests; dependencies
-used solely by superseded minima are removed. Normal locked synchronization
-bypasses this discovery and selection entirely.
+lock retains only packages reachable through the selected manifests, so a
+dependency that only a superseded minimum used is removed. Normal locked
+synchronization bypasses this discovery and selection entirely.
 
 `pkg.resolution` owns validation, canonical serialization, compatibility, and
 sealed-manifest checks. `zig build test-pkg-app` runs ECL's built-in test
@@ -74,16 +74,18 @@ and broken project state does not prevent startup.
   the new graph.
 - `sync [--offline]` honors an existing lock and installs it. `update [--offline]`
   explicitly reruns dependency selection.
-- `verify` checks the installed packages without repair. `tree` shows
-  sorted direct selected edges; `why <module>` shows one canonical shortest
-  root-to-owner path, using a search bounded by the selected graph.
-- `gc <retained-lock>...` collects only unretained regular files in the shared
-  download cache. Inputs may be absolute or caller-relative portable lock paths.
-  Unrecognized entries are preserved; installed packages are never collected.
+- `verify` checks the installed packages without repairing them. `tree` shows
+  the sorted direct edges of the selected graph. `why <module>` shows one
+  canonical shortest path from the root to the package that owns the module,
+  using a search bounded by the selected graph.
+- `gc <retained-lock>...` removes only the regular files in the shared download
+  cache that none of the given locks retain. Each argument is a portable lock
+  path, either absolute or relative to the caller's directory. Unrecognized
+  entries are kept, and installed packages are never removed.
 
-`zig build test-pkg-application` owns a temporary caller directory and cache,
-then invokes the built-in ECL test runner for command assertions. The host
-fixture supplies process isolation and does not duplicate package policy tests.
+`zig build test-pkg-application` creates a temporary caller directory and
+cache, then invokes the built-in ECL test runner for command assertions. The
+host fixture supplies process isolation and does not duplicate package policy tests.
 
 `zig build test-pkg-git` launches the installed application in isolated caller
 processes against a controlled HTTPS Git server. ECL phases cover mixed archive
@@ -120,28 +122,33 @@ the advisory lock at `.ecl/mutation.lock`.
 
 Download-cache selection belongs to the application: nonempty `ECL_CACHE`, then
 `XDG_CACHE_HOME/ecl/pkg`, then `HOME/.cache/ecl/pkg`. Relative settings resolve
-against the captured startup directory; absence of all settings disables the
-cache optimization. Git trust uses optional `ECL_GIT_CA_FILE`, and scratch uses
-`TMPDIR` or `/tmp`. These are application choices passed explicitly to the
-independent native port; the extension does not read package configuration.
+against the captured startup directory. When none of these settings is
+present, the application does not use a download cache. Git certificate trust
+uses the optional `ECL_GIT_CA_FILE`, and temporary files go in `TMPDIR` or
+`/tmp`. These are application choices that the application passes explicitly
+to the independent native port, because the extension does not read package
+configuration.
 
-The download cache is flat, with `<archive-sha256>.tgz` entries. Reads verify
-contents against the requested hash; missing, unavailable, or corrupt entries
-are cache misses. Writes atomically publish verified bytes. Cache availability
-never determines package selection, and cancellation is not treated as a miss.
+The download cache is flat, with `<archive-sha256>.tgz` entries. A read
+verifies the contents against the requested hash, and the application treats
+a missing, unavailable, or corrupt entry as a cache miss. A write publishes
+verified bytes atomically. Cache availability never determines package
+selection, and cancellation is not treated as a miss.
 
-`pkg.fetch` drains bounded Git byte output before observing its resolved commit,
-joins the exchange and resource, and verifies a selected artifact's exact hash.
-Only explicit tag selection requests a tag. A locked requirement always requests
-its full commit. Archive requests use the public bounded HTTP facility.
+`pkg.fetch` reads all of the bounded Git byte output before it reads the
+resolved commit. Then it joins the exchange and the resource, and it verifies
+the selected artifact's exact hash. Only an explicit tag selection requests a
+tag, and a locked requirement always requests its full commit. Archive
+requests use the public bounded HTTP facility.
 `zig build test-pkg-fetch` provides a controlled HTTPS service and runs the
 application's fetch assertions with `ecl test`.
 
 `pkg.obtain` retains each verified artifact in a private download directory
-before releasing its bytes or populating the shared cache. It tries those
-private pins, the project's kept archives, the optional download cache, and
-finally the exact network source. Offline mode omits that last step. Cache
-collection cannot remove a private pin needed by an in-progress installation.
+before it releases the artifact's bytes or adds the artifact to the shared
+cache. To obtain an artifact, it tries these sources in order: those private
+copies, the project's kept archives, the optional download cache, and finally
+the exact network source. Offline mode omits the last step. Cache collection
+cannot remove a private copy that an installation in progress needs.
 
 ## Installation
 
@@ -152,18 +159,20 @@ in a staged sibling of `.ecl/archives`. Once every package is in place it
 replaces the installed trees with the staged ones and then publishes
 `ecl.lock` with a same-directory atomic rename. A failure before that point
 leaves the previous installation and lock untouched. The two trees and the lock
-are not replaced as one transaction; an interrupted replacement is repaired by
-running `sync` again, which needs no network when the archives are kept or
+are not replaced as one transaction. Running `sync` again repairs an
+interrupted replacement, and it needs no network when the archives are kept or
 cached. `pkg.verify` checks that `.ecl/packages` and `.ecl/archives` hold
-exactly the locked packages and archives, each archive's hash, and every
-installed regular file against its archive, rejecting links, special objects,
-missing files, and extra files without repair.
+exactly the locked packages and archives. It also checks each archive's hash
+and checks every installed regular file against its archive. It rejects
+links, special objects, missing files, and extra files, and it does not repair
+them.
 
 `zig build test-pkg-install` runs offline installation, exact lock
 preservation, explicit-update refusal, reinstallation from kept archives,
 module search over the installed package from a new interpreter, and
-verification of a damaged installation. It is included in the full test suite;
-the fast precommit tier retains the smaller policy cases in `test-pkg-app`.
+verification of a damaged installation. It is included in the full test
+suite, and the fast precommit tier keeps the smaller policy cases in
+`test-pkg-app`.
 
 ## Required acceptance
 

@@ -11,31 +11,32 @@ Word.
 word-module word: Word => RegistryName.
 word-binding word: Word => BindingName.
 written-in-module? word: Word => Bool.
-> This model is normative for registry names, generations, and publication,
-> including the construction of the images they publish; abstract definitions
-> and visibility; and call contexts.
-> Modules are pure code: a registration carries no operand stack and no
-> state of its own, and a generation is nothing but an image published under
-> a name.
+> This model is normative for three subjects. The first is registry names,
+> generations, and publication, including the construction of the images that
+> they publish. The second is abstract definitions and their visibility. The
+> third is call contexts.
+> Modules are pure code. A registration holds no operand stack and no state of
+> its own, and a generation is only an image published under a name.
 >
 > It deliberately abstracts over source spelling and name validation. It
 > also abstracts over construction-body evaluation (including
 > the refusal of a body that leaves values on its stack), concrete and nested
 > values, error construction and propagation, task and unit ownership,
-> scheduling and fairness, and storage reclamation. The surrounding language specification governs those subjects.
-> Begin and complete actions expose semantic concurrency boundaries; they are
-> not ECL words. Contexts grant formal write authority and do not denote
-> runtime values or additional language state. An `InvocationContext` is
-> either the top-level evaluator or identifies the exact active call
-> performing a registry mutation.
+> scheduling and fairness, and storage reclamation. The surrounding language
+> specification governs those subjects.
+> The begin and complete actions mark the points at which concurrent
+> operations can interleave, and they are not ECL words. Contexts grant formal
+> write authority, and they do not denote runtime values or additional
+> language state. An `InvocationContext` is either the top-level evaluator or
+> the exact active call that performs a registry mutation.
 >
 > A call selects a registry name's current image and a binding in it in one
 > atomic action, when the call begins, so code written before a replacement
 > reaches the replacement at its next call. The word a call begins from
 > denotes a module name and a binding name, fixed where it was written. A
-> word written in that module may select any of its bindings; any other word
-> selects only a public one. Explicit lookup performs the same fresh
-> selection each time it runs.
+> word written in that module may select any of the module's bindings, and any
+> other word may select only a public binding. Explicit lookup performs the
+> same fresh selection each time it runs.
 Calls ~> Begin call @ word: Word.
 ---
 module? (word-module word).
@@ -61,20 +62,20 @@ where
 
 > The model has one kind of module object: an immutable image, published
 > under one module name as one generation. An image exists only as a
-> published generation: no program can hold one any other way. Reload
-> publishes a new image under the same name, and the image it replaces is
-> retired: published, and no longer what its name maps to. No action removes
-> a registration, and no retired image becomes current again, because a
-> registration always publishes a fresh image.
+> published generation, and no program can hold an image any other way. Reload
+> publishes a new image under the same name, and the image that it replaces
+> becomes superseded: the image is still published, but its name no longer
+> maps to it. No action removes a registration, and no superseded image becomes
+> current again, because a registration always publishes a fresh image.
 >
 > Definitions are immutable background relations. Each definition belongs to
-> one image and binding name, binding names are unique within an image, and
-> visibility controls which calls may select it. The model begins with no
-> published images, occupied names, or calls. Domain atoms are possibilities
+> one image and one binding name. Binding names are unique within an image,
+> and a definition's visibility controls which calls may select it. The model
+> begins with no published images, occupied names, or calls. Domain atoms are possibilities
 > rather than initially existing language values.
 >
-> No call begins in a retired image: a word retains the name of the module
-> it was written in, never an image.
+> No call begins in a superseded image, because a word holds the name of the
+> module it was written in, and never an image.
 Call.
 Image.
 Definition.
@@ -144,13 +145,14 @@ initially some invoker: InvocationContext | ~call-invocation? invoker.
 
 where
 
-> `Register` is `@defm`'s publication: it constructs a fresh image and
-> publishes it in one step, because no program can observe an image between
-> the two. It is an ordered upsert. Publishing under a missing module name
-> creates the registration; publishing under an existing module name
-> retires that name's current image. Nothing else carries over. The supplied
-> invocation context is the top-level evaluator or the exact call performing
-> the mutation.
+> `Register` is the publication that `@defm` performs. It constructs a fresh
+> image and publishes it in one step, because no program can access an image
+> between construction and publication. It is an ordered upsert. Publishing
+> under a module name that has no registration creates the registration, and
+> publishing under an existing module name supersedes that name's current
+> image. The new image keeps nothing else from the old one. The supplied
+> invocation context is the top-level evaluator or the exact call that
+> performs the mutation.
 Registry ~> Register @ invoker: InvocationContext,
                        image: Image,
                        module-name: RegistryName,
@@ -170,8 +172,9 @@ Registry ~> Register @ invoker: InvocationContext,
 
 where
 
-> `Complete call` ends the call after its invocation has completed. Calls are split into begin and complete actions only to express
-> publication concurrency; the prose-level invocation remains one language
+> `Complete call` ends the call after its invocation has completed. Calls are
+> split into begin and complete actions only to express publications that run
+> concurrently with a call. In the language, the invocation remains one
 > operation.
 Calls ~> Complete call @ completed: Call,
                        call-active? completed.

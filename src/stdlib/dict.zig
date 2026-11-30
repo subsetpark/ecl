@@ -1,9 +1,11 @@
-//! The host kernels behind the `dict` module, which imports them.
+//! Host primitives for the `dict` module, which imports them.
 //!
-//! Representation observers and user-sized rebuilds reuse the host kernels;
-//! quotation-dependent `update` reuses the core combinator backend. The
-//! derived words (`pairs`, `from-pairs`, `map`, ...) are ECL definitions in
-//! `dict.ecl`, which forwards every word here under its public name.
+//! The words that read a dict's representation, and the words that rebuild a
+//! dict whose size the user controls, call the shared host dict primitives.
+//! `update`, which applies a quotation, calls the core combinator
+//! implementation. The derived words (`pairs`, `from-pairs`, `map`, ...) are
+//! ECL definitions in `dict.ecl`, which re-exports every word here under its
+//! public name.
 const value = @import("../value.zig");
 const heap = @import("../heap.zig");
 const list = @import("../list.zig");
@@ -20,7 +22,8 @@ const MachineError = machine.MachineError;
 
 /// The module's documentation, which `module-doc` reflects.
 pub const doc =
-    \\Host kernels behind the `dict` module. A failure inside one reports its `dict.core` name.
+    \\Host primitives for the `dict` module. A failure inside one of them reports its `dict.core`
+    \\name.
 ;
 
 pub const words = [_]env.BuiltinWord{
@@ -69,7 +72,7 @@ pub const words = [_]env.BuiltinWord{
     .{
         .name = "merge",
         .effect = "left right -- dict",
-        .doc = "Merge `left` and `right`. For any key present in both `left` and `right`, `dict` will contain the value in `right`.",
+        .doc = "Merge `left` and `right`. For a key present in both `left` and `right`, `dict` contains the value from `right`.",
         .primitive = dict_kernels.mergeForModule,
     },
     .{
@@ -93,7 +96,7 @@ pub const words = [_]env.BuiltinWord{
     .{
         .name = "put",
         .effect = "dict key value -- dict",
-        .doc = "Assign `key` to `value` in `dict`.",
+        .doc = "Return `dict` with `key` associated with `value`.",
         .primitive = dict_kernels.putForModule,
     },
     .{
@@ -139,8 +142,10 @@ fn get(fiber: *Fiber) MachineError!void {
     });
 }
 
-/// One key's value, or the default. Searching a dict is bounded work over its
-/// entries, so the driver is earned; its creation is not.
+/// The driver that returns one key's value, or the default. Searching a dict
+/// is bounded work over its entries, which justifies a driver. Creating the
+/// driver must not cost an allocation, so the driver uses the fiber's inline
+/// driver storage.
 const GetDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     pub const inline_driver = true;
@@ -517,7 +522,8 @@ const MergeWithWorkDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     state: heap.Owned(*MergeWithState),
 
-    /// Identifies its word before it polls, so a cancellation is attributed to it.
+    /// The driver handles its own cancellation: it sets the active word before
+    /// it polls, so that a cancellation is attributed to that word.
     pub const cancellation: machine.DriverCancellation = .own;
 
     pub fn advance(fiber: *Fiber, self: *MergeWithWorkDriver) MachineError!machine.WorkProgress {

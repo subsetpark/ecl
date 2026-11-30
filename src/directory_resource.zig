@@ -1,6 +1,23 @@
-//! Scope-owned filesystem handles share one fixed-size closure protocol.
-//! Directory operations acquire independent descriptors before leaving the
-//! lifetime lock; lock handles remain nominally distinct from directory roots.
+//! Filesystem handles that a task scope owns: directories, enumerations,
+//! staging directories, streamed files, readers, and locks. Every kind of
+//! handle closes through the same protocol, which uses fixed-size state. A
+//! directory operation opens its own descriptor before it releases the
+//! lifetime lock. A lock handle has a type distinct from a directory handle,
+//! so one cannot be used as the other.
+//!
+//! Only a staging directory creates a dependency group for the handles opened
+//! beneath it. A child directory, an enumeration, or a streamed file opened
+//! from a stage, or from a directory that itself depends on a stage, joins
+//! that group permanently, and a transfer of its task scope ownership does
+//! not remove it. Committing the stage first stops admission, then closes the
+//! group and waits until every dependent handle has closed and no admitted
+//! operation still uses the stage's descriptor, and only then renames the
+//! stage into place. A handle opened from an ordinary directory is
+//! independent of that directory, so closing the directory leaves it open.
+//!
+//! An enumeration copies each entry's name into a fixed-size result while it
+//! holds the lifetime lock. Neither a later read nor closure can then
+//! invalidate the bytes that the caller holds.
 const std = @import("std");
 const heap = @import("heap.zig");
 const external = @import("external.zig");
@@ -17,7 +34,7 @@ const byte_stream = @import("port_bytes.zig");
 
 fn Handle(comptime Object: type) type {
     return struct {
-        const Cell = @This();
+        const Record = @This();
         const Active = struct { object: Object, access: *external.FilesystemAccess, leases: usize = 0 };
         issuer: *Identity,
         allocator: std.mem.Allocator,
@@ -29,57 +46,57 @@ fn Handle(comptime Object: type) type {
         children: union(enum) { none, open: *scheduler.ExternalGroup, closed: *scheduler.ExternalGroup } = .none,
         dependency: union(enum) { independent, attached: struct { group: *scheduler.ExternalGroup, membership: external.ScopeMembership }, retired } = .independent,
         retirement: heap.ReleaseDomain.Retirement = .{},
-        waits: external.WaitList(Cell) = .{},
+        waits: external.WaitList(Record) = .{},
         writes: if (Object == *Stream) WriterLane else void,
-        const Transfer = transfers.ScopeTransfer(Cell, owner, live);
-        fn owner(self: *Cell) *external.Ownership {
+        const Transfer = transfers.ScopeTransfer(Record, owner, live);
+        fn owner(self: *Record) *external.Ownership {
             return &self.ownership;
         }
-        fn live(self: *Cell) bool {
+        fn live(self: *Record) bool {
             return self.phase == .open;
         }
-        pub fn resourceAllocator(self: *Cell) std.mem.Allocator {
+        pub fn resourceAllocator(self: *Record) std.mem.Allocator {
             return self.issuer.allocator();
         }
-        pub fn resourceInitialization(_: *Cell) resource.Initialization {
+        pub fn resourceInitialization(_: *Record) resource.Initialization {
             return .ready;
         }
-        pub fn resourceShutdown(_: *Cell) resource.Shutdown {
+        pub fn resourceShutdown(_: *Record) resource.Shutdown {
             return .unsupported;
         }
-        pub fn resourceJoined(self: *Cell) bool {
+        pub fn resourceJoined(self: *Record) bool {
             std.Io.Threaded.mutexLockUncancelable(&self.mutex);
             defer std.Io.Threaded.mutexUnlock(&self.mutex);
             return self.phase == .closed;
         }
-        pub fn resourceSource(self: *Cell) external.ReadinessSource {
-            return external.readinessSource(Cell, self, 0);
+        pub fn resourceSource(self: *Record) external.ReadinessSource {
+            return external.readinessSource(Record, self, 0);
         }
-        pub fn retainReadiness(self: *Cell) void {
+        pub fn retainReadiness(self: *Record) void {
             _ = self.refs.fetchAdd(1, .monotonic);
         }
-        pub fn releaseReadiness(self: *Cell) void {
+        pub fn releaseReadiness(self: *Record) void {
             if (self.refs.fetchSub(1, .acq_rel) != 1) return;
             const issuer = self.issuer;
             issuer.allocator().destroy(self);
             issuer.release();
         }
-        pub fn retainExternalMember(self: *Cell) void {
+        pub fn retainExternalMember(self: *Record) void {
             self.retainReadiness();
         }
-        pub fn releaseExternalMember(self: *Cell) void {
+        pub fn releaseExternalMember(self: *Record) void {
             self.releaseReadiness();
         }
-        pub fn releasePort(self: *Cell) void {
+        pub fn releasePort(self: *Record) void {
             self.releaseReadiness();
         }
-        pub fn cancelExternalMember(self: *Cell, scope: *external.ScopeIdentity) void {
+        pub fn cancelExternalMember(self: *Record, scope: *external.ScopeIdentity) void {
             self.close(scope);
         }
-        pub fn resourceClose(self: *Cell) void {
+        pub fn resourceClose(self: *Record) void {
             self.close(null);
         }
-        fn close(self: *Cell, scope: ?*external.ScopeIdentity) void {
+        fn close(self: *Record, scope: ?*external.ScopeIdentity) void {
             std.Io.Threaded.mutexLockUncancelable(&self.mutex);
             const authorized = if (scope) |token| self.ownership.authorizesCancellation(token) or
                 (self.dependency == .attached and self.dependency.attached.membership.authorizesCancellation(token)) else true;
@@ -105,13 +122,13 @@ fn Handle(comptime Object: type) type {
             }
             if (access) |authority| fs.retireHandle(authority, self, &self.retirement);
         }
-        fn closingGroupLocked(self: *Cell) ?*scheduler.ExternalGroup {
+        fn closingGroupLocked(self: *Record) ?*scheduler.ExternalGroup {
             if (self.children != .open) return null;
             const group = self.children.open;
             group.retain();
             return group;
         }
-        pub fn childrenClosed(self: *Cell) void {
+        pub fn childrenClosed(self: *Record) void {
             std.Io.Threaded.mutexLockUncancelable(&self.mutex);
             const completed = self.children.open;
             self.children = .{ .closed = completed };
@@ -120,7 +137,7 @@ fn Handle(comptime Object: type) type {
             std.Io.Threaded.mutexUnlock(&self.mutex);
             if (access) |authority| fs.retireHandle(authority, self, &self.retirement);
         }
-        fn childGroup(self: *Cell, scope: *scheduler.TaskScope) error{ OutOfMemory, ScopeClosing }!*scheduler.ExternalGroup {
+        fn childGroup(self: *Record, scope: *scheduler.TaskScope) error{ OutOfMemory, ScopeClosing }!*scheduler.ExternalGroup {
             std.Io.Threaded.mutexLockUncancelable(&self.mutex);
             if (self.phase != .open) {
                 std.Io.Threaded.mutexUnlock(&self.mutex);
@@ -133,7 +150,7 @@ fn Handle(comptime Object: type) type {
                 return group;
             }
             std.Io.Threaded.mutexUnlock(&self.mutex);
-            const candidate = try scheduler.ExternalGroup.create(scope.scheduler, Cell, self);
+            const candidate = try scheduler.ExternalGroup.create(scope.scheduler, Record, self);
             std.Io.Threaded.mutexLockUncancelable(&self.mutex);
             if (self.phase != .open) {
                 std.Io.Threaded.mutexUnlock(&self.mutex);
@@ -147,9 +164,9 @@ fn Handle(comptime Object: type) type {
             if (chosen != candidate) candidate.release();
             return chosen;
         }
-        fn attachDependency(self: *Cell, group: *scheduler.ExternalGroup) error{ OutOfMemory, ScopeClosing }!void {
+        fn attachDependency(self: *Record, group: *scheduler.ExternalGroup) error{ OutOfMemory, ScopeClosing }!void {
             const Publication = struct {
-                cell: *Cell,
+                cell: *Record,
                 group: *scheduler.ExternalGroup,
                 pub fn lock(p: *@This()) void {
                     std.Io.Threaded.mutexLockUncancelable(&p.cell.mutex);
@@ -167,17 +184,17 @@ fn Handle(comptime Object: type) type {
             };
             var publication: Publication = .{ .cell = self, .group = group };
             var incoming: [16]?external.ScopeMember = @splat(null);
-            incoming[0] = external.scopeMember(Cell, self);
+            incoming[0] = external.scopeMember(Record, self);
             if (!try group.publish(incoming, &publication)) return error.ScopeClosing;
         }
-        fn beginRetirementLocked(self: *Cell) ?*external.FilesystemAccess {
+        fn beginRetirementLocked(self: *Record) ?*external.FilesystemAccess {
             if (self.phase != .closing or self.phase.closing.leases != 0 or self.children == .open) return null;
             const active = self.phase.closing;
             self.phase = .{ .retiring = active };
             self.retainReadiness();
             return active.access;
         }
-        fn releaseLease(self: *Cell) void {
+        fn releaseLease(self: *Record) void {
             std.Io.Threaded.mutexLockUncancelable(&self.mutex);
             switch (self.phase) {
                 .open, .sealing => |*active| active.leases -= 1,
@@ -189,7 +206,7 @@ fn Handle(comptime Object: type) type {
             std.Io.Threaded.mutexUnlock(&self.mutex);
             if (access) |authority| @import("filesystem_port.zig").retireHandle(authority, self, &self.retirement);
         }
-        pub fn advanceRetirement(_: *heap.ReleaseDomain, _: std.mem.Allocator, self: *Cell) bool {
+        pub fn advanceRetirement(_: *heap.ReleaseDomain, _: std.mem.Allocator, self: *Record) bool {
             if (Object == *Stage or Object == *Stream) {
                 if (!self.phase.retiring.object.cleanupStep()) return false;
             } else self.phase.retiring.object.close(self.io);
@@ -211,10 +228,10 @@ fn Handle(comptime Object: type) type {
             self.releaseReadiness();
             return true;
         }
-        pub fn registerReadiness(self: *Cell, key: u64, target: external.WakeTarget) external.RegisterError!external.RegisterResult {
-            return external.WaitList(Cell).register(self, key, target);
+        pub fn registerReadiness(self: *Record, key: u64, target: external.WakeTarget) external.RegisterError!external.RegisterResult {
+            return external.WaitList(Record).register(self, key, target);
         }
-        pub fn readyLocked(self: *Cell, key: u64) bool {
+        pub fn readyLocked(self: *Record, key: u64) bool {
             if (Object == *Stream) {
                 if (key == 2) return self.phase != .open or self.writes.hasCapacity(16);
                 if (key >= 3) {
@@ -224,23 +241,23 @@ fn Handle(comptime Object: type) type {
             }
             return self.phase == .closed or (key == 1 and self.phase == .sealing and self.phase.sealing.leases == 0 and self.children != .open);
         }
-        pub fn wakeReasonLocked(_: *Cell, _: u64) external.Wake {
+        pub fn wakeReasonLocked(_: *Record, _: u64) external.Wake {
             return .ready;
         }
-        pub fn prepareScopeTransfer(self: *Cell, from: *heap.ScopeIdentity, to: *heap.ScopeIdentity) heap.PortTransferError!void {
+        pub fn prepareScopeTransfer(self: *Record, from: *heap.ScopeIdentity, to: *heap.ScopeIdentity) heap.PortTransferError!void {
             return Transfer.prepare(self, from, to);
         }
-        pub fn commitScopeTransfer(self: *Cell) void {
+        pub fn commitScopeTransfer(self: *Record) void {
             Transfer.commit(self);
         }
-        pub fn abortScopeTransfer(self: *Cell) void {
+        pub fn abortScopeTransfer(self: *Record) void {
             Transfer.abort(self);
         }
     };
 }
-const DirectoryCell = Handle(std.Io.Dir);
-const StageCell = Handle(*Stage);
-const StreamCell = Handle(*Stream);
+const DirectoryRecord = Handle(std.Io.Dir);
+const StageRecord = Handle(*Stage);
+const StreamRecord = Handle(*Stream);
 const Enumeration = struct {
     dir: std.Io.Dir,
     iterator: std.Io.Dir.Iterator,
@@ -248,16 +265,18 @@ const Enumeration = struct {
         self.dir.close(io);
     }
 };
-const EnumerationCell = Handle(Enumeration);
+const EnumerationRecord = Handle(Enumeration);
 pub const Entry = struct { name: [std.Io.Dir.max_name_bytes]u8, length: usize, kind: fs.EntryKind };
 pub const Next = union(enum) { pending, end, entry: Entry, failed: fs.Reason, closed };
 
 pub fn isEnumeration(item: Value) bool {
-    return resource.Resource.project(EnumerationCell, item) != null;
+    return resource.Resource.project(EnumerationRecord, item) != null;
 }
 
-/// Consumes dir on either outcome. A staging owner's closure also joins any
-/// enumeration opened through its roots or dependent descendants.
+/// Creates an enumeration resource for `dir`. This function takes ownership of
+/// `dir` on success and on failure. When `parent` is a staging directory or
+/// one of its dependent descendants, closing the staging directory also waits
+/// for this enumeration to close.
 pub fn adoptEnumeration(access: *external.FilesystemAccess, scope: *scheduler.TaskScope, dir: std.Io.Dir, parent: Value) error{ OutOfMemory, ScopeClosing }!Value {
     const group = dependentGroup(parent, scope) catch |err| {
         dir.close(fs.hostIo(access));
@@ -267,10 +286,11 @@ pub fn adoptEnumeration(access: *external.FilesystemAccess, scope: *scheduler.Ta
     return adoptHandle(Enumeration, access, scope, .{ .dir = dir, .iterator = dir.iterate() }, group);
 }
 
-/// Advances at most one directory entry. Names are copied before unlocking;
-/// callers own their result independently of later reads or resource closure.
+/// Reads at most one directory entry. The entry's name is copied before the
+/// lock is released, so the caller's result stays valid after later reads and
+/// after the resource closes.
 pub fn next(item: Value) Next {
-    const cell = resource.Resource.project(EnumerationCell, item) orelse return .closed;
+    const cell = resource.Resource.project(EnumerationRecord, item) orelse return .closed;
     std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
     defer std.Io.Threaded.mutexUnlock(&cell.mutex);
     if (cell.phase != .open) return .closed;
@@ -289,8 +309,10 @@ pub fn next(item: Value) Next {
     return .{ .entry = result };
 }
 
-/// Consumes the directory on success and failure. The issuer survives escaped
-/// closed language values; operational scope membership ends only after close.
+/// Creates a directory resource for `dir`. This function takes ownership of
+/// `dir` on success and on failure. The issuer identity stays alive while a
+/// program still holds a closed resource value. The resource's task scope
+/// membership ends only after the resource closes.
 pub fn adopt(access: *external.FilesystemAccess, scope: *scheduler.TaskScope, dir: std.Io.Dir) error{ OutOfMemory, ScopeClosing }!Value {
     return adoptHandle(std.Io.Dir, access, scope, dir, null);
 }
@@ -299,16 +321,17 @@ pub fn adoptLock(access: *external.FilesystemAccess, scope: *scheduler.TaskScope
     return adoptHandle(std.Io.File, access, scope, file, null);
 }
 
-const FileCell = Handle(std.Io.File);
+const FileRecord = Handle(std.Io.File);
 
-/// A file opened for reading, as `fs.open-reader` returns it: the scope owns
-/// the file through a handle cell exactly as it owns a lock, and the value
-/// the program holds is a reader endpoint over that cell, so `stream.read` and
-/// the words over it apply unchanged and `port.close` closes the file. The
-/// scope closing closes it too; a read after that is `'io`.
+/// A file opened for reading, which `fs.open-reader` returns. The task scope
+/// owns the file through a handle record, in the same way that it owns a
+/// lock. The value that the program holds is a reader endpoint over that
+/// record. Therefore `stream.read` and the words built on it work without
+/// change, and `port.close` closes the file. When the task scope closes, it
+/// also closes the file, and a later read raises an `'io` error.
 pub const FileReader = struct {
     memory: std.mem.Allocator,
-    cell: *FileCell,
+    cell: *FileRecord,
     io: std.Io,
     busy: std.atomic.Value(bool) = .init(false),
     eof: std.atomic.Value(bool) = .init(false),
@@ -370,7 +393,7 @@ pub const FileReader = struct {
 
 /// Consumes the file on either outcome and returns the reader endpoint.
 pub fn adoptReader(access: *external.FilesystemAccess, scope: *scheduler.TaskScope, file: std.Io.File) error{ OutOfMemory, ScopeClosing }!Value {
-    const cell = try adoptCell(std.Io.File, access, scope, file, null);
+    const cell = try adoptRecord(std.Io.File, access, scope, file, null);
     errdefer {
         cell.resourceClose();
         cell.releasePort();
@@ -378,38 +401,40 @@ pub fn adoptReader(access: *external.FilesystemAccess, scope: *scheduler.TaskSco
     const issuer = fs.resourceIssuer(access);
     const reader = try issuer.allocator().create(FileReader);
     errdefer issuer.allocator().destroy(reader);
-    // The endpoint takes over the cell's creation reference, as a resource
-    // value would; the scope holds its own through publication.
+    // The endpoint takes over the reference that creating the record
+    // returned, as a resource value would. The task scope holds its own
+    // reference, which it took when the record was published.
     reader.* = .{ .memory = issuer.allocator(), .cell = cell, .io = fs.hostIo(access) };
     return try endpoints.Endpoint.create(FileReader, .reader, issuer.next(), reader);
 }
 
-// Consumes the object on either outcome.
+// Creates a resource value for `dir`. This function takes ownership of `dir`
+// on success and on failure.
 fn adoptHandle(comptime Object: type, access: *external.FilesystemAccess, scope: *scheduler.TaskScope, dir: Object, dependent: ?*scheduler.ExternalGroup) error{ OutOfMemory, ScopeClosing }!Value {
-    const ResourceCell = Handle(Object);
-    const cell = try adoptCell(Object, access, scope, dir, dependent);
-    return resource.Resource.create(ResourceCell, .direct, cell.issuer.next(), cell) catch |err| {
+    const ResourceRecord = Handle(Object);
+    const cell = try adoptRecord(Object, access, scope, dir, dependent);
+    return resource.Resource.create(ResourceRecord, .direct, cell.issuer.next(), cell) catch |err| {
         cell.resourceClose();
         cell.releasePort();
         return err;
     };
 }
 
-/// The scope-owned cell behind every handle resource: created, published
-/// into the scope, and attached to its parent's group. The caller wraps it
-/// as a resource value or as an endpoint. Consumes the object on either
-/// outcome.
-fn adoptCell(comptime Object: type, access: *external.FilesystemAccess, scope: *scheduler.TaskScope, dir: Object, dependent: ?*scheduler.ExternalGroup) error{ OutOfMemory, ScopeClosing }!*Handle(Object) {
+/// Creates the handle record behind every handle resource, publishes it into
+/// `scope`, and attaches it to its parent's group. The caller wraps the record
+/// as a resource value or as an endpoint. This function takes ownership of
+/// `dir` on success and on failure.
+fn adoptRecord(comptime Object: type, access: *external.FilesystemAccess, scope: *scheduler.TaskScope, dir: Object, dependent: ?*scheduler.ExternalGroup) error{ OutOfMemory, ScopeClosing }!*Handle(Object) {
     const issuer = @import("filesystem_port.zig").resourceIssuer(access);
     const io = @import("filesystem_port.zig").hostIo(access);
-    const ResourceCell = Handle(Object);
-    const cell = issuer.allocator().create(ResourceCell) catch |err| {
+    const ResourceRecord = Handle(Object);
+    const cell = issuer.allocator().create(ResourceRecord) catch |err| {
         if (Object == *Stage or Object == *Stream) dir.retire() else dir.close(io);
         return err;
     };
     issuer.retain();
     cell.* = .{ .issuer = issuer, .allocator = issuer.allocator(), .io = io, .phase = .{ .open = .{ .object = dir, .access = access } }, .writes = if (Object == *Stream) .init(&cell.mutex) else {} };
-    transfers.publishScope(ResourceCell, cell, scope, ResourceCell.owner) catch |err| {
+    transfers.publishScope(ResourceRecord, cell, scope, ResourceRecord.owner) catch |err| {
         cell.resourceClose();
         cell.releasePort();
         return err;
@@ -423,14 +448,15 @@ fn adoptCell(comptime Object: type, access: *external.FilesystemAccess, scope: *
 }
 
 pub fn isDirectory(item: Value) bool {
-    return resource.Resource.project(DirectoryCell, item) != null or isStage(item);
+    return resource.Resource.project(DirectoryRecord, item) != null or isStage(item);
 }
 
 pub fn isStage(item: Value) bool {
-    return resource.Resource.project(StageCell, item) != null;
+    return resource.Resource.project(StageRecord, item) != null;
 }
 
-/// Consumes the private stage on either outcome.
+/// Creates a resource for a private staging directory. This function takes
+/// ownership of `stage` on success and on failure.
 pub fn adoptStage(access: *external.FilesystemAccess, scope: *scheduler.TaskScope, stage: *Stage, parent: Value) error{ OutOfMemory, ScopeClosing }!Value {
     const group = dependentGroup(parent, scope) catch |err| {
         stage.retire();
@@ -440,8 +466,10 @@ pub fn adoptStage(access: *external.FilesystemAccess, scope: *scheduler.TaskScop
     return adoptHandle(*Stage, access, scope, stage, group);
 }
 
-/// Consumes dir on either outcome. Descendants of staging share its permanent
-/// dependency group even if their task ownership is transferred.
+/// Creates a resource for a child directory of `parent`. This function takes
+/// ownership of `dir` on success and on failure. A descendant of a staging
+/// directory stays in the staging directory's dependency group permanently,
+/// even if its task scope ownership is transferred.
 pub fn adoptChild(access: *external.FilesystemAccess, scope: *scheduler.TaskScope, dir: std.Io.Dir, parent: Value) error{ OutOfMemory, ScopeClosing }!Value {
     const group = dependentGroup(parent, scope) catch |err| {
         dir.close(fs.hostIo(access));
@@ -451,8 +479,10 @@ pub fn adoptChild(access: *external.FilesystemAccess, scope: *scheduler.TaskScop
     return adoptHandle(std.Io.Dir, access, scope, dir, group);
 }
 
-/// Consumes a stream on either outcome. Its root lease joins directory close;
-/// permanent staging dependency also survives a task transfer.
+/// Creates a resource for a streamed file. This function takes ownership of
+/// `stream` on success and on failure. Closing the parent directory waits for
+/// the stream's root selection to be released. The stream's dependency on a
+/// staging directory also stays in place after a task scope transfer.
 pub fn adoptStream(access: *external.FilesystemAccess, scope: *scheduler.TaskScope, stream: *Stream, parent: Value) error{ OutOfMemory, ScopeClosing }!Value {
     const group = dependentGroup(parent, scope) catch |err| {
         stream.retire();
@@ -463,33 +493,33 @@ pub fn adoptStream(access: *external.FilesystemAccess, scope: *scheduler.TaskSco
 }
 
 pub fn isStream(item: Value) bool {
-    return resource.Resource.project(StreamCell, item) != null;
+    return resource.Resource.project(StreamRecord, item) != null;
 }
 
 const WriteResult = union(enum) { written, pending, failed: fs.Reason };
 const WritePreparation = union(enum) { ready, pending, failed: fs.Reason };
-const WriterLane = @import("port_controller.zig").Lane(StreamCell, .writer, .{
+const WriterLane = @import("port_controller.zig").Lane(StreamRecord, .writer, .{
     .retain = retainWriter,
     .release = releaseWriter,
     .write = writeStreamLocked,
     .notify = notifyStreamLocked,
     .source = writerSource,
 });
-fn retainWriter(cell: *StreamCell) void {
+fn retainWriter(cell: *StreamRecord) void {
     cell.phase.open.leases += 1;
     cell.retainReadiness();
 }
-fn releaseWriter(cell: *StreamCell) void {
+fn releaseWriter(cell: *StreamRecord) void {
     cell.releaseLease();
     cell.releaseReadiness();
 }
-fn notifyStreamLocked(cell: *StreamCell) void {
+fn notifyStreamLocked(cell: *StreamRecord) void {
     cell.waits.notifyLocked(cell);
 }
-fn writerSource(cell: *StreamCell, key: u64) external.ReadinessSource {
-    return external.readinessSource(StreamCell, cell, key);
+fn writerSource(cell: *StreamRecord, key: u64) external.ReadinessSource {
+    return external.readinessSource(StreamRecord, cell, key);
 }
-fn writeStreamLocked(cell: *StreamCell, active: bool, bytes: []const u8) WritePreparation {
+fn writeStreamLocked(cell: *StreamRecord, active: bool, bytes: []const u8) WritePreparation {
     const stream = switch (cell.phase) {
         .open, .sealing => |current| current.object,
         .closing, .retiring, .closed => return .{ .failed = .io },
@@ -500,7 +530,7 @@ fn writeStreamLocked(cell: *StreamCell, active: bool, bytes: []const u8) WritePr
 }
 
 pub const WriteClaim = opaque {
-    const State = struct { cell: *StreamCell, stream: *Stream, permit: *WriterLane.Writer, complete: bool = false };
+    const State = struct { cell: *StreamRecord, stream: *Stream, permit: *WriterLane.Writer, complete: bool = false };
     fn state(self: *WriteClaim) *State {
         return @ptrCast(@alignCast(self));
     }
@@ -540,7 +570,8 @@ pub const WriteClaim = opaque {
         owned.complete = true;
         return .written;
     }
-    /// Consumes the claim. Interrupted construction poisons future publication.
+    /// Destroys the claim. If the write did not complete, the stream is marked
+    /// as failed, so the file can never be published.
     pub fn deinit(self: *WriteClaim) void {
         const owned = self.state();
         const permit = owned.permit;
@@ -553,7 +584,7 @@ pub const WriteClaim = opaque {
 
 pub const WriteAdmission = union(enum) { claimed: *WriteClaim, pending: external.ReadinessSource, failed: fs.Reason, closed };
 pub fn acquireWrite(item: Value) error{OutOfMemory}!WriteAdmission {
-    const cell = resource.Resource.project(StreamCell, item) orelse return .closed;
+    const cell = resource.Resource.project(StreamRecord, item) orelse return .closed;
     var candidate: ?*WriteClaim.State = try cell.resourceAllocator().create(WriteClaim.State);
     defer if (candidate) |owned| cell.resourceAllocator().destroy(owned);
     var prepared: ?*WriterLane.Prepared = try cell.writes.prepare(cell.resourceAllocator());
@@ -563,7 +594,7 @@ pub fn acquireWrite(item: Value) error{OutOfMemory}!WriteAdmission {
     if (cell.phase != .open) return .closed;
     const stream = cell.phase.open.object;
     if (stream.failure()) |reason| return .{ .failed = reason };
-    const permit = prepared.?.admitWriter(cell, 16) orelse return .{ .pending = external.readinessSource(StreamCell, cell, 2) };
+    const permit = prepared.?.admitWriter(cell, 16) orelse return .{ .pending = external.readinessSource(StreamRecord, cell, 2) };
     prepared = null;
     const owned = candidate.?;
     owned.* = .{ .cell = cell, .stream = stream, .permit = permit };
@@ -572,8 +603,8 @@ pub fn acquireWrite(item: Value) error{OutOfMemory}!WriteAdmission {
 }
 
 fn dependentGroup(parent: Value, scope: *scheduler.TaskScope) error{ OutOfMemory, ScopeClosing }!?*scheduler.ExternalGroup {
-    if (resource.Resource.project(StageCell, parent)) |stage| return try stage.childGroup(scope);
-    const cell = resource.Resource.project(DirectoryCell, parent) orelse return null;
+    if (resource.Resource.project(StageRecord, parent)) |stage| return try stage.childGroup(scope);
+    const cell = resource.Resource.project(DirectoryRecord, parent) orelse return null;
     std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
     defer std.Io.Threaded.mutexUnlock(&cell.mutex);
     if (cell.phase != .open) return error.ScopeClosing;
@@ -585,17 +616,20 @@ fn dependentGroup(parent: Value, scope: *scheduler.TaskScope) error{ OutOfMemory
 }
 
 pub const Commit = union(enum) { pending: external.ReadinessSource, failed: fs.Reason, committed, closed };
-/// Seals admission before waiting. Failure retains a sealed private stage;
-/// closing that value joins rollback. Success cannot subsequently roll back.
+/// Publishes a staging directory under its destination name. The function
+/// stops admitting new operations before it waits for existing ones. On
+/// failure, the value still holds the sealed private stage, and closing that
+/// value waits for the rollback. After success, the publication cannot be
+/// rolled back.
 pub fn commit(item: Value) Commit {
-    const cell = resource.Resource.project(StageCell, item) orelse return .closed;
-    return commitCell(StageCell, cell);
+    const cell = resource.Resource.project(StageRecord, item) orelse return .closed;
+    return commitCell(StageRecord, cell);
 }
 pub fn commitFile(item: Value) Commit {
-    const cell = resource.Resource.project(StreamCell, item) orelse return .closed;
-    return commitCell(StreamCell, cell);
+    const cell = resource.Resource.project(StreamRecord, item) orelse return .closed;
+    return commitCell(StreamRecord, cell);
 }
-fn commitCell(comptime Cell: type, cell: *Cell) Commit {
+fn commitCell(comptime Record: type, cell: *Record) Commit {
     std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
     if (cell.phase == .open) {
         const active = cell.phase.open;
@@ -612,9 +646,10 @@ fn commitCell(comptime Cell: type, cell: *Cell) Commit {
             g.close();
             g.release();
         }
-        return .{ .pending = external.readinessSource(Cell, cell, 1) };
+        return .{ .pending = external.readinessSource(Record, cell, 1) };
     }
-    // This fixed namespace operation is serialized with cancellation.
+    // The rename is a single fixed operation, and it runs under the lock, so
+    // it cannot interleave with cancellation.
     const failure = cell.phase.sealing.object.commit();
     std.Io.Threaded.mutexUnlock(&cell.mutex);
     if (failure) |reason| return .{ .failed = reason };
@@ -622,7 +657,7 @@ fn commitCell(comptime Cell: type, cell: *Cell) Commit {
     return .committed;
 }
 
-const Origin = union(enum) { directory: *DirectoryCell, stage: *StageCell };
+const Origin = union(enum) { directory: *DirectoryRecord, stage: *StageRecord };
 const LeaseState = struct { origin: Origin, io: std.Io, dir: std.Io.Dir };
 pub const Lease = opaque {
     fn state(self: *Lease) *LeaseState {
@@ -644,17 +679,17 @@ pub const Lease = opaque {
     }
 };
 pub fn acquire(item: Value) error{ OutOfMemory, Closed, Io }!*Lease {
-    if (resource.Resource.project(DirectoryCell, item)) |cell| return acquireCell(DirectoryCell, cell, .{ .directory = cell });
-    if (resource.Resource.project(StageCell, item)) |cell| return acquireCell(StageCell, cell, .{ .stage = cell });
+    if (resource.Resource.project(DirectoryRecord, item)) |cell| return acquireRecord(DirectoryRecord, cell, .{ .directory = cell });
+    if (resource.Resource.project(StageRecord, item)) |cell| return acquireRecord(StageRecord, cell, .{ .stage = cell });
     return error.Closed;
 }
-fn acquireCell(comptime Cell: type, cell: *Cell, origin: Origin) error{ OutOfMemory, Closed, Io }!*Lease {
+fn acquireRecord(comptime Record: type, cell: *Record, origin: Origin) error{ OutOfMemory, Closed, Io }!*Lease {
     const owned = try cell.issuer.allocator().create(LeaseState);
     errdefer cell.issuer.allocator().destroy(owned);
     std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
     defer std.Io.Threaded.mutexUnlock(&cell.mutex);
     if (cell.phase != .open) return error.Closed;
-    const root = if (Cell == StageCell) cell.phase.open.object.directory() else cell.phase.open.object;
+    const root = if (Record == StageRecord) cell.phase.open.object.directory() else cell.phase.open.object;
     const dir = root.openDir(cell.io, ".", .{ .iterate = true }) catch return error.Io;
     cell.retainReadiness();
     cell.phase.open.leases += 1;

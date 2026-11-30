@@ -1,11 +1,13 @@
-//! The installer for the kernel surface. `install` publishes the core kernel
-//! families; module-backed random draws and `str.format` enter through their
-//! qualified exports.
+//! Installs the kernel words. `install` defines the core kernel families in
+//! core. The random draws and `str.format` are not installed here, because
+//! their modules export them under qualified names.
 //!
-//! Each family's operations are one enum in `kernel_support`, the same one its
-//! installer iterates. How an operation runs for an operand shape is the
-//! kernel's own code: a typed shape runs through `support.Kernel`, which the
-//! source audit enforces, and every other shape states its reason there.
+//! Each kernel family declares its operations as one enum in `kernel_support`,
+//! and the family's installer iterates that same enum. Each kernel's own code
+//! decides how an operation runs for a given operand shape. A typed operand
+//! shape runs through `support.Kernel`, and the source audit enforces this.
+//! For every other shape, the kernel's code states why it does not use
+//! `support.Kernel`.
 const std = @import("std");
 const env = @import("env.zig");
 pub const support = @import("kernel_support.zig");
@@ -22,8 +24,10 @@ pub const Registry = struct {
     pub const entries = @import("idioms.zig").registry;
 };
 
-// Every phrase head must be a kernel word: only kernel families bind their
-// primitives through `support.headed`, so a head outside them would never ask.
+// The first word of every idiom must be a kernel word. Only the kernel families
+// bind their primitives through `support.headed`, and only a primitive bound
+// that way checks whether the following words continue an idiom. An idiom that
+// starts with any other word would therefore never be recognized.
 comptime {
     @setEvalBranchQuota(100_000);
     const families = .{

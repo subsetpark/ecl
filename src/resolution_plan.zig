@@ -1,5 +1,6 @@
-//! What one finite-iteration call remembers for the word positions of its
-//! quotation, stored so that no step does work in proportion to the quotation.
+//! The record that one finite-iteration call keeps for the word positions of
+//! its quotation. The record is stored so that no step does work in proportion
+//! to the length of the quotation.
 const std = @import("std");
 const heap = @import("heap.zig");
 const value = @import("value.zig");
@@ -8,45 +9,51 @@ const Value = value.Value;
 const Header = value.ListHandle;
 const IdiomRequest = machine.IdiomRequest;
 
-/// What a word position of the quotation holds: for a word that offers a
-/// phrase to idiom recognition, the first phrase it offered in the latest
-/// publication it ran in and what recognition made of it.
+/// The record for one word position of the quotation. When the word at that
+/// position submits a phrase to idiom recognition, the record holds the first
+/// phrase that the word submitted during the latest publication it ran in,
+/// together with the result of recognition. Otherwise the record is null.
 pub const PlanEntry = ?OfferedMatch;
 
-/// The registry entry whose pattern an offered phrase matched, or none, with
-/// what the match captured from the phrase. Whether the entry applies still
-/// depends on each application's operands.
+/// The idiom registry entry whose pattern a submitted phrase matched, or none,
+/// together with the values that the match captured from the phrase. Whether
+/// the entry applies still depends on the operands of each application.
 pub const OfferedMatch = struct {
-    /// Which recognition the phrase was offered to: a dispatched word at one
-    /// position may offer the same phrase to a different one.
+    /// The kind of recognition that the phrase was submitted to. This is
+    /// recorded because a word dispatched at one position may submit the same
+    /// phrase to a different kind of recognition.
     request: IdiomRequest,
-    /// Retained, so a later phrase at the same address is this one.
+    /// The phrase, which this record retains. Because the record holds a
+    /// reference, a later phrase at the same address is this same phrase.
     phrase: *Header,
     entry: ?u16,
     constant: ?Value,
     active_word: ?u32,
     active_index: ?u32,
-    /// The publication the phrase's words were read under. A match says
-    /// what they denoted then, so it answers only while this is current.
+    /// The publication that was current when the phrase's words were read.
+    /// A match describes what the words referred to at that time, so the
+    /// match is valid only while this publication is still current.
     publication: u64,
 };
 
-/// What one finite-iteration call remembers for the words of its quotation:
-/// the idiom match of a phrase a word offered, reused by every later
-/// application in the same publication. Each word still resolves when it is
-/// reached, so a redefinition made while the call runs reaches its next
-/// element.
+/// The record that one finite-iteration call keeps for the words of its
+/// quotation. For each word that submits a phrase, the plan stores the idiom
+/// match, and every later application in the same publication reuses it. Each
+/// word is still resolved when execution reaches it, so a redefinition made
+/// while the call runs takes effect from the call's next element.
 pub const ResolutionPlan = struct {
-    /// Borrowed: the combinator owns its quotation for the whole call.
+    /// The quotation, borrowed because the combinator holds it for the whole
+    /// call.
     code: *Header,
-    /// Allocated at the first entry.
+    /// The entries, allocated when the first entry is requested.
     tree: ?*PlanTree = null,
 
     pub fn init(code: *Header) ResolutionPlan {
         return .{ .code = code };
     }
 
-    /// The entry for word position `index`, made on first use.
+    /// Returns the entry for word position `index`, and creates it on first
+    /// use.
     pub fn entry(self: *ResolutionPlan, allocator: std.mem.Allocator, index: u32) error{OutOfMemory}!*PlanEntry {
         const tree = self.tree orelse made: {
             const fresh = try allocator.create(PlanTree);
@@ -57,8 +64,8 @@ pub const ResolutionPlan = struct {
         return tree.entry(index);
     }
 
-    /// Hands the entries to the release domain, which frees them a page or a
-    /// node per turn.
+    /// Passes the entries to the release domain, which frees them one page or
+    /// one node per step.
     pub fn retire(self: *ResolutionPlan, releases: *heap.ReleaseDomain, _: std.mem.Allocator) void {
         const tree = self.tree orelse return;
         self.tree = null;
@@ -66,33 +73,35 @@ pub const ResolutionPlan = struct {
     }
 };
 
-/// A plan's entries by word position: pages of `page_len` entries under
-/// `fanout`-way nodes, as many levels as the quotation's length needs. Every
-/// node and page is allocated and cleared, a constant amount of work, by the
-/// first entry that needs it, so no step does work in proportion to the
-/// quotation, and a plan has no capacity.
+/// A plan's entries, indexed by word position. The entries are stored in pages
+/// of `page_len` entries under nodes with `fanout` children, with as many node
+/// levels as the quotation's length needs. The first entry request that needs
+/// a node or a page allocates and clears it, which is a constant amount of
+/// work. As a result, no step does work in proportion to the length of the
+/// quotation, and a plan has no fixed capacity.
 const PlanTree = struct {
     const page_bits = 4;
     const page_len = 1 << page_bits;
     const fanout_bits = 6;
     const fanout = 1 << fanout_bits;
-    /// Enough levels for any u32 position.
+    /// The number of node levels that covers any u32 position.
     const max_depth = (32 - page_bits + fanout_bits - 1) / fanout_bits;
     const Page = [page_len]PlanEntry;
-    /// A node one level above the pages holds pages; any higher node holds
-    /// nodes.
+    /// An interior node. A node one level above the pages holds pages, and
+    /// any higher node holds nodes.
     const Node = struct {
         nodes: [fanout]?*Node = @splat(null),
         pages: [fanout]?*Page = @splat(null),
     };
 
     allocator: std.mem.Allocator,
-    /// Node levels above the pages: zero when one page covers the code.
+    /// The number of node levels above the pages, or zero when one page
+    /// covers the quotation.
     depth: u8,
     root_page: ?*Page = null,
     root_node: ?*Node = null,
     retirement: heap.ReleaseDomain.Retirement = .{},
-    /// Retirement's descent, one node per level.
+    /// The path that retirement is descending, with one node per level.
     // SAFETY: only the first `stack_len` frames are read, each written first.
     stack: [max_depth]struct { node: *Node, next: u8 } = undefined,
     stack_len: u8 = 0,
@@ -104,19 +113,19 @@ const PlanTree = struct {
         return @intCast((bits - page_bits + fanout_bits - 1) / fanout_bits);
     }
 
-    fn page(self: *PlanTree, slot: *?*Page) error{OutOfMemory}!*Page {
-        if (slot.*) |held| return held;
+    fn page(self: *PlanTree, link: *?*Page) error{OutOfMemory}!*Page {
+        if (link.*) |held| return held;
         const fresh = try self.allocator.create(Page);
         fresh.* = @splat(null);
-        slot.* = fresh;
+        link.* = fresh;
         return fresh;
     }
 
-    fn node(self: *PlanTree, slot: *?*Node) error{OutOfMemory}!*Node {
-        if (slot.*) |held| return held;
+    fn node(self: *PlanTree, link: *?*Node) error{OutOfMemory}!*Node {
+        if (link.*) |held| return held;
         const fresh = try self.allocator.create(Node);
         fresh.* = .{};
-        slot.* = fresh;
+        link.* = fresh;
         return fresh;
     }
 
@@ -134,12 +143,13 @@ const PlanTree = struct {
 
     fn retirePage(self: *PlanTree, releases: *heap.ReleaseDomain, held: *Page) void {
         for (held) |*planned| {
-            if (planned.*) |offered| releases.releaseHeader(offered.phrase);
+            if (planned.*) |candidate| releases.releaseHeader(candidate.phrase);
         }
         self.allocator.destroy(held);
     }
 
-    /// One page or one node edge per call.
+    /// Retires one page or one node edge per call. Returns true when the
+    /// tree has been freed.
     pub fn advanceRetirement(releases: *heap.ReleaseDomain, _: std.mem.Allocator, self: *PlanTree) bool {
         if (!self.retiring) {
             self.retiring = true;

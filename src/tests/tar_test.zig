@@ -112,8 +112,8 @@ fn readSource(bytes: []const u8) ![]u8 {
 const Scratch = struct {
     directory: std.testing.TmpDir,
     path: [:0]u8,
-    /// Backing storage for `filesystem`, so the returned configuration borrows this
-    /// value rather than a temporary.
+    /// Backing storage for `filesystem`, so that the returned configuration
+    /// refers to this value rather than to a temporary.
     root_storage: [1]filesystem_module.Root,
     limits: filesystem_module.Limits = .{},
 
@@ -524,8 +524,9 @@ test "tar: allocation and filesystem failures never publish a destination" {
     try scratch.expectAbsent("missing-parent");
     try scratch.expectEntryCount(0);
 
-    // A destination whose parent is a symlink escaping the root is refused
-    // at the directory handle, not by inspecting the path text.
+    // The unpack refuses a destination whose parent is a symlink that points
+    // outside the root. The refusal comes from the directory handle, not from
+    // an inspection of the path text.
     try scratch.directory.dir.symLink(std.testing.io, "..", "up", .{});
     const escaping = try unpackSource(bytes, "up/package");
     defer allocator.free(escaping);

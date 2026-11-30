@@ -1,10 +1,10 @@
 //! Module registration through `@defm`, the single module constructor.
 //!
-//! `@defm` validates its name, runs the body in a fresh unit, and publishes the
-//! resulting image as the registration's new generation. Every test here pins
-//! one publicly observable clause of that contract through the ordinary
-//! `Session` interface — no accessor exposes `ModuleImage`,
-//! `Environment`, or any registry internal.
+//! `@defm` validates its name, runs the body in a new unit, and publishes the
+//! resulting image as the registration's new generation. Each test here checks
+//! one public clause of that contract through the ordinary `Session`
+//! interface. No accessor exposes `ModuleImage`, `Environment`, or any part of
+//! the registry's internals.
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
 const test_heap = @import("test_heap.zig");
@@ -47,9 +47,9 @@ fn expectErrorContains(
     };
 }
 
-/// Run one source and assert the values it left, then drain them: the session
-/// stack persists across submissions, so every assertion starts from an empty
-/// stack and leaves one behind.
+/// Runs one source, checks the values it left, and then pops them. The session
+/// stack persists across submissions, so every assertion starts with an empty
+/// stack and leaves an empty stack behind.
 fn expectStack(runtime: *session.Session, source: []const u8, expected: []const u8) !void {
     try expectOk(runtime, source);
     {
@@ -70,8 +70,9 @@ test "module registration: @defm validates its name before running the body" {
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
 
-    // Each name that can never be published is refused before the body runs:
-    // the body's own failure, which would be `'user`, never appears.
+    // Each name that can never be published is refused before the body runs.
+    // Therefore the body's own failure, which would have kind `'user`, never
+    // appears.
     try expectErrorContains(&runtime, "(\"ran\" fail) `core @defm", &.{
         "kind domain",
         "reserved for the core qualifier",
@@ -91,7 +92,8 @@ test "module registration: @defm validates its name before running the body" {
     });
     try expectEmptyStack(&runtime);
 
-    // With a valid name the body runs, and its failure is the construction's.
+    // With a valid name the body runs, and the body's failure becomes the
+    // construction's failure.
     try expectErrorContains(&runtime, "(\"ran\" fail ((2) `v def)) `ghost @defm", &.{
         "kind user",
         "\"ran\"",
@@ -110,7 +112,7 @@ test "module registration: nested definitions and reloads publish through the re
     try expectStack(&runtime, "(((2) `x def) `inner @defm (inner.x) `get def) `outer @defm outer.get", "2");
     try expectStack(&runtime, "inner.x", "2");
 
-    // Re-definition publishes new code under the same name.
+    // Redefinition publishes new code under the same name.
     try expectStack(&runtime, "((1) `x def) `m @defm ((2) `x def) `m @defm m.x", "2");
 }
 
@@ -136,7 +138,8 @@ test "module registration: a documentation annotation documents the generation i
     try expectStack(&runtime, "7 [1 2] () `doc.plain @defm", "7 [1 2]");
 
     // A module declares no stack effect, so only an exact `(: "text")` is its
-    // annotation; any other list, annotation-shaped or not, is caller data.
+    // annotation. Any other list, whether or not it looks like an annotation,
+    // is the caller's data.
     try expectStack(&runtime, "(-- :) (x -- y) (: 5) ((1) `v def) `doc.data @defm doc.data.v", "(-- :) (x -- y) (: 5) 1");
     try expectErrorContains(&runtime, "`doc.data module-doc", &.{ "kind domain", "no documentation" });
 
@@ -151,8 +154,9 @@ test "module registration: a construction body must leave its stack empty" {
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
 
-    // A module body defines words and keeps no state: anything left on its
-    // stack is refused at completion and nothing is registered.
+    // A module body defines words and keeps no state. Therefore anything left
+    // on its stack is refused when the body completes, and nothing is
+    // registered.
     try expectErrorContains(&runtime, "(1 (2) `x def) `m @defm", &.{ "kind domain", "word @defm", "left 1 value" });
     try expectEmptyStack(&runtime);
     try expectErrorContains(&runtime, "m.x", &.{"kind undefined-word"});
@@ -185,13 +189,13 @@ test "module registration: invocation context comes from the called module" {
     // regardless of which was registered last.
     try expectStack(&runtime, "left.bump left.bump right.bump", "1 1 1");
 
-    // A declared effect is a cross-home contract, and its diagnostic reports the
-    // module that was called.
+    // A declared effect is checked when a call crosses the module boundary, and
+    // the diagnostic reports the module that was called.
     try expectErrorContains(&runtime, "right.liar", &.{ "kind contract", "word right.liar" });
     try expectErrorContains(&runtime, "left.liar", &.{ "kind contract", "word left.liar" });
 
-    // The same call from inside the image is same-home, so no contract check
-    // applies and both modules agree.
+    // The same call from inside the image does not cross the module boundary,
+    // so no effect check applies, and both modules agree.
     try expectStack(&runtime, "left.same-home", "1 2");
     try expectStack(&runtime, "right.same-home", "1 2");
 }
@@ -202,12 +206,13 @@ test "module registration: a diagnostic spells the same word its failure reports
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
 
-    // A module-local word has no interned qualified spelling, so a message
-    // renders one into a scratch buffer while the `word` field is interned
-    // separately. The two must never refer to *different* words: two modules may
-    // define the same local name, so the unqualified atom alone would not say
-    // which one failed. A name long enough to exhaust the scratch is
-    // the case that used to substitute it.
+    // A module-local word has no interned qualified spelling. Therefore the
+    // message renders the qualified spelling into a scratch buffer, while the
+    // `word` field is interned separately. The two must never refer to
+    // *different* words. Two modules may define the same local name, so the
+    // unqualified symbol alone would not identify which word failed. This case
+    // uses a name long enough to exhaust the scratch buffer, because that is
+    // where the message could fall back to the unqualified name.
     const long = &@as([330]u8, @splat('m'));
     const source = "(( -- n ) (1 2) `two def) `" ++ long ++ " @defm " ++ long ++ ".two";
     const failure = switch (try runtime.runUnit("module-registration-test.ecl", source)) {
@@ -220,7 +225,7 @@ test "module registration: a diagnostic spells the same word its failure reports
     const qualified = long ++ ".two";
     try std.testing.expect(std.mem.indexOf(u8, rendered.bytes(), "word " ++ qualified) != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered.bytes(), "\"" ++ qualified ++ " declared") != null);
-    // And the unqualified atom never stands in for it.
+    // The unqualified symbol never replaces the qualified name.
     try std.testing.expect(std.mem.indexOf(u8, rendered.bytes(), "\"two declared") == null);
 }
 
@@ -262,11 +267,10 @@ test "module loader: observation and dispatch require the requested registration
     // A file that declares no module supplies none.
     try expectErrorContains(&runtime, "orphan.answer", &.{ "kind undefined-word", "word orphan.answer" });
 
-    // Observation is registration-driven because it is *symbol*-driven:
-    // `see` and `doc` both consume a name, and a name is exactly what
-    // a registration is. `see` renders the stored
-    // body, which is how one binding kind stays observable without any
-    // operation that lifts a body out of its home.
+    // Reflection reaches registrations because it takes a *symbol*: `see` and
+    // `doc` both consume a name, and a registration is exactly a name. `see`
+    // renders the stored body. This is how a program can inspect a
+    // definition without any operation that takes a body out of its module.
     output.clearRetainingCapacity();
     try expectOk(&runtime, "`stats.answer see");
     try std.testing.expectEqualStrings("[42]\n", output.written());
@@ -281,20 +285,21 @@ test "module registration: reloads keep live memory bounded" {
         var runtime = try session.Session.init(allocator, &.{}, runtime_inputs.inputs(.{}), .cooperative, .evaluate);
         defer runtime.deinit();
 
-        // Two registrations and a reload of one while a delayed call runs the
-        // superseded generation. A replaced image is reclaimed once nothing
-        // runs it, so nothing accumulates with the reloads made. The
-        // repetition lives inside one fiber, so the measurement sees image and
-        // registration retention rather than the per-fiber source provenance
-        // every session accumulates.
+        // Each cycle makes two registrations, and reloads one of them while a
+        // delayed call runs the superseded generation. A replaced image is
+        // reclaimed after nothing runs it, so nothing accumulates as reloads
+        // are made. The repetition happens inside one fiber, so the
+        // measurement includes the memory that images and registrations keep,
+        // and excludes the per-fiber source provenance that every session
+        // accumulates.
         const cycle = "((1) `bump def) `reuse-left @defm " ++
             "((1) `bump def) `reuse-right @defm " ++
             "(reuse-left.bump) @spawn " ++
             "((1) `bump def) `reuse-left @defm " ++
             "task.await pop (reuse-right.bump) @spawn task.await pop";
-        // Both batches are one fiber each and differ only in the cycle count,
-        // so their fixed per-fiber costs cancel and the only variable is how
-        // many define/reload cycles ran.
+        // Each batch is one fiber, and the batches differ only in the cycle
+        // count. Therefore their fixed per-fiber costs cancel, and the only
+        // variable is how many cycles of definition and reload ran.
         const small = "[1] 20 take (pop " ++ cycle ++ ") for";
         const large = "[1] 200 take (pop " ++ cycle ++ ") for";
         try expectOk(&runtime, small);
@@ -313,15 +318,15 @@ test "module registration: reloads keep live memory bounded" {
     try std.testing.expectEqual(.ok, counting.deinit());
 }
 
-// Formatter output is a documented artifact contract, so the navigation
-// header is asserted as output rather than by reading the formatter's source.
-// The runtime claim below is registration behaviour: every embedded module must
-// actually register under its own module name. The
-// *spelling* has no runtime consequence and is therefore build tooling's job —
-// `zig build check-ecl` reads each standard module's parsed top-level forms and
-// requires the terminal one to be the word `@defm`.
+// The formatter's output is a documented contract, so the test checks the
+// navigation header in that output rather than by reading the formatter's
+// source. The runtime check below is about registration behavior: every
+// embedded module must actually register under its own module name. The
+// *spelling* of the source has no runtime consequence, so build tooling checks
+// it: `zig build check-ecl` reads each standard module's parsed top-level forms
+// and requires the last one to be the word `@defm`.
 test "module sources: formatter and standard modules use @defm" {
-    // A registration earns a navigation header.
+    // A registration gets a navigation header.
     const registration = try formatter.format(std.testing.allocator, "((1) `x def) `stats @defm\n");
     defer std.testing.allocator.free(registration);
     try std.testing.expectEqualStrings(
@@ -329,10 +334,11 @@ test "module sources: formatter and standard modules use @defm" {
         registration,
     );
 
-    // Every embedded standard module is registration-driven, enumerated from
-    // the manifest rather than by hand so a new module is covered the day it
-    // ships. A module whose source registered nothing under its own name would
-    // fail the first resolution of a word imported from it.
+    // Every embedded standard module must register itself. The modules are
+    // listed from the manifest rather than by hand, so that a new module is
+    // covered as soon as it is added. A module whose source registered nothing
+    // under its own name would fail the first resolution of a word imported
+    // from it.
     var runtime_inputs = try runtime_fixture.Fixture.init();
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
@@ -362,9 +368,9 @@ test "module values: a pushed quotation resolves in the module it was written in
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // `(k)` is written inside the module, so it resolves in the module
-    // rather than wherever the caller applies it. The session has no `k` at
-    // all, which is what makes the word's root load-bearing here.
+    // `(k)` is written inside the module, so it resolves in the module rather
+    // than wherever the caller applies it. The session has no `k` at all, so
+    // the case fails unless the word resolves in its own root.
     try expectOk(&runtime, "((1) `k def ((k)) `q def) `holding @defm holding.q `held set");
     try expectStack(&runtime, "held apply", "1");
 }
@@ -374,14 +380,14 @@ test "module values: an escaped quotation follows its module's registrations" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // A word written in a module body refers to the module by name, so a
-    // quotation that escaped it reads whatever is registered under that name
-    // when it is applied.
+    // A word written in a module body refers to the module by name. Therefore
+    // a quotation that left the module reaches whatever is registered under
+    // that name when the quotation is applied.
     try expectOk(&runtime, "((1) `k def ((k)) `q def) `held-name @defm held-name.q `held set");
     try expectStack(&runtime, "held apply", "1");
 
-    // Replacing the name reaches fresh calls through the name and the
-    // quotation held from the replaced registration alike.
+    // Replacing the registration affects both new calls through the name and
+    // the quotation that was taken from the replaced registration.
     try expectOk(&runtime, "((2) `k def ((k)) `q def) `held-name @defm");
     try expectStack(&runtime, "held-name.q apply", "2");
     try expectStack(&runtime, "held apply", "2");

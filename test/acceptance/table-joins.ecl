@@ -1,5 +1,5 @@
-# DoD-30: stable equijoins with explicit missingness, over a CSV order table
-# and a JSON customer table.
+# Stable equijoins with explicit missing values, over a CSV order table and a
+# JSON customer table.
 `table
 (from-header-rows from-records rename inner-join left-join-with rows)
 import
@@ -10,8 +10,9 @@ import
 orders io.pp
 customers io.pp
 
-# Both tables carry a `region` column, so a single-key join on `customer`
-# alone collides on a non-key name. That is `domain, resolved with rename.
+# Both tables have a `region` column, so a join on the single key `customer`
+# collides on a column that is not a key. The join raises `domain, and a
+# rename resolves the collision.
 (orders customers [["customer" "customer"]] inner-join) @attempt result.ok? io.pp
 orders customers {"region" "home"} rename `renamed set
 
@@ -38,7 +39,7 @@ orders customers [["customer" "customer"] ["region" "region"]]
 (orders customers [["customer" "customer"] ["region" "region"]] {} left-join-with)
 @attempt `err at `kind at io.pp
 
-# A JSON null is ordinary data wherever it travels.
+# A JSON null is ordinary data wherever it appears.
 customers "tier" at io.pp
 customers "tier" at 2 at type io.pp
 orders customers [["customer" "customer"] ["region" "region"]]

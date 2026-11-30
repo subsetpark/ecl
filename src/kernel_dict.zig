@@ -1,4 +1,5 @@
-//! Immutable dict operations and the core `put`/`del` collection updates.
+//! Immutable dictionary operations, and the core `put` and `del` words, which
+//! update lists and dictionaries.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -81,9 +82,10 @@ fn hasPrimitive(fiber: *Fiber) MachineError!void {
     return hasKey(fiber, &dictionary, &key);
 }
 
-/// Whether `dictionary` holds `key` as one whole-value key: `dict.core.has?`
-/// and core membership over a dict haystack. The caller owns both operands
-/// and releases whichever this does not take.
+/// Pushes whether `dictionary` holds `key` as one whole-value key. Both
+/// `dict.core.has?` and core membership with a dictionary haystack use this
+/// function. The caller owns both operands, and it releases any operand that
+/// this function does not take.
 pub fn hasKey(fiber: *Fiber, dictionary: *heap.OwnedValue, key: *heap.OwnedValue) MachineError!void {
     std.debug.assert(dictionary.borrow() == .dict);
     const cursor = dict.FindCursor.initHeader(
@@ -104,10 +106,12 @@ pub fn hasForModule(fiber: *Fiber) MachineError!void {
 
 const HasDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
-    /// Searching a dict is bounded work over however many entries it has, so
-    /// the driver is earned; its creation is not. `dict.FindCursor` already
-    /// allocates nothing for a key without structure, which left this as the
-    /// only cost of asking whether a dict holds a symbol.
+    /// The driver uses the fiber's inline driver storage. Searching a
+    /// dictionary is work that grows with the number of entries, so the
+    /// search needs a driver, but allocating that driver is avoidable.
+    /// `dict.FindCursor` allocates nothing for a key without structure, so an
+    /// allocated driver would be the only allocation in a check for whether a
+    /// dictionary holds a symbol.
     pub const inline_driver = true;
     dictionary: heap.Owned(Value),
     key: heap.Owned(Value),
@@ -345,15 +349,17 @@ fn typedReplacement(comptime kind: value.HeapKind, item: Value) ?heap.LeafElemen
     };
 }
 
-/// A typed copy of a leaf with one element replaced.
+/// Returns a kernel that makes a typed copy of a leaf with one element
+/// replaced.
 fn ListPutKernel(comptime kind: value.HeapKind) type {
     const Element = heap.LeafElement(kind);
     return struct {
         pub const arity = 1;
         pub const Params = struct { replacement: Element, index: usize };
         pub const Output = support.LeafResult(kind);
-        /// Every position but the replaced one keeps its element, so the
-        /// collection may become the result, which then needs one store.
+        /// Every position except the replaced one keeps its element. The
+        /// collection may therefore become the result, and the result then
+        /// needs only one store.
         pub const result: ?support.ResultShape = .{ .kind = kind, .overwritable = &.{0} };
 
         pub fn positions(_: Params, aliased: bool, length: usize) usize {
@@ -371,10 +377,11 @@ fn ListPutKernel(comptime kind: value.HeapKind) type {
     };
 }
 
-/// Same-kind leaf replacement through `ListPutKernel`: one store when the
-/// kernel takes the collection over, else one exact-size typed copy. A value
-/// that changes the leaf class deliberately returns false so the profiling
-/// path can widen its result.
+/// Replaces one element of a typed leaf with a value of the same kind, through
+/// `ListPutKernel`. When the kernel takes over the collection, the replacement
+/// is one store. Otherwise it is one typed copy of exact size. When the new
+/// value would change the leaf's element class, the function returns false on
+/// purpose, so that the profiling path can widen the result.
 fn startTypedListPut(
     fiber: *Fiber,
     collection: *heap.OwnedValue,
@@ -399,21 +406,30 @@ fn startTypedListPut(
     unreachable;
 }
 
-/// What a typed vector put stores: one atom at every selected position, or a
-/// conforming leaf read in the collection's representation. A byte leaf widens
-/// losslessly into an integer collection, since literal and profiled integer
-/// lists are bytes whenever they can be.
+/// What a typed vector `put` stores: one atom at every selected position, or
+/// a leaf of the selector's length, read in the collection's representation.
+/// A byte leaf widens without loss into an integer collection. This case
+/// occurs because literal and profiled integer lists are stored as bytes
+/// whenever their values fit.
 const VectorReplacement = enum { atom, same, bytes };
 
-/// `put` with a flat typed index vector into a typed leaf, in three phases:
-/// validate every index, copy the collection unless it is reused, then
-/// scatter. Validation reports the first bad index in selector order, as on
-/// the pervasive path. Operand 0 is the collection, operand 1 the indices,
-/// and operand 2, unless the replacement is an atom, the replacement leaf.
-/// `kind` is the result's representation and `source_kind` the collection's.
-/// They differ for a byte collection that takes ints: the copy widens it into
-/// a fresh int result, since int lists are bytes whenever they can be and a
-/// put of larger values must not fall to the pervasive path for that.
+/// Returns the kernel for `put` with a flat typed index vector into a typed
+/// leaf. The kernel runs in three phases:
+///
+/// 1. It validates every index. Validation reports the first bad index in
+///    selector order, as the pervasive path does.
+/// 2. It copies the collection, unless the result reuses the collection's
+///    buffer.
+/// 3. It scatters the replacement into the selected positions.
+///
+/// Operand 0 is the collection, and operand 1 is the indices. Operand 2 is the
+/// replacement leaf, and it is absent when the replacement is an atom. `kind`
+/// is the result's representation, and `source_kind` is the collection's. The
+/// two differ for a byte collection that receives integers: the copy widens
+/// the collection into a fresh integer result. This case is handled here
+/// because integer lists are stored as bytes whenever their values fit, and a
+/// `put` of larger values must not fall back to the pervasive path for that
+/// reason alone.
 fn VectorPutKernel(
     comptime kind: value.HeapKind,
     comptime source_kind: value.HeapKind,
@@ -439,9 +455,10 @@ fn VectorPutKernel(
             }
         };
 
-        /// The collection may become the result: indices are validated before
-        /// the first store, so it is never left half-replaced, and a taken-over
-        /// collection skips the copy.
+        /// The collection may become the result. Every index is validated
+        /// before the first store, so the collection is never left partly
+        /// replaced. When the result takes over the collection's buffer, the
+        /// kernel skips the copy phase.
         pub const result: ?support.ResultShape = .{ .kind = kind, .overwritable = if (widens) &.{} else &.{0} };
 
         pub fn resultLength(_: Params, operands: [arity]Value, _: usize) usize {
@@ -469,7 +486,7 @@ fn VectorPutKernel(
                 },
                 .copy => if (widens) {
                     const source = heap.leafElements(source_kind, operands[0].list)[range.start..range.end];
-                    for (output.result.range(range.start, range.len()), source) |*slot, item| slot.* = item;
+                    for (output.result.range(range.start, range.len()), source) |*target, item| target.* = item;
                 } else output.result.store(range.start, heap.leafElements(kind, operands[0].list)[range.start..range.end]),
                 .scatter => {
                     const out = output.result.range(0, output.count);
@@ -507,11 +524,15 @@ fn VectorPutKernel(
     };
 }
 
-/// Starts the typed vector put when the collection is a typed leaf, the
-/// selector a flat byte or integer leaf, and the replacement an atom of the
-/// collection's class or a conforming leaf that needs no widening of the
-/// result. Anything else, including a mismatched replacement length, returns
-/// false and takes the pervasive path, which owns those errors.
+/// Starts the typed vector `put` and returns true when the collection is a
+/// typed leaf, the selector is a flat byte or integer leaf, and the
+/// replacement is either an atom of the collection's element class or a leaf
+/// of the selector's length in the collection's representation. A byte leaf
+/// into an integer collection is also accepted, and an integer atom or an
+/// integer leaf into a byte collection widens the result to integers. For any
+/// other shape, including a replacement of the wrong length, the function
+/// returns false. The caller then takes the pervasive path, which reports
+/// those errors.
 fn startTypedVectorPut(
     fiber: *Fiber,
     collection: *heap.OwnedValue,
@@ -549,7 +570,9 @@ fn startTypedVectorPut(
 }
 
 const ListPutDriver = struct {
-    /// One list rebuilt around a replaced element, then it publishes.
+    /// The driver may use the fiber's inline driver storage, because it is
+    /// short-lived: it rebuilds one list around a replaced element and then
+    /// returns it.
     pub const inline_driver = true;
     pub const ownership: heap.DriverOwnership = .fields;
     collection: heap.Owned(Value),
@@ -585,12 +608,13 @@ const ListPutDriver = struct {
     }
 };
 
-/// The two phases a dict rebuild passes through. They never overlap: the
-/// finder locates the key and is retired before anything is materialized, and
-/// the materializer is built only after it is gone. Holding a field for each
-/// reserved both at once in every driver that rebuilds a dict -- 248 bytes for
-/// the finder and 288 for the materializer, in drivers that measured 656 to
-/// 688 -- for state that is live in one phase or the other and never both.
+/// The two phases of a dictionary rebuild. The phases never overlap. First,
+/// the finder locates the key, and it is retired before anything is
+/// materialized. Then the materializer is created. A separate field for each
+/// phase would reserve space for both in every driver that rebuilds a
+/// dictionary: 248 bytes for the finder and 288 bytes for the materializer, in
+/// drivers that measured 656 to 688 bytes. That space would hold state that is
+/// live in one phase or the other, but never in both.
 const RebuildPhase = union(enum) {
     pub const owned_disposal: heap.OwnedDisposal = .retire;
 
@@ -614,8 +638,9 @@ const RebuildPhase = union(enum) {
 
 const DictPutDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
-    /// One dict rebuild, then it publishes: short-lived, so it takes the slot
-    /// without holding it across anything else.
+    /// The driver may use the fiber's inline driver storage, because it is
+    /// short-lived: it performs one dictionary rebuild and then returns its
+    /// result, so it never holds the storage across other work.
     pub const inline_driver = true;
     dictionary: heap.Owned(Value),
     key: heap.Owned(Value),
@@ -693,7 +718,9 @@ pub fn zipForModule(fiber: *Fiber) MachineError!void {
 }
 
 const FromListsDriver = struct {
-    /// One dict built from two lists, then it publishes.
+    /// The driver may use the fiber's inline driver storage, because it is
+    /// short-lived: it builds one dictionary from two lists and then returns
+    /// it.
     pub const inline_driver = true;
     pub const ownership: heap.DriverOwnership = .fields;
     keys: heap.Owned(Value),
@@ -876,18 +903,20 @@ const PervasiveDelDriver = struct {
     }
 };
 
-/// The positions a typed `del` removes: one validated index, or a flat typed
-/// index leaf whose entries are validated as they are marked.
-/// `del` of one position from a typed leaf: the result is the two slices
-/// around it, one position per source element.
+/// Returns the kernel for `del` of one position from a typed leaf. A typed
+/// `del` removes either one validated index, which this kernel handles, or
+/// the positions in a flat typed index leaf, which `DelManyKernel` validates
+/// as it marks them. This kernel's result is the two slices around the removed
+/// position, and the kernel does one position of work per source element.
 fn DelOneKernel(comptime kind: value.HeapKind) type {
     return struct {
         pub const arity = 1;
         /// The removed position.
         pub const Params = usize;
         pub const Output = support.LeafResult(kind);
-        /// Positions before the removed one stay; later ones move down by
-        /// one, so the source may become the result.
+        /// Positions before the removed one stay where they are, and later
+        /// positions move down by one. The source may therefore become the
+        /// result.
         pub const result: ?support.ResultShape = .{ .kind = kind, .overwritable = &.{0} };
 
         pub fn resultLength(_: usize, _: [1]Value, length: usize) usize {
@@ -897,7 +926,8 @@ fn DelOneKernel(comptime kind: value.HeapKind) type {
         pub fn chunk(removed: usize, operands: [1]Value, output: *Output, range: kernel_flat.Chunk, _: *Fiber) MachineError!void {
             const source = heap.leafElements(kind, operands[0].list);
             const left_end = @min(range.end, removed);
-            // Over its source the left part is already in place.
+            // When the result occupies the source's buffer, the left part is
+            // already in place.
             if (range.start < left_end and !output.aliased()) output.store(range.start, source[range.start..left_end]);
             const right_start = @max(range.start, removed + 1);
             if (right_start < range.end) output.store(right_start - 1, source[right_start..range.end]);
@@ -907,10 +937,15 @@ fn DelOneKernel(comptime kind: value.HeapKind) type {
     };
 }
 
-/// `del` of a flat typed index leaf from a typed leaf, in three phases: clear
-/// a mask over the source, mark the selected positions, checking each range
-/// of indices at once, then compact the kept elements into a typed result.
-/// Operand 0 is the collection, operand 1 the indices.
+/// Returns the kernel for `del` of a flat typed index leaf from a typed leaf.
+/// The kernel runs in three phases:
+///
+/// 1. It clears a mask over the source.
+/// 2. It marks the selected positions in the mask, and it validates each
+///    range of indices as a whole before marking it.
+/// 3. It copies the kept elements into a typed result.
+///
+/// Operand 0 is the collection, and operand 1 is the indices.
 fn DelManyKernel(comptime kind: value.HeapKind, comptime index_kind: value.HeapKind) type {
     const Index = heap.LeafElement(index_kind);
     return struct {
@@ -949,9 +984,9 @@ fn DelManyKernel(comptime kind: value.HeapKind, comptime index_kind: value.HeapK
                         .out_of_bounds => fiber.fail(.domain, "del index is out of bounds"),
                     };
                     for (run) |index| {
-                        const slot = &output.removed[@intCast(index)];
-                        output.removed_count += @intFromBool(!slot.*);
-                        slot.* = true;
+                        const removed = &output.removed[@intCast(index)];
+                        output.removed_count += @intFromBool(!removed.*);
+                        removed.* = true;
                     }
                 },
                 .copy => {
@@ -989,8 +1024,9 @@ fn DelManyKernel(comptime kind: value.HeapKind, comptime index_kind: value.HeapK
     };
 }
 
-/// Starts the typed `del` for a typed leaf collection and a validated scalar
-/// position or a flat byte or integer index leaf; false for any other shape.
+/// Starts the typed `del` and returns true when the collection is a typed
+/// leaf and the selection is a validated scalar position or a flat byte or
+/// integer index leaf. For any other shape, the function returns false.
 fn startTypedDel(fiber: *Fiber, collection: *heap.OwnedValue, selection: *heap.OwnedValue) MachineError!bool {
     const kind = collection.borrow().list.kind();
     const count: usize = @intCast(collection.borrow().list.length());
@@ -1016,7 +1052,9 @@ fn startTypedDel(fiber: *Fiber, collection: *heap.OwnedValue, selection: *heap.O
 }
 
 const ListDelDriver = struct {
-    /// One list rebuilt without an indexed element, then it publishes.
+    /// The driver may use the fiber's inline driver storage, because it is
+    /// short-lived: it rebuilds one list without the element at one index and
+    /// then returns it.
     pub const inline_driver = true;
     pub const ownership: heap.DriverOwnership = .fields;
     collection: heap.Owned(Value),
@@ -1059,8 +1097,9 @@ const ListDelDriver = struct {
 
 const DictDelDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
-    /// One dict rebuild, then it publishes: short-lived, so it takes the slot
-    /// without holding it across anything else.
+    /// The driver may use the fiber's inline driver storage, because it is
+    /// short-lived: it performs one dictionary rebuild and then returns its
+    /// result, so it never holds the storage across other work.
     pub const inline_driver = true;
     dictionary: heap.Owned(Value),
     key: heap.Owned(Value),
@@ -1137,8 +1176,9 @@ pub fn mergeForModule(fiber: *Fiber) MachineError!void {
 
 const MergeDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
-    /// One dict rebuild, then it publishes: short-lived, so it takes the slot
-    /// without holding it across anything else.
+    /// The driver may use the fiber's inline driver storage, because it is
+    /// short-lived: it performs one dictionary rebuild and then returns its
+    /// result, so it never holds the storage across other work.
     pub const inline_driver = true;
     left: heap.Owned(Value),
     right: heap.Owned(Value),

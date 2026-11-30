@@ -1,11 +1,12 @@
 ### module http.server
-# Framing failures are `` `domain `` errors whose `` `data `` carries the `` `status ``
-# the server answers with, so the connection handler maps any such error to a
-# minimal response without a second vocabulary.
-(: "HTTP/1.1 serving over `net` connections, defined in ECL. The module holds no authority of its
-    own: `@serve` takes a listener the program already obtained through `net.listen`, so a Session
+# A framing failure is a `` `domain `` error whose `` `data `` holds the
+# `` `status `` of the response the server sends. Therefore the connection
+# handler converts any such error into a minimal response, without a second
+# set of error codes.
+(: "HTTP/1.1 serving over `net` connections, written in ECL. The module has no authority of its own:
+    `@serve` takes a listener that the program already obtained through `net.listen`, so a program
     that cannot bind cannot serve, and every socket operation is one of the `net` words. The
-    parsers, the response renderer, and `route` take and return ordinary values and never touch a
+    parsers, the response renderer, and `route` take and return ordinary values and never use a
     connection, so they can be used and tested without a socket. Requests and responses are the
     dictionaries `http.request` and `http.response` build and read.
 
@@ -27,35 +28,36 @@
     or a list of strings, written once per value in the given order and with the name as given; and
     a body that is a string, written as UTF-8, or a byte list. The names `content-length`,
     `connection`, and `transfer-encoding` are reserved in any letter case: the server writes
-    `Content-Length` and `Connection: close` itself, and a response carrying one of them is ``
-    `domain ``. Header names must be nonempty HTTP tokens and values may not contain CR, LF, NUL, or
-    a control character other than tab, so a value built from request data cannot split the
+    `Content-Length` and `Connection: close` itself, and a response that contains one of them raises
+    `` `domain ``. Header names must be nonempty HTTP tokens, and values may not contain CR, LF,
+    NUL, or a control character other than tab, so a value built from request data cannot split the
     response.
 
-    Framing is HTTP/1.1 with `Content-Length` bodies only; an HTTP/1.0 request is answered the same
-    way, and only HTTP/1.1 requests must carry one `Host` header. A HEAD request is answered with
-    the handler's status and headers and no body. Any `Transfer-Encoding` header is answered 411 and
-    a version other than `HTTP/1.1` or `HTTP/1.0` is answered 505. There is no keep-alive: every
-    response carries `Connection: close`, and the connection is closed once the response is written.
-    TLS, chunked bodies, pipelining, and upgrades belong to a proxy in front of the server.
+    Framing is HTTP/1.1 with `Content-Length` bodies only. The server responds to an HTTP/1.0
+    request in the same way, and only an HTTP/1.1 request must contain one `Host` header. The
+    response to a HEAD request has the handler's status and headers and no body. The server responds
+    to any `Transfer-Encoding` header with 411, and to a version other than `HTTP/1.1` or `HTTP/1.0`
+    with 505. There is no keep-alive: every response contains `Connection: close`, and the
+    connection is closed after the response has been written. TLS, chunked bodies, pipelining, and
+    upgrades are the responsibility of a proxy in front of the server.
 
     The `@serve` configuration is a dictionary whose keys are all optional; `{}` is valid. Each
     limit is an integer greater than zero.
 
     - `` `max-header-bytes `` (default `32768`): the most bytes accepted before the CRLFCRLF that
-      ends the head; more is 431.
+      ends the head; more bytes receive a 431 response.
     - `` `max-body-bytes `` (default `1048576`): the largest `Content-Length` accepted; a larger one
-      is 413 before any body byte is read.
+      receives a 413 response before any body byte is read.
     - `` `max-in-flight `` (default `128`): the number of acceptor children, each handling one
       connection at a time.
     - `` `read-timeout-ms `` (default `10000`): the deadline for reading one whole request, head and
-      body; expiry is 408.
+      body; when it expires, the server responds with 408.
     - `` `on-failure `` (default `(str io.eprint)`): a quotation `( error -- )` applied to the error
-      dictionary of every request the server answers 500; a failure of the quotation itself is
+      dictionary of every request that receives a 500 response; a failure of the quotation itself is
       discarded.
 
-    The server answers a request it cannot serve with a minimal `text/plain` response of the status
-    below and then closes the connection:
+    When the server cannot serve a request, it responds with a minimal `text/plain` response that
+    has one of the statuses below, and then it closes the connection:
 
     - 400: a malformed request line; a header line without `:` or beginning with space or tab
       (obsolete folding); an HTTP/1.1 request without exactly one `Host` header of the form
@@ -74,28 +76,29 @@
     the read or the write, is closed silently: nothing is written and `` `on-failure `` is not
     applied.
 
-    The handler is a quotation with the contract `( request -- response )`. Each request applies it
-    as `[request] handler @attempt` in a fresh unit, so a handler's failure is data to the server
-    and the ambient stack never crosses the boundary. A successful handler leaves exactly one value,
-    and that value must satisfy `render-response`. Any other outcome — a raised error, an empty or
-    multi-valued result, a malformed response — answers 500 and applies the `` `on-failure ``
-    quotation to the error dictionary (for a wrong result count, a `` `contract `` error reporting
-    the observed count); the serving unit and every other in-flight request are unaffected. Every
-    response the server writes, whether the handler's or its own, is validated in full before any
-    byte is written.
+    The handler is a quotation with the contract `( request -- response )`. For each request, the
+    server applies it as `[request] handler @attempt` in a fresh unit, so a handler's failure is
+    data to the server, and the caller's stack never crosses the boundary. A successful handler
+    leaves exactly one value, and `render-response` must accept that value. Any other outcome (a
+    raised error, an empty or multi-valued result, or a malformed response) produces a 500 response,
+    and the server applies the `` `on-failure `` quotation to the error dictionary. For a wrong
+    result count, the error is a `` `contract `` error that reports the count. The serving unit and
+    every other request in flight are unaffected. Every response the server writes, whether it is
+    the handler's or the server's own, is validated in full before any byte is written.
 
     `@serve` serves up to `` `max-in-flight `` connections at a time, each in a child unit that owns
     its connection, so a connection is closed on every path. Beyond that bound, and at the host's
     live-connection maximum, further connections wait in the kernel backlog.
 
-    `@serve` does not return. The serving unit ends only when it is cancelled, failing `` `cancelled
-    ``, or when an acceptor's `net.accept` fails, in which case that error is raised from `@serve`.
-    Abortive listener closure cancels an admitted accept; graceful shutdown may instead report
-    backend closure as `` `io ``. Admission after closure raises `` `io ``. Either ending cancels
-    and quiesces every acceptor, reader, and handler child by the ordinary scope rules and closes
-    every connection those children own. The listener itself is untouched: `@serve` never calls
-    `port.shutdown` on the listener it was given, which stays the caller's to close explicitly or
-    through its own scope and may be served again.")
+    `@serve` does not return. The serving unit ends only in two cases: when it is cancelled, and
+    `@serve` raises `` `cancelled ``; or when an acceptor's `net.accept` fails, and `@serve` raises
+    that error. An abortive close of the listener, such as `port.close`, cancels an accept in
+    progress, while `port.shutdown` may instead make it raise `` `io `` for the closed backend. An
+    accept that begins after the listener has closed raises `` `io ``. In either case, the ordinary
+    task scope rules cancel every acceptor, reader, and handler child and wait for them, and every
+    connection those children own is closed. The listener itself is not changed: `@serve` never
+    calls `port.shutdown` on the listener it was given. The caller closes the listener explicitly or
+    through its own task scope, and it may serve the listener again.")
 (
  ### setp crlf
  # String literals have no `\r` escape, so the line terminator is spelled out.
@@ -136,9 +139,10 @@
  (line -- request-line :
   "Parse a request line such as `\"GET /users?id=42 HTTP/1.1\"` into `{method target path query
    version}`: three space-separated tokens, with `` `path `` and `` `query `` the target split at
-   its first `?`, undecoded, and `` `query `` `\"\"` when there is no `?`. Any other token count is
-   `` `domain `` with `` `data {status 400} ``; a version other than `HTTP/1.1` or `HTTP/1.0` is ``
-   `domain `` with `` `data {status 505} ``. A non-string is `` `type ``.")
+   its first `?`, undecoded, and `` `query `` `\"\"` when there is no `?`. Any other token count
+   raises `` `domain `` with `` `data {status 400} ``, and a version other than `HTTP/1.1` or
+   `HTTP/1.0` raises `` `domain `` with `` `data {status 505} ``. A value that is not a string
+   raises `` `type ``.")
  ("http.server.parse-request-line expects a string" checked-string
   " " str.split
   dup len 3 = () (400 "malformed request line" framing-error) if
@@ -172,9 +176,10 @@
   "Fold a list of header-line strings into a dictionary from ASCII-lowercased name to the list of
    its values in arrival order, so `(\"Host: a\" \"host: b\")` yields `{\"host\" (\"a\" \"b\")}`.
    The name is the text before the first `:`, and the value is the rest with surrounding ASCII
-   whitespace removed. `()` is `{}`. A line that has no `:`, has an empty name or a name containing
-   whitespace, or begins with a space or tab (obsolete line folding) is `` `domain `` with `` `data
-   {status 400} ``. A non-list or a non-string line is `` `type ``.")
+   whitespace removed. `()` returns `{}`. A line that has no `:`, has an empty name or a name that
+   contains whitespace, or begins with a space or tab (obsolete line folding) raises `` `domain ``
+   with `` `data {status 400} ``. A value that is not a list, or a line that is not a string, raises
+   `` `type ``.")
  (dup type `list match? "http.server.parse-headers expects a list of header lines" type-error assert
   dup (str.str?) all? "http.server.parse-headers expects every header line to be a string"
   type-error assert
@@ -201,10 +206,10 @@
  (headers -- length :
   "Return the request body length specified by a headers dictionary as `parse-headers` builds it:
    `0` when `content-length` is absent, otherwise the integer every occurrence spells, leading zeros
-   allowed, so `{\"content-length\" (\"5\")}` is 5. A value that is not a nonempty string of decimal
-   digits, or repeated values that differ, is `` `domain `` with `` `data {status 400} ``; a value
-   too large for a 64-bit integer exceeds every body limit and is `` `domain `` with `` `data
-   {status 413} ``. A non-dictionary is `` `type ``.")
+   allowed, so `{\"content-length\" (\"5\")}` returns 5. A value that is not a nonempty string of
+   decimal digits, or repeated values that differ, raise `` `domain `` with `` `data {status 400}
+   ``. A value too large for a 64-bit integer exceeds every body limit, so it raises `` `domain ``
+   with `` `data {status 413} ``. A value that is not a dictionary raises `` `type ``.")
  (dup type `dict match? "http.server.content-length expects a header dict" type-error assert
   "content-length" [] dict.get
   dup len 0 =
@@ -331,14 +336,14 @@
    411, 413, 431, 500, 503, and 505 and is empty for any other status, with the space before it
    always written. Every byte the server writes has passed this word.
 
-   A non-dictionary is `` `type ``. The following are `` `domain ``: keys other than exactly ``
-   `status ``, `` `headers ``, and `` `body ``; a status that is not an integer in `200...599`,
-   since interim 1xx responses are not served; a nonempty body with status 204, 205, or 304; a
-   headers value that is not a dictionary; a header name that is not a nonempty string of HTTP token
-   characters; a header value that is neither a string nor a list of strings, or that contains CR,
-   LF, NUL, or a control character other than tab; a header whose lowercased name is
-   `content-length`, `connection`, or `transfer-encoding`; and a body that is neither a string nor a
-   list of integers in `0...255`.")
+   A value that is not a dictionary raises `` `type ``. Each of the following raises `` `domain ``:
+   keys other than exactly `` `status ``, `` `headers ``, and `` `body ``; a status that is not an
+   integer in `200...599`, since interim 1xx responses are not served; a nonempty body with status
+   204, 205, or 304; a headers value that is not a dictionary; a header name that is not a nonempty
+   string of HTTP token characters; a header value that is neither a string nor a list of strings,
+   or that contains CR, LF, NUL, or a control character other than tab; a header whose lowercased
+   name is `content-length`, `connection`, or `transfer-encoding`; and a body that is neither a
+   string nor a list of integers in `0...255`.")
  (checked-response
   (|response|
    response `body at body-bytes
@@ -393,9 +398,9 @@
    When some pattern matches but no matching row's method does, the result is `405 \"method not
    allowed\" text` with an `allow` header joining the matching rows' methods with `,`; when no
    pattern matches, the result is `http.response.not-found`. Every row is checked before any
-   comparison: a non-list routes value is `` `type ``, a row that is not a list of three elements is
-   `` `shape ``, and a non-string method, non-string pattern, or non-quotation handler is `` `type
-   ``.")
+   comparison: a routes value that is not a list raises `` `type ``; a row that is not a list of
+   three elements raises `` `shape ``; and a method or pattern that is not a string, or a handler
+   that is not a quotation, raises `` `type ``.")
  (dup type `list match? "http.server.route expects a list of rows" type-error assert
   dup (checked-route) for
   over `path at route-matches
@@ -503,7 +508,8 @@
 
  ### defp read-head-step
  (connection limit buffer -- connection limit buffer :
-  "Read more head bytes: 431 past the limit, 400 on EOF after some bytes, `io on EOF before any.")
+  "Read more head bytes. Raise a 431 framing error past the limit, a 400 framing error at the end of
+   input after some bytes, and `io at the end of input before any byte.")
  (|connection limit buffer|
   buffer len limit > (431 "request header fields too large" framing-error) when
   connection limit 4 + buffer len - 1 max net.read
@@ -517,13 +523,14 @@
  ([] (dup head-end -1 =) (read-head-step) while nip dup head-end) `read-head defp
 
  ### defp decode-head
- (bytes -- text : "Decode the head as UTF-8 text; undecodable bytes are a 400.")
+ (bytes -- text :
+  "Decode the head as UTF-8 text. Bytes that are not UTF-8 raise a 400 framing error.")
  ((chars) cons @attempt dup `ok has? (`ok at first)
   (pop 400 "malformed request head" framing-error) if) `decode-head defp
 
  ### defp read-body-step
  (connection length buffer -- connection length buffer :
-  "Read more body bytes; EOF before the length is a 400.")
+  "Read more body bytes. The end of input before `length` bytes raises a 400 framing error.")
  (|connection length buffer|
   connection length buffer len - net.read
   dup len 0 = (400 "incomplete request body" framing-error) when
@@ -570,7 +577,7 @@
 
  ### defp answer
  (connection config status -- :
-  "Write the minimal text response for a status the server generates itself.")
+  "Write the minimal text response for a status that the server produces itself.")
  (dup reason http.response.text 0 swap write-response) `answer defp
 
  ### defp report
@@ -579,17 +586,17 @@
  (swap `on-failure at cons @attempt pop) `report defp
 
  ### defp fail-request
- (connection config error -- : "Report a request failure to `on-failure and answer 500.")
+ (connection config error -- : "Report a request failure to `on-failure, and respond with 500.")
  (|connection config error| config error report connection config 500 answer) `fail-request defp
 
  ### defp write-response
- # The module's only write to a connection: every byte a server puts on the
- # wire has passed render-response, so an invalid response dict is data the
- # handler gets a 500 for and never a malformed wire message. The source audit
- # holds the write word to this one call site.
+ # This word is the module's only write to a connection. Every byte that a
+ # server sends has passed render-response, so an invalid response dict makes
+ # the server send a 500 response, never a malformed message. The source
+ # audit restricts the write word to this one call site.
  (connection config head? response -- :
-  "Validate and encode a response in full, then write it, without its body when the request was
-   HEAD; a rejected response is reported and answered 500.")
+  "Validate and encode a response in full, and then write it, without its body when the request was
+   HEAD. A rejected response is reported, and the server responds with 500 instead.")
  ((render-response) cons @attempt
   dup `ok has?
   (`ok at first swap (head-only) when nip net.write)
@@ -602,7 +609,7 @@
 
  ### defp handler-success
  (connection config head? values -- :
-  "Write the single response a handler left, or report and answer 500.")
+  "Write the single response that a handler left, or report the failure and respond with 500.")
  (dup len 1 =
   (first write-response)
   (nip len wrap "handler left {} values instead of one response" str.format
@@ -620,7 +627,8 @@
 
  ### defp read-failure
  (connection config error -- :
-  "Answer a framing failure by status, close silently on a vanished peer, or report.")
+  "Respond to a framing failure with its status, close silently when the peer has gone, or report
+   any other failure.")
  (dup `kind at
   [timeout (pop 408 answer)
    io (pop pop pop)
@@ -650,8 +658,8 @@
 
  ### defp serve-connection
  (connection config handler -- :
-  "Serve one connection this unit owns: frame and answer one request, close the connection, and
-   report any non-io failure through `on-failure.")
+  "Serve one connection that this unit owns: frame one request and respond to it, close the
+   connection, and report any failure other than `io through `on-failure.")
  (|connection config handler|
   connection config handler 3 pack (handle-connection) cat @attempt
   connection port.shutdown
@@ -678,7 +686,8 @@
 
  ### defp serve-step
  (listener config handler tasks -- listener config handler tasks :
-  "Wait for a free slot when the in-flight cap is reached, then accept one more connection.")
+  "Wait until a connection finishes when the in-flight cap is reached, then accept one more
+   connection.")
  (|listener config handler tasks|
   listener config handler
   tasks dup len config `max-in-flight at >= (reap-one) when
@@ -708,32 +717,36 @@
 
    The configuration is a dictionary whose keys are all optional, so `{}` is valid. Each limit is an
    int greater than zero.
-   - `` `max-header-bytes `` (32768): most head bytes accepted before the CRLFCRLF terminator; more
-     is 431.
-   - `` `max-body-bytes `` (1048576): largest `Content-Length` accepted; more is 413 before any body
-     byte is read.
-   - `` `max-in-flight `` (128): most connections served at once; accepting waits for a free slot.
-   - `` `read-timeout-ms `` (10000): deadline for reading one whole request; expiry is 408.
+   - `` `max-header-bytes `` (32768): the most head bytes accepted before the CRLFCRLF terminator;
+     more bytes receive a 431 response.
+   - `` `max-body-bytes `` (1048576): the largest `Content-Length` accepted; a larger one receives a
+     413 response before any body byte is read.
+   - `` `max-in-flight `` (128): the most connections served at once; accepting waits until one
+     finishes.
+   - `` `read-timeout-ms `` (10000): the deadline for reading one whole request; when it expires,
+     the server responds with 408.
    - `` `on-failure `` (`(str io.eprint)`): a `( error -- )` quotation applied to the error of every
-     request answered 500; a failure of the quotation itself is discarded.
+     request that receives a 500 response; a failure of the quotation itself is discarded.
 
-   A HEAD request is answered with the handler's status and headers and no body. Requests the server
-   cannot serve are answered with a minimal `text/plain` response and closed: 400 for a malformed
-   request line or header, an HTTP/1.1 request without exactly one well-formed Host header,
-   non-UTF-8 head bytes, a bad `Content-Length`, or end of stream after some bytes; 411 for any
-   `Transfer-Encoding`; 505 for a version other than HTTP/1.1 or HTTP/1.0; 431 and 413 for the size
-   limits; 408 for the deadline; 500 when the handler fails, leaves other than one value, or leaves
-   a response `render-response` rejects, in which case `` `on-failure `` receives the error. A peer
-   that sends nothing before closing, or resets during the exchange, is closed silently.
+   The response to a HEAD request has the handler's status and headers and no body. When the server
+   cannot serve a request, it sends a minimal `text/plain` response and closes the connection: 400
+   for a malformed request line or header, an HTTP/1.1 request without exactly one well-formed Host
+   header, non-UTF-8 head bytes, a bad `Content-Length`, or end of stream after some bytes; 411 for
+   any `Transfer-Encoding`; 505 for a version other than HTTP/1.1 or HTTP/1.0; 431 and 413 for the
+   size limits; 408 for the deadline; 500 when the handler fails, leaves other than one value, or
+   leaves a response that `render-response` rejects, in which case `` `on-failure `` receives the
+   error. The connection to a peer that sends nothing before closing, or that resets during the
+   request, is closed silently.
 
-   Validation of the arguments completes before any request is accepted. A non-port listener, a
-   non-dictionary configuration, a non-quotation handler, a non-int limit, or a non-quotation ``
-   `on-failure `` is `` `type ``; an unknown configuration key or a limit not greater than zero is
-   `` `domain ``. The word fails `` `cancelled `` when the serving unit is cancelled and re-raises
-   an acceptor's `` `io `` failure of `net.accept`. Closing the listener ends an admitted accept
-   with `` `io `` or `` `cancelled ``; admission after closure fails `` `io ``. Every child is
-   quiesced by scope rules, and every connection a child owns is closed with it. It never closes the
-   listener, which stays the caller's to close.")
+   The arguments are validated completely before any request is accepted. A listener that is not a
+   port, a configuration that is not a dictionary, a handler that is not a quotation, a limit that
+   is not an integer, or an `` `on-failure `` that is not a quotation raises `` `type ``. An unknown
+   configuration key, or a limit that is not greater than zero, raises `` `domain ``. The word
+   raises `` `cancelled `` when the serving unit is cancelled, and it re-raises an acceptor's `` `io
+   `` failure of `net.accept`. Closing the listener ends an accept in progress with `` `io `` or ``
+   `cancelled ``, and an accept that begins after closure raises `` `io ``. The task scope rules
+   cancel every child and wait for it, and every connection a child owns is closed with that child.
+   `@serve` never closes the listener; the caller closes it.")
  (|listener config handler|
   listener type `port match? "http.server.@serve expects a net listener" type-error assert
   handler type `list match? "http.server.@serve expects a handler quotation" type-error assert

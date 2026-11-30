@@ -1,6 +1,7 @@
-//! Isolated inputs for a complete Session. Construct in place and keep alive
-//! until every Session borrowing inputs has been torn down. Fixture allocation
-//! is separate from the Session allocator so OOM probes measure runtime work.
+//! Isolated inputs for a complete Session. Construct the fixture in place, and
+//! keep it alive until every Session that uses its inputs has been torn down.
+//! The fixture allocates from a different allocator than the Session does, so
+//! that OOM probes measure only the runtime's allocations.
 const std = @import("std");
 const session = @import("../session.zig");
 
@@ -65,7 +66,7 @@ pub const Options = struct {
 /// first to end cancelled. A `source` that finishes within one turn ends `ok`
 /// and fails here. The scheduler does not promise that the first task runs
 /// before the second, so a cancelled end does not prove `source` started;
-/// callers that need that must observe an effect of `source` themselves.
+/// a caller that needs that proof must check for an effect of `source` itself.
 pub fn expectCancelledAcrossTurns(runtime: *session.Session, source: []const u8) !void {
     const program = try std.mem.concat(std.testing.allocator, u8, &.{
         "(",

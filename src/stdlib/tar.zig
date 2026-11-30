@@ -1,9 +1,11 @@
-//! Hostile-input-safe tar parsing behind the `tar` module.
+//! Tar parsing for the `tar` module, safe against hostile input.
 //!
-//! Binary payloads remain ordinary ECL integer lists. The encoder borrows an
-//! internal byte leaf when available and validates any equivalent list, so the
-//! module never assigns language semantics to a storage representation. This
-//! file reads the format only; `tar.unpack` publishes through `fs`.
+//! Binary payloads stay ordinary ECL integer lists. When the input list
+//! already uses internal byte storage, the encoder reads that storage
+//! directly; otherwise it validates the equivalent list element by element.
+//! Therefore the module never gives a storage representation a meaning in the
+//! language. This file only reads the format, and `tar.unpack` writes the
+//! members through `fs`.
 const std = @import("std");
 const driver_completion = @import("../driver_completion.zig");
 const value = @import("../value.zig");
@@ -21,19 +23,19 @@ const MachineError = machine.MachineError;
 const max_tar_bytes: usize = 1_073_741_824;
 const max_members: usize = 100_000;
 const max_path_bytes: usize = 4096;
-const member_slots = 1 << 18;
+const member_buckets = 1 << 18;
 const tar_block_bytes = 512;
 
 /// The module's documentation, which `module-doc` reflects.
 pub const doc =
-    \\Host parser behind the `tar` module. A failure inside it reports its `tar.core` name.
+    \\Host parser for the `tar` module. A failure inside the parser reports its `tar.core` name.
 ;
 
 pub const words = [_]env.BuiltinWord{
     .{
         .name = "read",
         .effect = "bytes -- members",
-        .doc = "Validate a tar byte list with the hostile-input parser and limits that `unpack` relies on, without filesystem writes, and return its members in archive order as `{path string kind symbol bytes list}`. Kinds are `` `file `` and `` `directory ``; a directory's bytes are `[]`. Unsafe, linked, special, duplicate, malformed, or over-limit members and invalid byte items are `` `domain ``; a non-list input is `` `type ``.",
+        .doc = "Validate a tar byte list with the same parser and limits for hostile input that `unpack` relies on, and return its members in archive order as `{path string kind symbol bytes list}` dictionaries. `read` writes nothing to the filesystem. The kinds are `` `file `` and `` `directory ``, and a directory's bytes are `[]`. An unsafe, linked, special, duplicate, malformed, or over-limit member, or an element that is not an integer in `0...255`, raises `` `domain ``; an input that is not a list raises `` `type ``.",
         .primitive = readWord,
     },
 };
@@ -67,7 +69,7 @@ const ReadDriver = struct {
 
     const Archive = struct {
         bytes: heap.Owned(storage.ByteVector),
-        slots: heap.Owned([]?*Entry),
+        buckets: heap.Owned([]?*Entry),
     };
     const ScanContext = struct {
         tar_offset: usize = 0,
@@ -90,7 +92,8 @@ const ReadDriver = struct {
         built: usize,
         index: usize = 0,
     };
-    /// One member dict under construction: its path text, then its contents.
+    /// The member dictionary under construction. The driver builds its path
+    /// text first, and then its contents.
     const MemberWork = union(enum) {
         next,
         text: struct { materializer: storage.Utf8Materializer, entry: *const Entry },
@@ -101,7 +104,7 @@ const ReadDriver = struct {
         insert_member: struct {
             entry: Entry,
             next_offset: usize,
-            slot: usize,
+            bucket: usize,
             probes: usize = 0,
         },
         parse_pax: Pax,
@@ -135,10 +138,10 @@ const ReadDriver = struct {
     };
     const Parsing = union(enum) {
         encode_bytes: heap.Owned(storage.ByteVectorEncoder),
-        allocate_slots: heap.Owned(storage.ByteVector),
-        initialize_slots: struct {
+        allocate_buckets: heap.Owned(storage.ByteVector),
+        initialize_buckets: struct {
             bytes: heap.Owned(storage.ByteVector),
-            slots: heap.Owned([]?*Entry),
+            buckets: heap.Owned([]?*Entry),
             index: usize = 0,
         },
     };
@@ -170,7 +173,8 @@ const ReadDriver = struct {
         cleanup: CleanupWork,
     };
 
-    /// Polls while its operation runs; its cleanup must finish under cancellation.
+    /// The driver handles its own cancellation: it polls while its operation
+    /// runs, and its cleanup must finish even after the fiber is cancelled.
     pub const cancellation: machine.DriverCancellation = .own;
 
     pub fn advance(fiber: *Fiber, self: *ReadDriver) MachineError!machine.WorkProgress {
@@ -196,8 +200,8 @@ const ReadDriver = struct {
     ) MachineError!driver_completion.Progress {
         return switch (parsing.*) {
             .encode_bytes => |*encoder| self.encodeBytes(fiber, encoder),
-            .allocate_slots => |*bytes| self.allocateSlots(fiber, bytes),
-            .initialize_slots => |*initialization| self.initializeSlots(fiber, initialization),
+            .allocate_buckets => |*bytes| self.allocateBuckets(fiber, bytes),
+            .initialize_buckets => |*initialization| self.initializeBuckets(fiber, initialization),
         };
     }
 
@@ -242,7 +246,7 @@ const ReadDriver = struct {
     fn takeArchive(archive: *Archive) Archive {
         return .{
             .bytes = .init(archive.bytes.take()),
-            .slots = .init(archive.slots.take()),
+            .buckets = .init(archive.buckets.take()),
         };
     }
 
@@ -262,41 +266,41 @@ const ReadDriver = struct {
             .pending => return .stepped,
             .complete => |bytes| {
                 encoder.deinit(fiber.releases, self.allocator);
-                self.state = .{ .parsing = .{ .allocate_slots = .init(bytes) } };
+                self.state = .{ .parsing = .{ .allocate_buckets = .init(bytes) } };
                 return .stepped;
             },
         }
     }
 
-    fn allocateSlots(
+    fn allocateBuckets(
         self: *ReadDriver,
         fiber: *Fiber,
         bytes: *heap.Owned(storage.ByteVector),
     ) MachineError!driver_completion.Progress {
         if (bytes.borrow().bytes().len > max_tar_bytes)
             return self.failDomain(fiber, "tar archive exceeds the 1 GiB limit");
-        const slots = try self.allocator.alloc(?*Entry, member_slots);
-        self.state = .{ .parsing = .{ .initialize_slots = .{
+        const buckets = try self.allocator.alloc(?*Entry, member_buckets);
+        self.state = .{ .parsing = .{ .initialize_buckets = .{
             .bytes = .init(bytes.take()),
-            .slots = .init(slots),
+            .buckets = .init(buckets),
         } } };
         return .stepped;
     }
 
-    fn initializeSlots(
+    fn initializeBuckets(
         self: *ReadDriver,
         fiber: *Fiber,
-        initialization: *@FieldType(Parsing, "initialize_slots"),
+        initialization: *@FieldType(Parsing, "initialize_buckets"),
     ) MachineError!driver_completion.Progress {
-        const slots = initialization.slots.borrow();
-        const end = initialization.index + fiber.workBudget().take(slots.len - initialization.index);
-        @memset(slots[initialization.index..end], null);
+        const buckets = initialization.buckets.borrow();
+        const end = initialization.index + fiber.workBudget().take(buckets.len - initialization.index);
+        @memset(buckets[initialization.index..end], null);
         initialization.index = end;
-        if (end != slots.len) return .stepped;
+        if (end != buckets.len) return .stepped;
 
         const archive: Archive = .{
             .bytes = .init(initialization.bytes.take()),
-            .slots = .init(initialization.slots.take()),
+            .buckets = .init(initialization.buckets.take()),
         };
         self.state = .{ .active = .{ .archive = archive, .scanning = .{} } };
         return .stepped;
@@ -393,7 +397,7 @@ const ReadDriver = struct {
         scanning.work = .{ .insert_member = .{
             .entry = entry,
             .next_offset = next_offset,
-            .slot = @intCast(hash & (member_slots - 1)),
+            .bucket = @intCast(hash & (member_buckets - 1)),
         } };
         return .stepped;
     }
@@ -500,18 +504,18 @@ const ReadDriver = struct {
         const entry = &insertion.entry;
         const work = fiber.workBudget();
         while (work.spend()) {
-            const slot = &archive.slots.borrow()[insertion.slot];
-            if (slot.*) |prior| {
+            const bucket = &archive.buckets.borrow()[insertion.bucket];
+            if (bucket.*) |prior| {
                 if (std.mem.eql(u8, prior.path, entry.path))
                     return self.failDomain(fiber, "tar archive contains a duplicate member path");
                 insertion.probes += 1;
-                if (insertion.probes == member_slots)
+                if (insertion.probes == member_buckets)
                     return self.failDomain(fiber, "tar member table is full");
-                insertion.slot = (insertion.slot + 1) & (member_slots - 1);
+                insertion.bucket = (insertion.bucket + 1) & (member_buckets - 1);
                 continue;
             }
             const stored = try self.entries.borrowMut().appendPtr(entry.*);
-            slot.* = stored;
+            bucket.* = stored;
             scanning.context.tar_offset = insertion.next_offset;
             scanning.work = .tar_header;
             return .stepped;
@@ -656,7 +660,7 @@ const ReadDriver = struct {
         releases: *heap.ReleaseDomain,
         allocator: std.mem.Allocator,
     ) void {
-        archive.slots.deinit(releases, allocator);
+        archive.buckets.deinit(releases, allocator);
         archive.bytes.deinit(releases, allocator);
     }
 
@@ -709,10 +713,10 @@ const ReadDriver = struct {
     ) void {
         switch (parsing.*) {
             .encode_bytes => |*encoder| encoder.deinit(releases, allocator),
-            .allocate_slots => |*bytes| bytes.deinit(releases, allocator),
-            .initialize_slots => |*initialization| {
+            .allocate_buckets => |*bytes| bytes.deinit(releases, allocator),
+            .initialize_buckets => |*initialization| {
                 initialization.bytes.deinit(releases, allocator);
-                initialization.slots.deinit(releases, allocator);
+                initialization.buckets.deinit(releases, allocator);
             },
         }
     }

@@ -1,4 +1,5 @@
-//! Embedded target-language bootstrap loader.
+//! Loads the embedded prelude, the ECL source that defines part of core,
+//! during bootstrap.
 const std = @import("std");
 const print = @import("print.zig");
 const heap = @import("heap.zig");
@@ -43,21 +44,22 @@ pub fn installSource(
     var environment = building.runtime();
     var archive = archive_owner.view();
     var diag: reader.Diag = .{};
-    // Core alone is the chain for a primitive or an embedded prelude
-    // definition, so every word this text contains links to a core slot.
+    // A primitive or an embedded prelude definition resolves its words only
+    // in core. Therefore the linker links every word in this text to the cell
+    // of a core place.
     var ingestion = try archive.sourceIngestCursor(
         source_name,
         source,
         &diag,
-        environment.linker(environment.coreScopeId()),
+        environment.linker(environment.coreRootId()),
     );
     defer {
         while (!ingestion.advanceRetirement())
             _ = release_domain.advance(machine.kernel_poll_quantum);
         host.drain();
     }
-    // The embedded prelude is a fixed, bounded input read on the installing
-    // thread before any fiber exists, so no fiber's turn meters it.
+    // The embedded prelude is a fixed, bounded input. The installing thread
+    // reads it before any fiber exists, so no turn's work budget limits it.
     var work = poll.unbounded();
     const root_header = while (true) {
         switch (ingestion.advance(&work) catch |err| switch (err) {
@@ -78,19 +80,21 @@ pub fn installSource(
         .empty,
         &environment,
         &archive,
-        // Phrases are recognized only once the core is frozen and the session
-        // runs; the bootstrap fiber evaluates the prelude generically.
+        // Idioms are recognized only after core is sealed and the session
+        // runs. Therefore the bootstrap fiber evaluates the prelude without
+        // idiom recognition.
         .{ .registry = registry, .idiom_mode = .generic_only, .phase = .bootstrap },
         cancelled,
         .{ .bootstrap = building.corePublisher() },
-        .{ .scope = environment.coreScopeId() },
+        .{ .root = environment.coreRootId() },
     );
     defer fiber.deinit();
     machine.run(&fiber, root_header) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Ecl => {
             // The prelude is fixed at build time, so a failure here is a
-            // source defect; report it rather than leaving a bare panic.
+            // defect in its source. The failure is logged so that the
+            // cause is visible, instead of a panic without a message.
             if (fiber.terminal == .failed) {
                 const rendered = try print.toOwnedString(allocator, fiber.terminal.failed);
                 defer allocator.free(rendered);

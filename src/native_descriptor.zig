@@ -1,4 +1,5 @@
-//! Bounded validation and runtime-owned materialization of native descriptors.
+//! Validates the descriptor that a native module exports, in bounded steps, and
+//! copies its text and effects into values that the runtime owns.
 
 const std = @import("std");
 const abi = @import("native-abi");
@@ -17,7 +18,7 @@ const max_word_name_bytes = 256;
 const max_document_bytes = 64 * 1024;
 const max_definitions = 4096;
 const max_capabilities = 64;
-const max_effect_slots = 256;
+const max_effect_elements = 256;
 
 pub const ValidateError = error{
     OutOfMemory,
@@ -74,7 +75,7 @@ pub const EndpointDefinition = struct {
     direction: enum { input, output },
     owner: enum { resource, exchange },
 };
-const EndpointSlot = struct { resource: ?EndpointDefinition = null, exchange: ?EndpointDefinition = null };
+const EndpointEntry = struct { resource: ?EndpointDefinition = null, exchange: ?EndpointDefinition = null };
 
 pub const CapacityFailureDefinition = struct {
     state_size: u32,
@@ -169,7 +170,7 @@ const DescriptorState = struct {
     invoke: abi.Invoke,
     callback_count: u32,
     ports: PortDefinitions,
-    endpoints: []EndpointSlot,
+    endpoints: []EndpointEntry,
     instance: ?abi.InstanceDefinition,
 
     fn deinit(self: *DescriptorState) void {
@@ -186,8 +187,9 @@ const DescriptorState = struct {
     }
 };
 
-/// Opaque validated metadata. Construction is possible only through
-/// `ValidateCursor`, and destruction stays bound to the issuing host root.
+/// A native module's descriptor after validation. Only `ValidateCursor` can
+/// construct one, and `deinit` releases its contents through the
+/// `HostCleanup` that it was created with.
 pub const ValidatedDescriptor = opaque {
     fn state(self: *const ValidatedDescriptor) *const DescriptorState {
         return @ptrCast(@alignCast(self));
@@ -230,10 +232,10 @@ pub const ValidatedDescriptor = opaque {
     pub fn endpoint(self: *const ValidatedDescriptor, kind: u32, id: u6, owner: enum { resource, exchange }) ?EndpointDefinition {
         const index = @as(usize, kind) * 64 + id;
         if (index >= self.state().endpoints.len) return null;
-        const slot = self.state().endpoints[index];
+        const entry = self.state().endpoints[index];
         return switch (owner) {
-            .resource => slot.resource,
-            .exchange => slot.exchange,
+            .resource => entry.resource,
+            .exchange => entry.exchange,
         };
     }
 };
@@ -281,7 +283,8 @@ const DocumentBuild = struct {
         self.* = undefined;
     }
 
-    /// Null means the caller's allowance was spent first.
+    /// Performs bounded work, and returns the documentation when it is
+    /// complete, or null when the work budget runs out first.
     fn advance(self: *DocumentBuild, work: *poll.WorkBudget) ValidateError!?*env.DocumentationString {
         while (true) switch (self.state) {
             .materialize => |*materializer| switch (try materializer.advance(work)) {
@@ -333,7 +336,7 @@ const EffectBuild = struct {
     tokens: []value.Value,
     state: State = .{ .inputs = .{} },
 
-    const SlotState = struct {
+    const ElementState = struct {
         index: usize = 0,
         work: union(enum) {
             next,
@@ -341,9 +344,9 @@ const EffectBuild = struct {
         } = .next,
     };
     const State = union(enum) {
-        inputs: SlotState,
+        inputs: ElementState,
         separator,
-        outputs: SlotState,
+        outputs: ElementState,
         materialize: list.GenericValueMaterializer,
         materialized: value.Value,
         complete: env.ValidatedEffect,
@@ -357,7 +360,7 @@ const EffectBuild = struct {
             @as(usize, definition.input_count),
             @as(usize, definition.output_count),
         ) catch return error.CountOverflow;
-        if (definition.input_count > max_effect_slots or definition.output_count > max_effect_slots)
+        if (definition.input_count > max_effect_elements or definition.output_count > max_effect_elements)
             return error.CountOverflow;
         const token_count = std.math.add(usize, count, 1) catch return error.CountOverflow;
         return .{
@@ -379,19 +382,21 @@ const EffectBuild = struct {
         self.* = undefined;
     }
 
-    /// Null means the caller's allowance was spent first.
+    /// Performs bounded work, and returns the effect when it is complete, or
+    /// null when the work budget runs out first.
     fn advance(self: *EffectBuild, work: *poll.WorkBudget) ValidateError!?env.ValidatedEffect {
-        // Materialization is charged by the materializer, not ahead of it.
+        // The materializer charges the work budget for its own steps, so this
+        // loop does not charge it again for them.
         while (self.state == .materialize or work.spend()) switch (self.state) {
-            .inputs => |*slots| {
-                if (try self.advanceSlot(slots, true)) self.state = .separator;
+            .inputs => |*elements| {
+                if (try self.advanceElement(elements, true)) self.state = .separator;
             },
             .separator => {
                 self.tokens[self.definition.input_count] = .{ .symbol = .{ .name = try intern.intern("--") } };
                 self.state = .{ .outputs = .{} };
             },
-            .outputs => |*slots| {
-                if (try self.advanceSlot(slots, false)) {
+            .outputs => |*elements| {
+                if (try self.advanceElement(elements, false)) {
                     self.state = .{ .materialize = .init(self.host.allocator(), self.tokens) };
                 }
             },
@@ -403,8 +408,9 @@ const EffectBuild = struct {
                 },
             },
             .materialized => |item| {
-                // A native call takes exactly its declared inputs and completes
-                // with exactly its declared outputs, so no row is admitted.
+                // A native call takes exactly its declared inputs and returns
+                // exactly its declared outputs, so an effect that contains a
+                // row (`...`) is rejected.
                 const parsed = env.ValidatedEffect.parse(item.list) orelse null;
                 if (parsed == null or parsed.?.result_depth != .exact) {
                     heap.hostDomain(self.host).releaseValue(item);
@@ -420,34 +426,34 @@ const EffectBuild = struct {
         return null;
     }
 
-    fn advanceSlot(self: *EffectBuild, slots: *SlotState, input: bool) ValidateError!bool {
-        const index = slots.index;
+    fn advanceElement(self: *EffectBuild, elements: *ElementState, input: bool) ValidateError!bool {
+        const index = elements.index;
         const count = if (input) self.definition.input_count else self.definition.output_count;
         if (index == count) return true;
         const base = if (input) self.definition.inputs_ptr else self.definition.outputs_ptr;
         const stride = if (input) self.definition.input_record_size else self.definition.output_record_size;
-        switch (slots.work) {
+        switch (elements.work) {
             .inserting => |*inserter| return switch (try inserter.advance()) {
                 .pending => false,
                 .complete => |id| complete: {
                     const token_index = if (input)
-                        slots.index
+                        elements.index
                     else
-                        @as(usize, self.definition.input_count) + 1 + slots.index;
+                        @as(usize, self.definition.input_count) + 1 + elements.index;
                     self.tokens[token_index] = .{ .symbol = .{ .name = id } };
-                    slots.index += 1;
-                    slots.work = .next;
+                    elements.index += 1;
+                    elements.work = .next;
                     break :complete false;
                 },
             },
             .next => {
                 const records = try RecordArray(abi.EffectSlot).init(base, count, stride);
-                const slot = try records.read(index);
-                try validateRecordSize(slot.size, @sizeOf(abi.EffectSlot));
-                const bytes = guestUtf8(slot.name_ptr, slot.name_len, max_word_name_bytes) catch
+                const record = try records.read(index);
+                try validateRecordSize(record.size, @sizeOf(abi.EffectSlot));
+                const bytes = guestUtf8(record.name_ptr, record.name_len, max_word_name_bytes) catch
                     return error.InvalidEffect;
                 if (bytes.len == 0) return error.InvalidEffect;
-                slots.work = .{ .inserting = intern.insertionCursor(bytes) };
+                elements.work = .{ .inserting = intern.insertionCursor(bytes) };
                 return false;
             },
         }
@@ -476,7 +482,7 @@ pub const ValidateCursor = struct {
         ports: PortDefinitions,
         requirements: []abi.CapabilityRequirement,
         definitions: []ValidatedDefinition,
-        endpoints: []EndpointSlot,
+        endpoints: []EndpointEntry,
     };
     const ModuleArtifacts = struct {
         descriptor: abi.Descriptor,
@@ -486,7 +492,7 @@ pub const ValidateCursor = struct {
         requirements: []abi.CapabilityRequirement,
         capability_index: usize = 0,
         definitions: []ValidatedDefinition,
-        endpoints: []EndpointSlot,
+        endpoints: []EndpointEntry,
         definition_index: usize = 0,
         endpoint_masks: [abi.max_port_definitions]u64 = @splat(0),
         resource_endpoint_masks: [abi.max_port_definitions]u64 = @splat(0),
@@ -546,7 +552,8 @@ pub const ValidateCursor = struct {
 
     pub fn advance(self: *ValidateCursor, work: *poll.WorkBudget) ValidateError!Progress {
         std.debug.assert(self.state != .complete and self.state != .failed);
-        // Documentation and effect builders are charged by their own work.
+        // The documentation and effect builders charge the work budget for
+        // their own steps, so this loop does not charge it for those states.
         while (switch (self.state) {
             .module_doc, .definition_doc, .definition_effect => true,
             else => work.spend(),
@@ -757,7 +764,7 @@ pub const ValidateCursor = struct {
             descriptor.definition_count,
         );
         errdefer self.host.allocator().free(definitions);
-        const endpoints = try self.host.allocator().alloc(EndpointSlot, @as(usize, descriptor.port_count) * 64);
+        const endpoints = try self.host.allocator().alloc(EndpointEntry, @as(usize, descriptor.port_count) * 64);
         self.state = .{ .endpoint_storage = .{ .allocated = .{
             .descriptor = descriptor,
             .ports = ports,
@@ -952,10 +959,10 @@ pub const ValidateCursor = struct {
                 if (mask.* & bit != 0) return error.DuplicateDefinition;
                 mask.* |= bit;
                 const endpoint_value = endpointCapability(binding);
-                const slot = &module.endpoints[@as(usize, binding.resource) * 64 + binding.endpoint];
+                const entry = &module.endpoints[@as(usize, binding.resource) * 64 + binding.endpoint];
                 switch (endpoint_value.owner) {
-                    .resource => slot.resource = endpoint_value,
-                    .exchange => slot.exchange = endpoint_value,
+                    .resource => entry.resource = endpoint_value,
+                    .exchange => entry.exchange = endpoint_value,
                 }
             },
             .call => unreachable,
@@ -1044,8 +1051,11 @@ fn validateRecordSize(size: u32, expected: u32) ValidateError!void {
     if (size != expected) return error.RecordSizeMismatch;
 }
 
-/// The single module-to-host text ingress. Callers choose only their semantic
-/// length ceiling; pointer/null, representability, and UTF-8 policy live here.
+/// Returns text that a native module passed to the host, after checking it.
+/// Every piece of module text enters the host through this function. The caller
+/// chooses only the maximum length. This function checks the pointer for null,
+/// checks that the length fits in `usize`, and checks that the bytes are valid
+/// UTF-8.
 pub fn guestUtf8(
     pointer: ?[*]const u8,
     length: u64,

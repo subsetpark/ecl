@@ -1,4 +1,4 @@
-//! Cross-layer frame-machine proofs owned by M3's final patch.
+//! Cross-layer proofs for the frame machine.
 
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
@@ -512,8 +512,9 @@ test "dynamic context: *file* follows authored source provenance" {
         try std.testing.expectEqualStrings("\"definition.ecl\"", display.bytes());
     }
 
-    // Module construction re-scopes words without changing their reader
-    // provenance, so qualified dispatch observes the module source too.
+    // Module construction relinks words without changing their reader
+    // provenance, so `*file*` in a word reached by qualified dispatch also
+    // reports the module source.
     try std.testing.expect((try runtime.runUnit(
         "module-definition.ecl",
         "pop ((*file*) `where-defined def) `located @defm",
@@ -526,7 +527,8 @@ test "dynamic context: *file* follows authored source provenance" {
     }
 
     // Concatenation builds a fresh quotation with no source provenance. Its
-    // contents do not borrow a filename from either authored input or caller.
+    // contents do not take a filename from the authored input or from the
+    // caller.
     const failure = (try runtime.runUnit(
         "runtime-built-caller.ecl",
         "pop (*file*) (1 pop) cat apply",

@@ -1,4 +1,5 @@
-//! Iterative, representation-independent structural equality and hashing.
+//! Structural equality and hashing. Both are iterative, and both give the
+//! same result whatever the representation of the values.
 
 const std = @import("std");
 const env = @import("env.zig");
@@ -41,9 +42,10 @@ const Action = union(enum) {
     },
 };
 
-/// Blocking structural equality and hashing. They drive a cursor to
-/// completion in one call, so they exist only in test builds; production code
-/// drives `MatchCursor` or `HashCursor` against its owner's budget.
+/// Blocking structural equality and hashing. These functions drive a cursor
+/// to completion in one call, so they exist only in test builds. Production
+/// code drives `MatchCursor` or `HashCursor` against its owner's work
+/// budget.
 pub const testing = if (@import("builtin").is_test) struct {
     pub fn match(allocator: std.mem.Allocator, a: Value, b: Value) error{OutOfMemory}!bool {
         var cursor = try MatchCursor.init(allocator, a, b);
@@ -58,12 +60,13 @@ pub const testing = if (@import("builtin").is_test) struct {
     }
 } else struct {};
 
-/// The comparison a match needs no worklist for, answered within one charged
-/// transition: any pair that is not a list against a list or a dict against a
-/// dict, and two flat leaves of at most `flat_leaf_grain` elements. `null`
-/// means the pair has structure to walk. `MatchCursor` answers its own leaf
-/// case from here, so a caller that takes this answer directly cannot
-/// disagree with the cursor.
+/// Returns the result of a comparison that needs no worklist, decided within
+/// one charged transition. Such a comparison is any pair that is not a list
+/// compared with a list or a dict compared with a dict, and also two flat
+/// leaves of at most `flat_leaf_grain` elements. Returns null when the pair
+/// has structure to walk. `MatchCursor` decides its own leaf case with this
+/// function, so a caller that uses this result directly cannot disagree with
+/// the cursor.
 pub fn matchWithoutStructure(a: Value, b: Value) ?bool {
     if (numericPair(a, b)) return numberEqual(a, b);
     if (a.tag() != b.tag()) return false;
@@ -71,20 +74,19 @@ pub fn matchWithoutStructure(a: Value, b: Value) ?bool {
     return switch (a) {
         .int, .float => unreachable,
         .char => |codepoint| codepoint == b.char,
-        // Two symbols match when they denote the same thing. A symbol's scope
-        // is resolution metadata outside its identity as a value: `(dup)`
-        // written in a module, `(dup)` written at the session, and `"dup"
-        // symbol` are the same datum, and `match?` has always said so.
-        // A lowered locals operation's count or index is part of what it
-        // says, unlike resolution metadata.
+        // Two symbols match when they have the same name. A symbol's link,
+        // which identifies the cell it resolves through, is resolution metadata and
+        // not part of its identity as a value. For example, `(dup)` written in
+        // a module, `(dup)` written at the session, and `"dup" symbol` are the
+        // same datum, and `match?` reports that they match. However, a lowered
+        // locals operation's count or index is part of its meaning, unlike
+        // resolution metadata, so it is compared.
         .symbol => |reference| reference.name == b.symbol.name and
-            std.meta.eql(env.localOperand(reference.slot), env.localOperand(b.symbol.slot)),
+            std.meta.eql(env.localOperand(reference.link), env.localOperand(b.symbol.link)),
         .task => |header| header == b.task,
         .port => |header| header == b.port,
         .address => |header| heap.addressTarget(header) == heap.addressTarget(b.address),
-        // Image identity, never structural traversal: two references to one
-        // image match and two constructions never do, and no comparison
-        // enters the frozen environment or initial-state template.
+        // Lists were handled before this switch.
         .list => unreachable,
         .dict => null,
     };
@@ -92,8 +94,9 @@ pub fn matchWithoutStructure(a: Value, b: Value) ?bool {
 
 pub const MatchProgress = poll.Progress(bool);
 
-/// Owned structural-comparison state. `advance` performs at most `budget`
-/// worklist transitions, including nested dictionary-key hashing.
+/// A cursor that owns the state of one structural comparison. `advance`
+/// performs at most as many worklist transitions as the work budget allows,
+/// including the hashing of nested dict keys.
 pub const MatchCursor = struct {
     allocator: std.mem.Allocator,
     actions: poll.ChunkStack(Action),
@@ -120,9 +123,9 @@ pub const MatchCursor = struct {
         self.* = undefined;
     }
 
-    /// Advances against the caller's one shared allowance. A parent cursor
-    /// can continue after completion without guessing how much child work the
-    /// completed comparison consumed.
+    /// Advances against the caller's shared work budget. Because the budget
+    /// is shared, a parent cursor can continue after completion without
+    /// estimating how much work the completed comparison consumed.
     pub fn advance(
         self: *MatchCursor,
         work: *poll.WorkBudget,
@@ -133,12 +136,14 @@ pub const MatchCursor = struct {
         return .pending;
     }
 
-    /// One bounded transition; a non-null result means the cursor is done.
+    /// Compares one pair of child values in one bounded transition. A pair
+    /// with no structure is decided at once, and any other pair is pushed
+    /// onto the worklist.
     fn compareChild(self: *MatchCursor, a: Value, b: Value) error{OutOfMemory}!void {
-        // A scalar child completes within its parent's charged transition;
-        // only structural descent needs another continuation slot.
-        if (matchWithoutStructure(a, b)) |answer| {
-            self.last = answer;
+        // A scalar child completes within its parent's charged transition.
+        // Only a structural descent needs another worklist entry.
+        if (matchWithoutStructure(a, b)) |result| {
+            self.last = result;
         } else {
             try self.actions.push(.{ .compare = .{ .a = a, .b = b } });
         }
@@ -188,8 +193,8 @@ pub const MatchCursor = struct {
         const action = self.actions.pop() orelse return self.last;
         switch (action) {
             .compare => |pair| {
-                if (matchWithoutStructure(pair.a, pair.b)) |answer| {
-                    self.last = answer;
+                if (matchWithoutStructure(pair.a, pair.b)) |result| {
+                    self.last = result;
                     return null;
                 }
                 switch (pair.a) {
@@ -240,7 +245,7 @@ pub const MatchCursor = struct {
             .string_compare => |continuation| {
                 var next = continuation;
                 const remaining: usize = @intCast(next.a.length() - next.index);
-                // The transition already paid for its first character.
+                // The transition has already been charged for its first character.
                 const count = 1 + work.take(@min(remaining - 1, 255));
                 self.last = matchStringRange(next.a, next.b, next.index, count);
                 next.index += count;
@@ -318,8 +323,8 @@ pub const MatchCursor = struct {
     }
 };
 
-/// Exact scalar ordering for the provisional M3 arithmetic seam. Mixed
-/// int/float comparisons never round the integer through f64 first.
+/// Returns the exact ordering of two scalars. A comparison of an int with a
+/// float never rounds the int through f64 first.
 pub fn compareScalars(a: Value, b: Value) error{NotComparable}!std.math.Order {
     return switch (a) {
         .int => |a_int| switch (b) {
@@ -402,8 +407,8 @@ const HashAction = union(enum) {
 
 pub const HashProgress = poll.Progress(u64);
 
-/// Owned structural-hash state. Every transition is bounded and the cursor
-/// never relocates its accumulated continuation stack.
+/// A cursor that owns the state of one structural hash. Every transition is
+/// bounded, and the cursor never moves its accumulated worklist.
 pub const HashCursor = struct {
     actions: poll.ChunkStack(HashAction),
     last: u64 = 0,
@@ -536,7 +541,7 @@ pub const HashCursor = struct {
 const string_kinds = [_]value.HeapKind{ .leaf_char1, .leaf_char2, .leaf_char4 };
 
 // These slices are borrowed only within one charged transition. The cursor's
-// caller keeps the source values alive through completion or cancellation.
+// caller keeps the source values alive until completion or cancellation.
 fn stringSlice(comptime kind: value.HeapKind, header: *value.ListHandle) []const heap.LeafElement(kind) {
     return switch (kind) {
         .leaf_char1 => heap.chars8(header),
@@ -546,15 +551,17 @@ fn stringSlice(comptime kind: value.HeapKind, header: *value.ListHandle) []const
     };
 }
 
-/// The most elements two flat leaves compare in one charged transition: the
-/// grain of the cursor's own string comparison.
+/// The largest number of elements of two flat leaves that are compared in
+/// one charged transition. This is also the chunk size of the cursor's own
+/// string comparison.
 pub const flat_leaf_grain = 256;
 
 /// Every typed leaf representation, numeric and string.
 pub const flat_leaf_kinds = [_]value.HeapKind{ .leaf_u8, .leaf_i64, .leaf_f64, .leaf_char1, .leaf_char2, .leaf_char4 };
 
-/// Two typed leaves compared element by element under the scalar rules, with
-/// no worklist. `null` for a generic spine or a leaf longer than one grain.
+/// Compares two typed leaves element by element under the scalar rules, with
+/// no worklist. Returns null for a generic spine or for a leaf longer than
+/// `flat_leaf_grain`.
 fn matchFlatLeaves(a: *value.ListHandle, b: *value.ListHandle) ?bool {
     const a_kind = a.kind();
     const b_kind = b.kind();
@@ -574,10 +581,11 @@ fn matchFlatLeaves(a: *value.ListHandle, b: *value.ListHandle) ?bool {
 }
 
 /// Whether two equally long runs of typed-leaf elements match element by
-/// element under the scalar rules: numbers by mathematical value across
-/// widths and int/float, characters by codepoint across widths, and no
-/// character ever matching a number. Every flat comparison, inside a cursor
-/// or a fused kernel, decides elements here. The caller charges the work.
+/// element under the scalar rules. Numbers match by mathematical value across
+/// widths and across int and float, characters match by codepoint across
+/// widths, and a character never matches a number. Every flat comparison,
+/// inside a cursor or a fused kernel, compares elements with this function.
+/// The caller charges the work.
 pub fn leafElementsMatch(
     comptime left_kind: value.HeapKind,
     comptime right_kind: value.HeapKind,
@@ -587,8 +595,9 @@ pub fn leafElementsMatch(
     std.debug.assert(left.len == right.len);
     const left_string = comptime isStringKind(left_kind);
     if (comptime left_string != isStringKind(right_kind)) return left.len == 0;
-    // Floats exclude NaN, so `==` is value equality; only their bits differ
-    // from it, at signed zero, and so they never compare as bytes.
+    // Floats exclude NaN, so `==` is value equality. Their bits differ from
+    // value equality only at signed zero, so floats are never compared as
+    // bytes.
     if (comptime left_kind == right_kind and left_kind != .leaf_f64)
         return std.mem.eql(heap.LeafElement(left_kind), left, right);
     if (comptime left_string) {
@@ -601,8 +610,8 @@ pub fn leafElementsMatch(
 }
 
 /// Whether boxed `values` match the equally long typed-leaf `items` element
-/// by element. A typed element is a scalar, so every pair is decided by
-/// `matchWithoutStructure` with no worklist. The caller charges the work.
+/// by element. A typed element is a scalar, so `matchWithoutStructure`
+/// decides every pair with no worklist. The caller charges the work.
 pub fn valuesMatchLeafElements(
     comptime kind: value.HeapKind,
     values: []const Value,
@@ -685,9 +694,10 @@ fn numericPair(a: Value, b: Value) bool {
     return a_numeric and b_numeric;
 }
 
-/// NaN is excluded by the language boundary. Mixed int/float equality must not
-/// round the integer to f64: the float is equal only when it is integral,
-/// inside the i64 domain, and converts back to the original integer.
+/// Whether two numbers are equal. The language excludes NaN at its boundary.
+/// Equality of an int and a float must not round the int to f64. Instead,
+/// the float is equal only when it is integral, inside the i64 range, and
+/// converts back to the original int.
 fn numberEqual(a: Value, b: Value) bool {
     return switch (a) {
         .int => |a_int| switch (b) {
@@ -706,9 +716,10 @@ fn numberEqual(a: Value, b: Value) bool {
 
 /// A leaf element's identity under whole-value matching, as a hashable key.
 /// Numbers match by mathematical value across int and float, so a float that
-/// equals an int keys as that int; any other float keys by its bits, which
-/// `==` agrees with because floats exclude NaN. Codepoints and symbols key as
-/// themselves; callers never compare across those domains.
+/// equals an int has the same key as that int. Any other float is keyed by
+/// its bits, and `==` agrees with the bits because floats exclude NaN.
+/// Codepoints and symbols are keyed as themselves, and callers never compare
+/// across those domains.
 pub const LeafMatchKey = struct {
     class: enum(u8) { empty, integer, real, other },
     bits: u64,
@@ -736,9 +747,9 @@ pub const LeafMatchKey = struct {
     }
 };
 
-/// Exact identity between the two numeric storage widths. Typed leaf kernels
-/// use this same rule instead of rounding an integer through `f64` or growing a
-/// second notion of numeric equality beside structural `match?`.
+/// Whether an int and a float are exactly equal. Typed leaf kernels use this
+/// same rule instead of rounding an int through `f64` or defining a second
+/// kind of numeric equality beside structural `match?`.
 pub fn intFloatEqual(integer: i64, floating: f64) bool {
     const i64_min_f64: f64 = -9_223_372_036_854_775_808.0;
     const i64_max_exclusive_f64: f64 = 9_223_372_036_854_775_808.0;
@@ -758,15 +769,16 @@ fn numericHash(number: f64) u64 {
     return mix(0x4e55_4d42, @bitCast(normalized));
 }
 
-/// The hash `HashCursor` reaches without a worklist: a value with no structure
-/// to walk. `null` means it has some. The cursor's own leaf case is this call,
-/// so a caller that takes the answer directly cannot disagree with it.
+/// Returns the hash that `HashCursor` computes without a worklist, for a value
+/// with no structure to walk. Returns null when the value has structure. The
+/// cursor's own leaf case calls this function, so a caller that uses this
+/// result directly cannot disagree with the cursor.
 pub fn scalarHash(item: Value) ?u64 {
     return switch (item) {
         .int => |number| numericHash(@floatFromInt(number)),
         .float => |number| numericHash(number),
         .char => |codepoint| characterHash(codepoint),
-        .symbol => |id| mix(0x5359_4d42, id.name) ^ (if (env.localOperand(id.slot)) |operand| mix(0x4c4f_4341, operand) else 0),
+        .symbol => |id| mix(0x5359_4d42, id.name) ^ (if (env.localOperand(id.link)) |operand| mix(0x4c4f_4341, operand) else 0),
         .task => |header| mix(0x5441_534b, @intFromPtr(header)),
         .port => |header| mix(0x504f_5254, @intFromPtr(header)),
         .address => |header| mix(0x4144_4452, @intFromPtr(heap.addressTarget(header))),
@@ -807,15 +819,15 @@ fn allocationFailureProbe(allocator: std.mem.Allocator) !void {
     _ = try testing.hash(allocator, left);
 }
 
-// A word's scope is resolution metadata outside its identity, and both
-// equality and hashing must keep ignoring it. Construction re-scoping relies on
-// exactly this: it shares the source dict's hash list rather than rehashing a
-// single key, which is only sound while a re-scoped key hashes and compares
-// identically. Break that and this test fails rather than the sharing silently
-// producing a dict whose hashes do not match its keys.
-test "identity: a word's slot changes neither equality nor hash" {
-    const written_at_session: Value = .{ .symbol = .{ .name = 7, .slot = 0 } };
-    const written_in_module: Value = .{ .symbol = .{ .name = 7, .slot = 42 } };
+// A word's link is resolution metadata and not part of its identity, so both
+// equality and hashing must ignore it. Relinking during module construction
+// depends on this: it shares the source dict's hash list rather than
+// rehashing each key, which is correct only while a relinked key hashes and
+// compares identically. If that ever changes, this test fails, instead of
+// the sharing silently producing a dict whose hashes do not match its keys.
+test "identity: a word's link changes neither equality nor hash" {
+    const written_at_session: Value = .{ .symbol = .{ .name = 7, .link = 0 } };
+    const written_in_module: Value = .{ .symbol = .{ .name = 7, .link = 42 } };
     try std.testing.expectEqual(
         @as(?bool, true),
         matchWithoutStructure(written_at_session, written_in_module),
@@ -824,9 +836,9 @@ test "identity: a word's slot changes neither equality nor hash" {
         scalarHash(written_at_session),
         scalarHash(written_in_module),
     );
-    // And a different name still differs, so the invariance is about scope
-    // alone rather than about words comparing equal to each other.
-    const other_name: Value = .{ .symbol = .{ .name = 8, .slot = 42 } };
+    // A different name still differs, so the invariance concerns the link
+    // alone, and words do not all compare equal to each other.
+    const other_name: Value = .{ .symbol = .{ .name = 8, .link = 42 } };
     try std.testing.expectEqual(
         @as(?bool, false),
         matchWithoutStructure(written_at_session, other_name),

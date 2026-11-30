@@ -1,4 +1,5 @@
-//! Inline control and isolated quotation-taking combinators.
+//! The combinators: words that take quotations and run them, either in place
+//! on the caller's stack or isolated on a separate stack.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -20,23 +21,24 @@ const Application = machine.Application;
 const ApplicationStep = machine.ApplicationStep;
 const StackWindow = machine.StackWindow;
 
-/// How a combinator's stack effect follows from the literal quotations it
-/// is given, for the words whose declared effect holds a row.
+/// The rule that derives a combinator's stack effect from the literal
+/// quotations that it is given, for the words whose declared effect holds a
+/// row variable.
 pub const Flow = union(enum) {
-    /// No rule: the declared effect is all there is to read.
+    /// No rule applies, so only the declared effect is known.
     declared,
-    /// Runs its quotation where it stands.
+    /// Runs its quotation in place.
     apply,
     /// Runs its quotation beneath one protected value.
     dip,
     /// Runs one of two quotations.
     branch,
-    /// Runs its quotation and puts back what it consumed, above its results
-    /// or below them.
+    /// Runs its quotation and puts back the values it consumed, either above
+    /// its results or below them.
     measured: enum { above, below },
-    /// Runs this many quotations from the same inputs.
+    /// Runs the given number of quotations on the same inputs.
     cleave: usize,
-    /// Runs this many quotations, each on its own inputs.
+    /// Runs the given number of quotations, each on its own inputs.
     spread: usize,
 };
 
@@ -60,7 +62,8 @@ pub fn listSharing(primitive: env.PrimitiveImpl) ?enum { cleave, spread } {
     return null;
 }
 
-/// The most quotations a cleave or spread runs in place by their summaries.
+/// The largest number of quotations that a cleave or a spread runs in place
+/// by their summaries.
 pub const max_counted = 8;
 
 pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
@@ -70,7 +73,7 @@ pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
         .{ .name = "while", .primitive = whileWord, .effect = "cond body -- ...", .doc = "Evaluate `cond` and then restore any consumed elements. If `cond` pushes 1, consume the boolean, evaluate `body` in place and loop. If `cond` pushes 0, consume the boolean and exit." },
         .{ .name = "linrec", .primitive = linrec, .effect = "predicate base pre post -- ...", .doc = "Linear recursion. Evaluate `predicate` and then restore any consumed elements. If `predicate` pushes 1, consume the boolean and evaluate `base`. If `predicate` pushes 0, consume the boolean, evaluate `pre`, recurse from `pre`'s resulting stack, then evaluate `post`." },
         .{ .name = "dip", .primitive = dip, .effect = "x (q: ... -- ...) -- ... x", .doc = "Run a quotation beneath a protected top stack value: evaluate `q` with `x` removed, then push `x` on top of its results." },
-        .{ .name = "dip-n", .primitive = dipN, .effect = "... (q: ... -- ...) n -- ...", .doc = "Run a quotation beneath the top `n` stack values: evaluate `q` with them removed, then they push them back in their original order after its results." },
+        .{ .name = "dip-n", .primitive = dipN, .effect = "... (q: ... -- ...) n -- ...", .doc = "Run a quotation beneath the top `n` stack values: evaluate `q` with them removed, then push them back in their original order after its results." },
         .{ .name = "above", .primitive = above, .effect = "... (q: ... -- ...) -- ...", .doc = "Evaluate `q`, then restore the values it consumed above its results, in their original order." },
         .{ .name = "below", .primitive = below, .effect = "... (q: ... -- ...) -- ...", .doc = "Evaluate `q`, then restore the values it consumed below its results, in their original order." },
         .{ .name = "bi", .primitive = bi, .effect = "... p q -- ...", .doc = "Apply `p` and `q` to the same view of the stack. Push `p`'s results, followed by `q`'s results." },
@@ -141,15 +144,16 @@ fn selectedProvenance(target: ?*const machine.ApplicationProvenanceTarget) machi
     return if (target) |selected| .{ .selected_target = selected } else .boundary;
 }
 
-/// The boolean a test left for its guard.
+/// Pops and returns the boolean that a test left for its guard.
 fn popTestResult(fiber: *Fiber, region: *floor_api.Region) MachineError!bool {
     var result = try region.takeTestResult(fiber);
     defer result.deinit();
     return boolValue(fiber, &result);
 }
 
-/// Runs the work a guard's frame has in hand, or suspends the frame under a
-/// driver that finishes it and resumes the frame at `pending`.
+/// Runs the pending work of a guard's frame. When the work does not finish
+/// within the turn, this function suspends the frame under a work driver that
+/// finishes the work and then resumes the frame at `pending`.
 fn finishWork(
     comptime State: type,
     state: *State,
@@ -162,13 +166,15 @@ fn finishWork(
     return fiber.suspendInlineApplication();
 }
 
-/// Finishes work for a suspended frame, whose application state the frame
-/// owns; the frame resumes once this completes.
+/// Returns a work driver that finishes the work of a suspended frame. The
+/// frame owns the application state, and the frame resumes once the driver
+/// completes.
 fn SuspendedWork(comptime State: type) type {
     return struct {
         state: *State,
 
-        /// Marks its word active before it polls, so a cancellation is attributed to it.
+        /// The driver marks its word active before it checks for cancellation, so
+        /// a cancellation is attributed to that word.
         pub const cancellation: machine.DriverCancellation = .own;
 
         pub fn advance(fiber: *Fiber, self: *@This()) MachineError!machine.WorkProgress {
@@ -180,12 +186,13 @@ fn SuspendedWork(comptime State: type) type {
     };
 }
 
-/// One `while` loop's application state, alive for the whole loop under one
-/// frame. The condition runs over a soft floor, so it takes from the stack
-/// only what its words require; its result is read, its region dropped, and
-/// what it admitted restored, all as bounded work. The body then runs in place.
-/// Only restore work the turn's budget cannot cover stands up a driver, under
-/// which the loop suspends until it is done.
+/// One `while` loop's application state, which lives for the whole loop
+/// under one frame. The condition runs over a soft floor, so it takes from
+/// the stack only the values that its words require. Then, as bounded work,
+/// the condition's result is read, its region is dropped, and the values it
+/// admitted are restored. The body then runs in place. A work driver is
+/// installed only for restore work that the turn's budget cannot cover, and
+/// the loop is suspended under that driver until the work is done.
 const WhileState = struct {
     condition: heap.Owned(*Header),
     body: heap.Owned(*Header),
@@ -193,7 +200,8 @@ const WhileState = struct {
     site: machine.ExecutionSite,
     word: intern.TraceWord,
     provenance_target: ?*const machine.ApplicationProvenanceTarget,
-    /// The quotation that last finished, or the restore a suspension completes.
+    /// The quotation that last finished, or the restore that a suspension
+    /// completes.
     phase: enum { condition, body, restored_true, restored_false },
 
     fn application(self: *WhileState, quotation: *Header) Application {
@@ -300,8 +308,9 @@ fn times(fiber: *Fiber) MachineError!void {
     try fiber.beginApplication(state.application(), .in_place);
 }
 
-/// The protected value rides in a continuation rather than in a capture
-/// quotation composed onto `q`.
+/// Implements `dip`. The protected value is stored in the application's
+/// continuation state, rather than in a capture quotation composed onto
+/// `q`.
 fn dip(fiber: *Fiber) MachineError!void {
     var quotation = try fiber.popQuotation();
     defer quotation.deinit();
@@ -310,10 +319,10 @@ fn dip(fiber: *Fiber) MachineError!void {
     try startDip(fiber, &quotation, &protected);
 }
 
-/// `x quotation cons dip` without the list: the value beneath `x` is
-/// protected and `x` stays on the stack for the quotation, as the first form
-/// of `(x quotation...)` would have pushed it. The `cons apply` and `cons dip`
-/// phrases in `idioms.zig` reach this.
+/// Runs `x quotation cons dip` without building the list. The value beneath
+/// `x` is protected, and `x` stays on the stack for the quotation, as the
+/// first form of `(x quotation...)` would have pushed it. The `cons dip`
+/// phrase in `idioms.zig` calls this function.
 pub fn dipBelowHead(fiber: *Fiber) MachineError!void {
     var quotation = try fiber.popQuotation();
     defer quotation.deinit();
@@ -346,9 +355,10 @@ const DipState = struct {
         return machine.typedApplication(self, self.quotation.borrow(), self.site, 0);
     }
 
-    /// The protected value returns exactly once, after the quotation's own
-    /// application completes, so a failing quotation leaves it to this
-    /// driver's field ownership rather than to the rolled-back stack.
+    /// Pushes the protected value back exactly once, after the quotation's
+    /// own application completes. If the quotation fails, the value is still
+    /// owned by this state's fields rather than by the rolled-back stack, so
+    /// it is released exactly once.
     pub fn resumeApplication(
         fiber: *Fiber,
         self: *DipState,
@@ -373,10 +383,11 @@ fn dipN(fiber: *Fiber) MachineError!void {
     if (count_value.borrow() != .int) return fiber.typeError("an int count");
     if (count_value.borrow().int < 0) return fiber.fail(.domain, "dip-n count must be nonnegative");
     const count: usize = @intCast(count_value.borrow().int);
-    // Checked before the buffer is sized by it, and without admitting any.
+    // The count is checked before it sizes the buffer, and the check admits
+    // no values.
     try floor_api.requireReachable(fiber, count);
-    // The buffer is allocated before the quotation is taken: nothing after
-    // it can fail, so the struct literal cannot leak it.
+    // The buffer is allocated before the quotation is taken. Nothing after
+    // the allocation can fail, so the struct literal cannot leak it.
     const buffer = try heap.OwnedValueBuffer.init(fiber.releases, count);
     var control = heap.Owned(DipControl).init(.{
         .quotation = .init(quotation.take().list),
@@ -399,11 +410,16 @@ fn launchDipN(fiber: *Fiber, control: *heap.Owned(DipControl)) MachineError!void
     try fiber.beginApplication(state.application(), .in_place);
 }
 
-/// `dip-n` takes its `count` protected values off the stack one at a time,
-/// each as `dip` would, admitting it across a soft floor, runs the quotation, and returns them in their
-/// original order. Both phases are user-sized and advance only as far as the
-/// turn's budget allows. The values are retained, so a symbol stays a value
-/// rather than becoming code.
+/// The state of one `dip-n`. The word works in three steps:
+///
+/// 1. It takes its `count` protected values off the stack one at a time,
+///    each as `dip` would, admitting each value across a soft floor.
+/// 2. It runs the quotation.
+/// 3. It pushes the values back in their original order.
+///
+/// The first and third steps are user-sized, and they advance only as far
+/// as the turn's work budget allows. The values are retained, so a symbol
+/// stays a value rather than becoming code.
 const DipControl = struct {
     quotation: heap.Owned(*Header),
     /// The protected values, the top of the stack first.
@@ -456,7 +472,8 @@ const DipControl = struct {
 const DipDriver = struct {
     control: heap.Owned(DipControl),
 
-    /// Marks its word active before it polls, so a cancellation is attributed to it.
+    /// The driver marks its word active before it checks for cancellation, so
+    /// a cancellation is attributed to that word.
     pub const cancellation: machine.DriverCancellation = .own;
 
     pub fn advance(fiber: *Fiber, self: *DipDriver) MachineError!machine.WorkProgress {
@@ -476,9 +493,10 @@ const DipDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
 };
 
-/// The finished quotation returns the protected values from the same
-/// continuation; only a restore the turn cannot finish hands the control
-/// back to a driver.
+/// The application state of `dip-n` while its quotation runs. After the
+/// quotation finishes, the same continuation pushes the protected values
+/// back. Only a restore that the turn cannot finish passes the control back
+/// to a work driver.
 const DipNState = struct {
     control: heap.Owned(DipControl),
 
@@ -569,7 +587,8 @@ fn cleave(fiber: *Fiber) MachineError!void {
     defer quotations.deinit();
     if (quotations.borrow() != .list) return fiber.typeError("a list of quotations");
     var counts: CountedCleave.Counts = .{};
-    // Read through a borrowed view: the list moves only once a launch is chosen.
+    // The list is read through a borrowed view, because it moves only after
+    // the launch path is chosen.
     if (try countedInputs(fiber, .cleave, &.{ .list = .init(quotations.borrow()) }, &counts)) |inputs|
         return launchCountedCleave(fiber, .cleave, .{ .list = .init(quotations.take()) }, counts, inputs);
     return startCleave(fiber, .cleave, .{ .list = .init(quotations.take()) }, .validate);
@@ -584,10 +603,12 @@ fn spread(fiber: *Fiber) MachineError!void {
     return startCleave(fiber, .spread, .{ .list = .init(quotations.take()) }, .validate);
 }
 
-/// Which inputs each quotation of a list meets. A cleave runs every
-/// quotation from the same inputs, first to last, and consumes the most any
-/// one did. A spread runs them last to first, each consuming from the top of
-/// what the ones after it left, so the inputs are theirs in order.
+/// How the quotations of a list share inputs. A cleave runs every quotation
+/// on the same inputs, first to last, and consumes the largest number of
+/// values that any one quotation consumed. A spread runs them last to first,
+/// and each quotation consumes from the top of the values that the
+/// quotations after it left. Therefore a spread's inputs belong to the
+/// quotations in order.
 const Sharing = enum { cleave, spread };
 fn bi(fiber: *Fiber) MachineError!void {
     return cleaveFixed(fiber, .cleave, 2);
@@ -598,8 +619,9 @@ fn tri(fiber: *Fiber) MachineError!void {
 fn bracket(fiber: *Fiber) MachineError!void {
     return cleaveFixed(fiber, .spread, 2);
 }
-/// `bi`, `tri`, and `bracket` take their quotations straight off the stack,
-/// already validated, so no list is built and no validation phase runs.
+/// Implements `bi`, `tri`, and `bracket`, which take their quotations
+/// directly off the stack and validate them there. Therefore no list is
+/// built and no separate validation phase runs.
 fn cleaveFixed(fiber: *Fiber, sharing: Sharing, count: usize) MachineError!void {
     try fiber.require(count);
     var fixed: CleaveQuotations.Fixed = .{};
@@ -621,10 +643,10 @@ fn cleaveFixed(fiber: *Fiber, sharing: Sharing, count: usize) MachineError!void 
     return startCleave(fiber, sharing, .{ .fixed = fixed }, .run);
 }
 
-/// How many inputs the quotations consume together when every one has a
-/// summary and those inputs are in reach, with each quotation's own counts
-/// in `counts`. Null when the soft floor must find the counts or report
-/// the failure.
+/// Returns how many inputs the quotations consume together, when every
+/// quotation has a summary and those inputs are above the hard floor. Each
+/// quotation's own counts are stored in `counts`. Returns null when the soft
+/// floor must determine the counts or report the failure.
 fn countedInputs(
     fiber: *Fiber,
     sharing: Sharing,
@@ -645,13 +667,14 @@ fn countedInputs(
             .spread => inputs + summary.consumed,
         };
     }
-    // Counts read across a publication belong to no one definition set.
+    // Counts read across a publication do not all describe one set of
+    // definitions.
     if (fiber.currentPublication() != counts.publication) return null;
     return if (floor_api.reachable(fiber, inputs)) inputs else null;
 }
 
-/// Launches a cleave or spread whose quotations all have summaries. Owns
-/// `quotations` on every path.
+/// Launches a cleave or a spread whose quotations all have summaries. This
+/// function takes ownership of `quotations` on every path.
 fn launchCountedCleave(
     fiber: *Fiber,
     sharing: Sharing,
@@ -691,33 +714,36 @@ fn launchCountedCleave(
     try fiber.beginApplication(housed.application(first, site, 0), .in_place);
 }
 
-/// A cleave or spread whose quotations all have summaries: each runs in
-/// place over copies of the inputs it consumes, its results accumulate above
-/// the inputs, and the consumed inputs are removed at the end. A spread's
-/// results accumulate last quotation first, so they are put in order then.
+/// The application state of a cleave or a spread whose quotations all have
+/// summaries. Each quotation runs in place over copies of the inputs that it
+/// consumes, and its results accumulate above the inputs. At the end, the
+/// consumed inputs are removed. A spread's results accumulate with the last
+/// quotation first, so they are put in order at the end.
 const CountedCleave = struct {
     sharing: Sharing,
     quotations: heap.Owned(CleaveQuotations),
     counts: Counts,
-    /// The most any quotation consumes.
+    /// The largest number of values that any quotation consumes.
     inputs: usize,
-    /// The stack depth above the inputs: results accumulate from here.
+    /// The stack depth above the inputs, where results start to accumulate.
     base: usize,
-    /// The stack depth above the running quotation's inputs: `base` for a
-    /// cleave, and lower by each quotation a spread has run.
+    /// The stack depth above the running quotation's inputs. For a cleave
+    /// this is `base`. For a spread it decreases with each quotation that
+    /// has run.
     cursor: usize,
-    /// The stack depth the running quotation leaves, by its summary.
+    /// The stack depth that the running quotation leaves, according to its
+    /// summary.
     expected: usize,
     site: machine.ExecutionSite,
     word: intern.TraceWord,
     next: usize = 0,
 
-    /// What each quotation consumes and leaves, by its index. A cleave of
-    /// more quotations than these hold runs over the soft floor.
+    /// What each quotation consumes and leaves, by index. A cleave of more
+    /// quotations than these arrays hold runs over the soft floor instead.
     const Counts = struct {
         consumed: [max_counted]u8 = @splat(0),
         produced: [max_counted]u8 = @splat(0),
-        /// The publication every count here was read under.
+        /// The publication that every count here was read under.
         publication: u64 = 0,
     };
 
@@ -728,11 +754,14 @@ const CountedCleave = struct {
             .spread => self.quotations.borrow().count() - 1 - self.next,
         };
     }
-    /// Counts read under an earlier publication say nothing about words
-    /// since redefined. After a publication, every quotation yet to run is
-    /// read again and the baseline moves only once all of them agree, so no
-    /// quotation runs on counts that were not read under the publication it
-    /// runs in. Stops rather than run on counts that no longer hold.
+    /// Checks that the counts still hold after a publication. Counts read
+    /// under an earlier publication do not describe words that were redefined
+    /// since. Therefore, after a publication, this function reads every
+    /// quotation that has yet to run again, and it updates the stored
+    /// publication only once all of them agree with the stored counts. As a
+    /// result, no quotation runs on counts that were not read under the
+    /// publication that it runs in. When the counts no longer hold, this
+    /// function fails rather than running on them.
     fn recheck(self: *CountedCleave, fiber: *Fiber) MachineError!void {
         const now = fiber.currentPublication();
         if (now == self.counts.publication) return;
@@ -749,7 +778,8 @@ const CountedCleave = struct {
                 false;
             if (!same) return stack_summary.failDefinitionsChanged(fiber);
         }
-        // A publication during the reads leaves them under two.
+        // A publication during the reads would leave them under two
+        // publications.
         if (fiber.currentPublication() != now) return stack_summary.failDefinitionsChanged(fiber);
         self.counts.publication = now;
     }
@@ -760,9 +790,10 @@ const CountedCleave = struct {
         try floor_api.copyInputs(fiber, self.cursor, self.counts.consumed[index]);
         if (self.sharing == .spread) self.cursor -= self.counts.consumed[index];
     }
-    /// Puts a spread's result segments, left last quotation first, in the
-    /// order of the quotations: the whole span reversed, then each segment.
-    /// A constant bounds every count here.
+    /// Puts a spread's result segments, which the quotations left with the
+    /// last quotation first, in the order of the quotations. The function first
+    /// reverses the whole span, and then reverses each segment. A constant
+    /// bounds every count here.
     fn orderResults(self: *const CountedCleave, results: []Value) void {
         std.mem.reverse(Value, results);
         var start: usize = 0;
@@ -781,12 +812,12 @@ const CountedCleave = struct {
     ) MachineError!?ApplicationStep {
         fiber.active_word = self.word;
         fiber.chargeContinuationStep();
-        // A publication while the quotation ran may have changed a word it
-        // called, so its counts cannot be trusted to describe what it did.
+        // A publication while the quotation ran may have changed a word that
+        // it called, so its counts may not describe what it did.
         if (fiber.currentPublication() != self.counts.publication)
             return stack_summary.failDefinitionsChanged(fiber);
-        // A summary that disagreed with what its quotation did would have
-        // been read from a wrong effect declaration.
+        // A summary can disagree with what its quotation did only if the
+        // summary was read from a wrong effect declaration.
         std.debug.assert(fiber.stack.items.len == self.expected);
         self.next += 1;
         if (self.next == self.quotations.borrow().count()) {
@@ -805,8 +836,8 @@ const CountedCleave = struct {
     }
 
     pub const ownership: heap.DriverOwnership = .fields;
-    /// Lives for one word's quotations and is small, so it takes a fiber
-    /// slot when one is free.
+    /// The state lives for one word's quotations and is small, so the fiber
+    /// stores it in a free inline application storage area when one is available.
     pub const housed_application = true;
 };
 fn startCleave(
@@ -832,8 +863,8 @@ fn startCleave(
         .phase = phase,
     };
     var owned = heap.Owned(*CleaveState).init(state);
-    // Validation runs where the word is invoked when the turn's budget
-    // covers it, so a small cleave launches without installing a driver.
+    // When the turn's budget covers validation, it runs where the word is
+    // invoked, so a small cleave launches without installing a work driver.
     if (phase == .validate and !(state.work(fiber) catch |err| {
         owned.deinit(fiber.releases, fiber.allocator);
         return err;
@@ -848,11 +879,13 @@ fn launchCleave(fiber: *Fiber, owned: *heap.Owned(*CleaveState)) MachineError!vo
     try fiber.beginApplication(owned.take().application(state.quotation()), .{ .measured = &state.measured.borrowMut().floor });
 }
 
-/// Finishes a cleave's validation when the turn ran out, then launches it.
+/// The work driver that finishes a cleave's validation after the turn ran
+/// out, and then launches the cleave.
 const CleaveDriver = struct {
     state: heap.Owned(*CleaveState),
 
-    /// Marks its word active before it polls, so a cancellation is attributed to it.
+    /// The driver marks its word active before it checks for cancellation, so
+    /// a cancellation is attributed to that word.
     pub const cancellation: machine.DriverCancellation = .own;
 
     pub fn advance(fiber: *Fiber, self: *CleaveDriver) MachineError!machine.WorkProgress {
@@ -867,8 +900,9 @@ const CleaveDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
 };
 
-/// The quotations a cleave applies: a list the program built, or the two or
-/// three `bi` and `tri` took off the stack.
+/// The quotations that a cleave applies: either a list that the program
+/// built, or the two or three quotations that `bi`, `tri`, or `bracket` took
+/// off the stack.
 const CleaveQuotations = union(enum) {
     list: heap.Owned(Value),
     fixed: Fixed,
@@ -910,36 +944,46 @@ const CleaveQuotations = union(enum) {
     }
 };
 
-/// A cleave validates every quotation and then runs each over a soft
-/// floor above the inputs, so each consumes exactly what its words require.
-/// A quotation's results move into the control's buffer and its admitted
-/// inputs come back, so the next quotation starts from the same inputs; the
-/// inputs any quotation consumed are dropped at the end and the results put
-/// back in order. Each phase is user-sized and advances only as far as the
-/// turn's budget allows, and the inputs are retained values, so a symbol
-/// input stays a value rather than becoming code.
+/// The application state of a cleave or a spread that runs over a soft
+/// floor. The state works in these steps:
+///
+/// 1. It validates every quotation.
+/// 2. It runs each quotation over a soft floor above the inputs, so each
+///    quotation consumes exactly the values that its words require. After
+///    each quotation, the quotation's results move into the region's
+///    `results`, and its admitted inputs are restored, so the next quotation
+///    starts from the same inputs.
+/// 3. At the end, it drops the inputs that any quotation consumed, and it
+///    pushes the results back in order.
+///
+/// Each step is user-sized and advances only as far as the turn's work
+/// budget allows. The inputs are retained values, so a symbol input stays a
+/// value rather than becoming code.
 const CleaveState = struct {
     sharing: Sharing,
     quotations: heap.Owned(CleaveQuotations),
     measured: heap.Owned(floor_api.Region),
     site: machine.ExecutionSite,
     word: intern.TraceWord,
-    /// The most inputs any quotation consumed: consumption is a prefix from
-    /// the top, so the sets nest.
+    /// The largest number of inputs that any quotation consumed. Each
+    /// quotation consumes a prefix of the inputs from the top, so the sets of
+    /// consumed inputs nest.
     consumed: usize = 0,
-    /// The quotation running or next to run.
+    /// The index of the quotation that is running or that runs next.
     next: usize = 0,
     index: usize = 0,
     pushed: usize = 0,
-    /// A quotation was launched and has not yet returned. A resume with none
-    /// outstanding is a suspended restore, drop, or push finishing.
+    /// Whether a quotation was launched and has not yet returned. A resume
+    /// while no quotation is running means that a suspended restore, drop, or
+    /// push has finished.
     running: bool = false,
     phase: enum { validate, run, restored, drop, push, done } = .validate,
 
     fn count(self: *const CleaveState) usize {
         return self.quotations.borrow().count();
     }
-    /// A spread runs its quotations last to first.
+    /// Returns the quotation at `next`. A spread runs its quotations last to
+    /// first.
     fn quotation(self: *const CleaveState) *Header {
         return self.quotations.borrow().at(switch (self.sharing) {
             .cleave => self.next,
@@ -950,8 +994,8 @@ const CleaveState = struct {
         return machine.typedApplication(self, code, self.site, 0);
     }
 
-    /// Advances the work in hand; true once the next quotation may launch
-    /// or the cleave is done.
+    /// Advances the pending work. Returns true once the next quotation may
+    /// launch or the cleave is done.
     fn work(self: *CleaveState, fiber: *Fiber) MachineError!bool {
         const work_budget = fiber.workBudget();
         while (true) switch (self.phase) {
@@ -970,7 +1014,7 @@ const CleaveState = struct {
             .restored => {
                 const region = self.measured.borrowMut();
                 if (!try region.advance(fiber)) return false;
-                // A spread's quotation kept what it consumed.
+                // A spread's quotation keeps the values that it consumed.
                 if (self.sharing == .cleave) self.consumed = @max(self.consumed, region.restored);
                 self.next += 1;
                 if (self.next != self.count()) {
@@ -988,8 +1032,8 @@ const CleaveState = struct {
                 self.phase = .push;
             },
             .push => {
-                // A spread gathered each region from its top down, last
-                // quotation first, so the results read back to front.
+                // A spread gathered each region from its top down, with the
+                // last quotation first, so its results are read back to front.
                 const results = self.measured.borrowMut().results.items();
                 const end = self.pushed + work_budget.take(results.len - self.pushed);
                 while (self.pushed != end) : (self.pushed += 1) try fiber.pushOwned(results[
@@ -1031,23 +1075,23 @@ const CleaveState = struct {
             self.running = false;
             self.measured.borrowMut().base = window.base();
             self.phase = .restored;
-            // `work` leaves its own progress in `phase`; `finishWork` would
-            // reset it, so a suspension keeps it here.
+            // `work` stores its own progress in `phase`, and `finishWork`
+            // would reset it, so this suspension keeps it here instead.
             if (try self.work(fiber)) return self.resumeAfter(self.phase);
             try fiber.startDriver(SuspendedWork(CleaveState){ .state = self });
             return fiber.suspendInlineApplication();
         }
-        // A suspended restore, drop, or push finished under its driver.
+        // A suspended restore, drop, or push finished under its work driver.
         return self.resumeAfter(self.phase);
     }
 
     pub const ownership: heap.DriverOwnership = .fields;
 };
 
-/// One `cond`'s application state, alive for the whole word under one frame.
-/// Each test runs over a soft floor, its result is read, its region
-/// dropped, and what it admitted restored; the selected action then runs in
-/// place.
+/// One `cond`'s application state, which lives for the whole word under one
+/// frame. Each test runs over a soft floor. Then the test's result is read,
+/// its region is dropped, and the values it admitted are restored. The
+/// selected action then runs in place.
 const CondState = struct {
     clauses: heap.Owned(Value),
     measured: heap.Owned(floor_api.Region),
@@ -1072,8 +1116,8 @@ const CondState = struct {
     fn work(self: *CondState, fiber: *Fiber) MachineError!bool {
         return self.measured.borrowMut().advance(fiber);
     }
-    /// The action a true test selected, the else when the tests ran out, or
-    /// the next test.
+    /// Returns the next step: the action that a true test selected, the else
+    /// quotation when the tests ran out, or the next test.
     fn resumeAfter(self: *CondState, _: @FieldType(CondState, "phase")) ?ApplicationStep {
         if (self.selected) return self.actionStep(self.pair_index + 1);
         self.pair_index += 2;
@@ -1139,8 +1183,8 @@ fn cond(fiber: *Fiber) MachineError!void {
     });
 }
 
-/// Validates every clause as bounded work, then runs the first test, or the
-/// lone else.
+/// The work driver that validates every clause as bounded work, and then
+/// runs the first test, or the else quotation when it is the only clause.
 const CondDriver = struct {
     clauses: heap.Owned(Value),
     site: machine.ExecutionSite,
@@ -1179,11 +1223,12 @@ const CondDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
 };
 
-/// One `linrec`'s application state, alive for the whole recursion under one
-/// frame. Every level applies the same four quotations, so the recursion is
-/// a sequence `pre … pre base post … post` and the levels pending `post` are
-/// a count. Each predicate runs over a soft floor, its result is read, its
-/// region dropped, and what it admitted restored; the branches run in place.
+/// One `linrec`'s application state, which lives for the whole recursion
+/// under one frame. Every level applies the same four quotations, so the
+/// recursion is the sequence `pre … pre base post … post`, and the levels
+/// that still need `post` can be stored as a count. Each predicate runs over
+/// a soft floor. Then the predicate's result is read, its region is dropped,
+/// and the values it admitted are restored. The branches run in place.
 const LinrecState = struct {
     predicate: heap.Owned(*Header),
     base: heap.Owned(*Header),
@@ -1193,7 +1238,7 @@ const LinrecState = struct {
     site: machine.ExecutionSite,
     word: intern.TraceWord,
     provenance_target: ?*const machine.ApplicationProvenanceTarget,
-    /// Descents whose `post` has yet to run.
+    /// The number of descents whose `post` has yet to run.
     depth: usize = 0,
     selected: bool = false,
     phase: enum { predicate, base, pre, post, restored } = .predicate,
@@ -1305,7 +1350,8 @@ const IterationState = struct {
     index: usize = 0,
     count: usize,
     word: intern.TraceWord,
-    /// What the call remembers of the phrases its quotation's words offer.
+    /// The call's record of the phrases that its quotation's words submit to
+    /// idiom recognition.
     plan: heap.Owned(machine.ResolutionPlan),
 
     fn application(self: *IterationState, seeded: u32) Application {
@@ -1436,8 +1482,9 @@ const IterationState = struct {
         return self.step(2);
     }
 
-    /// A comparator's 0 moves to the next pair; any other int is the order.
-    /// A shared prefix that is equal throughout orders by length.
+    /// Handles a comparator's result. A result of 0 moves to the next pair,
+    /// and any other int is the order. When the shared prefix is equal
+    /// throughout, the lists are ordered by length.
     fn resumeLexCompare(
         self: *IterationState,
         fiber: *Fiber,
@@ -1627,7 +1674,8 @@ const UpdateWorkDriver = struct {
         return position;
     }
 
-    /// Marks its word active before it polls, so a cancellation is attributed to it.
+    /// The driver marks its word active before it checks for cancellation, so
+    /// a cancellation is attributed to that word.
     pub const cancellation: machine.DriverCancellation = .own;
 
     pub fn advance(fiber: *Fiber, self: *UpdateWorkDriver) MachineError!machine.WorkProgress {
@@ -1941,7 +1989,8 @@ const StencilControl = struct {
     }
 };
 
-/// A typed window under construction, held so a cancelled stencil retires it.
+/// A typed window under construction. It is held in a field so that a
+/// cancelled stencil retires it.
 const StencilWindow = struct {
     builder: heap.AnyListBuilder,
     pub fn retire(self: *StencilWindow, releases: *heap.ReleaseDomain) void {
@@ -1949,9 +1998,10 @@ const StencilWindow = struct {
     }
 };
 
-/// Builds a window the application could not build within its turn, then
-/// begins a fresh application with it. A boxed window is profiled from the
-/// input's own cells, which `control` holds.
+/// The work driver that builds a window that the application could not
+/// build within its turn, and then begins a new application with it. A boxed
+/// window is profiled from the input's own elements, which `control`
+/// holds.
 const StencilBootstrapDriver = struct {
     control: heap.Owned(StencilControl),
     stack: machine.StackReservation,
@@ -1959,8 +2009,10 @@ const StencilBootstrapDriver = struct {
     materializer: ?heap.Owned(list.ValueMaterializer) = null,
     typed_window: ?heap.Owned(StencilWindow) = null,
 
-    /// Copies the next granted run of a typed input's window straight into a
-    /// window of the input's own representation; null when the input is boxed.
+    /// Copies the next run of a typed input's window, as large as the work
+    /// budget grants, directly into a window of the input's own
+    /// representation. Returns whether the window is complete, or null when the
+    /// input is boxed.
     fn fillTyped(self: *StencilBootstrapDriver, fiber: *Fiber) MachineError!?bool {
         const control = self.control.borrow();
         const input = control.input.borrow().list;
@@ -1983,7 +2035,8 @@ const StencilBootstrapDriver = struct {
         }
     }
 
-    /// Marks its word active before it polls, so a cancellation is attributed to it.
+    /// The driver marks its word active before it checks for cancellation, so
+    /// a cancellation is attributed to that word.
     pub const cancellation: machine.DriverCancellation = .own;
 
     pub fn advance(
@@ -2006,7 +2059,8 @@ const StencilBootstrapDriver = struct {
         }
     }
 
-    /// Hands the finished window to the quotation; consumes `window`.
+    /// Applies the quotation to the finished window. This function takes
+    /// ownership of `window`.
     fn apply(self: *StencilBootstrapDriver, fiber: *Fiber, window: Value) MachineError!machine.WorkProgress {
         var window_owner = heap.OwnedValue.init(fiber.releases, window);
         defer window_owner.deinit();
@@ -2078,8 +2132,8 @@ const StencilApplication = struct {
             });
             return null;
         }
-        // The next window continues this application, as `each` continues
-        // with its next element, when it can be built within the turn.
+        // When the next window can be built within the turn, it continues this
+        // application, as `each` continues with its next element.
         var started: ?heap.Owned(list.ValueMaterializer) = null;
         errdefer if (started) |*materializer| materializer.deinit(fiber.releases, fiber.allocator);
         switch (try nextWindow(fiber, control)) {
@@ -2110,20 +2164,21 @@ const StencilApplication = struct {
     pub const ownership: heap.DriverOwnership = .fields;
 };
 
-/// The next window, as far as the turn's remaining budget builds it.
+/// The next window, built as far as the turn's remaining budget allows.
 const NextWindow = union(enum) {
-    /// Finished: the application continues with it.
+    /// A finished window, which the application continues with.
     built: Value,
-    /// A boxed window whose profiling the budget left unfinished.
+    /// A boxed window whose profiling did not finish within the budget.
     profiling: heap.Owned(list.ValueMaterializer),
-    /// A typed window wider than the budget left, copied by the driver in
-    /// granted runs.
+    /// A typed window wider than the remaining budget. The work driver copies
+    /// it in runs that the budget grants.
     deferred,
 };
 
-/// Builds the window at `control.index`: a typed input's in one charged copy
-/// when the remaining budget covers its width, a boxed input's by profiling
-/// the input's own cells against the same budget.
+/// Builds the window at `control.index`. A typed input's window is built in
+/// one charged copy when the remaining budget covers its width. A boxed
+/// input's window is built by profiling the input's own elements against the
+/// same budget.
 fn nextWindow(fiber: *Fiber, control: *const StencilControl) error{OutOfMemory}!NextWindow {
     const input = control.input.borrow().list;
     switch (input.kind()) {
@@ -2153,7 +2208,8 @@ fn nextWindow(fiber: *Fiber, control: *const StencilControl) error{OutOfMemory}!
     }
 }
 
-/// Profiles the boxed window at `control.index` from the input's own cells.
+/// Returns a materializer that profiles the boxed window at
+/// `control.index` from the input's own elements.
 fn boxedWindow(fiber: *Fiber, control: *const StencilControl) list.ValueMaterializer {
     const cells = heap.valuesConst(control.input.borrow().list)[control.index..][0..control.width];
     return .init(fiber.allocator, cells);
@@ -2415,8 +2471,9 @@ const InfraResultDriver = struct {
     result: ?heap.Owned(Value) = null,
 
     fn install(fiber: *Fiber, base: usize) error{OutOfMemory}!void {
-        // The isolated stack becomes a list, so each value enters as data
-        // (`value.datum`); the operands are discarded once materialized.
+        // The isolated stack becomes a list, so each value enters it as data
+        // (`value.datum`). The operands are discarded once they are
+        // materialized.
         for (fiber.stack.items[base..]) |*item| item.* = value.datum(item.*);
         try fiber.startDriver(InfraResultDriver{
             .base = base,
@@ -2631,7 +2688,8 @@ fn fold1Generic(fiber: *Fiber) MachineError!void {
     );
     errdefer if (state_owner) |state| heap.destroyDriver(fiber.releases, fiber.allocator, state);
     const state = state_owner.?;
-    // The first element is the accumulator, so the walk starts at the second.
+    // The first element is the accumulator, so the iteration starts at the
+    // second element.
     state.index = 1;
     try fiber.pushBorrowed(list.atUnchecked(state.left.borrow(), 0));
     try fiber.pushBorrowed(list.atUnchecked(state.left.borrow(), 1));
@@ -2675,7 +2733,8 @@ fn lexCmpWithGeneric(fiber: *Fiber) MachineError!void {
     try fiber.beginApplication(state.application(2), .isolated);
 }
 
-/// Two lists whose shared prefix is equal order by length.
+/// Pushes the order of two lists whose shared prefix is equal, which is
+/// the order of their lengths.
 fn pushLengthOrder(fiber: *Fiber, left: Value, right: Value) error{OutOfMemory}!void {
     try fiber.pushOwned(.{ .int = switch (std.math.order(left.list.length(), right.list.length())) {
         .lt => -1,

@@ -3,7 +3,8 @@
 This deterministic ABI v5 fixture demonstrates an exclusive transaction child,
 separate commit and durability acknowledgements, and a cursor that streams row
 messages. Cursor positioning is a registered operation. Dependent children
-retain access to their parent's native state through cleanup and scope transfer.
+keep access to their parent's native state through cleanup and through
+transfer to another task scope.
 
 From the repository root:
 
@@ -24,13 +25,14 @@ Expected output:
 'eof
 ```
 
-The status list contains the committed value, durable value, and whether a
-transaction remains open. Closing an uncommitted transaction releases its
-exclusive claim and discards its pending value. Closing the session joins all
-dependent children, even when another task owns them. Each exchange result has
-one claimant; row delivery and operation completion are separate.
+The status list contains the committed value, the durable value, and whether
+a transaction remains open. Closing an uncommitted transaction releases its
+exclusive claim and discards its pending value. Closing the storage session
+joins all dependent children, even when another task owns them. Only one claim
+of each exchange result succeeds. Row delivery and operation completion are
+separate events.
 
 The native implementation is in [the SDK fixture](../../test/native/ports.zig).
-It uses bounded message builders and typed native parent-state borrowing. This
-fixture models a storage protocol; it does not implement a database or persist
-data to disk.
+It uses bounded message builders and typed borrowed references to the
+parent's native state. This fixture models a storage protocol. It does not
+implement a database, and it does not persist data to disk.

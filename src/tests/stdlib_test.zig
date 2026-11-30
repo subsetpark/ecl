@@ -2,7 +2,7 @@
 //! precedence against `ECL_PATH`, and lazy-registration convergence.
 //!
 //! These cases pass only source strings to a Session, so they run on the
-//! traceless session heap (see `test_heap.zig`). The point of most of them is
+//! traceless session heap (`test_heap.zig` explains why). Most of them check
 //! that embedded modules resolve with an isolated runtime and no search path.
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
@@ -88,8 +88,8 @@ test "stdlib: every embedded module documents itself" {
 }
 
 test "stdlib: embedded module resolves via import with no ECL_PATH" {
-    // No search path is configured; embedded modules resolve independently
-    // of the isolated filesystem inputs.
+    // No search path is configured, so embedded modules resolve without the
+    // isolated filesystem inputs.
     for (stdlib.names(), support.stdlib_exports) |name, qualified| {
         var heap: test_heap.SessionHeap = .init;
         defer test_heap.retire(&heap);
@@ -111,10 +111,11 @@ test "stdlib: embedded module resolves via import with no ECL_PATH" {
 
 test "stdlib: an imported standard-library builtin is that builtin under its import's contract" {
     // `dict` imports its kernels from `dict.core`, as a session may. The
-    // binding is the builtin itself, so a failure inside it reports the
-    // attribute's qualified name with no forwarding frame. A standard-library
-    // word's effect is not checked at the boundary, so too few values are the
-    // builtin's own underflow; a user module's effect is still a contract.
+    // imported definition is the builtin itself, so a failure inside it
+    // reports the builtin's qualified name, with no forwarding frame. The
+    // effect of a standard-library word is not checked at the boundary, so
+    // too few values cause the builtin's own underflow. The effect of a user
+    // module's word is still checked.
     try support.expectStacks(&.{
         .{
             .name = "a kernel failure reports the kernel",
@@ -142,13 +143,14 @@ test "stdlib: an imported standard-library builtin is that builtin under its imp
 }
 
 test "stdlib: qualified reference auto-loads an unregistered module" {
-    // No import, no registration, no path: the first mention of the dotted
-    // name is what loads the module.
+    // There is no import, no registration, and no path. The first use of the
+    // dotted name loads the module.
     try support.expectStack("[1 2] result.ok", "{ok [1 2]}");
-    // The reference is retried in place, so a value produced before it and a
-    // word applied after it both see the ordinary stack.
+    // The reference is retried in place, so a value pushed before it and a
+    // word applied after it both use the ordinary stack.
     try support.expectStack("7 [1 2] result.ok `ok at len", "7 2");
-    // The retry costs one bounded search and then reads as an undefined word.
+    // The retry costs one bounded search, and then it fails as an undefined
+    // word.
     try support.expectErrors(&.{
         .{
             .name = "unknown module",
@@ -166,9 +168,10 @@ test "stdlib: qualified reference auto-loads an unregistered module" {
 }
 
 test "stdlib: a body refers to a word of an unregistered module without loading it" {
-    // Binding a body does not load a module it refers to; the word resolves,
-    // loading the module, when the body first reaches it. So a misspelled
-    // export or module is reported by the call, not by the definition.
+    // Defining a body does not load a module that the body refers to. The word
+    // resolves, and the module loads, when the body first reaches the word.
+    // Therefore a misspelled export or module is reported by the call, not by
+    // the definition.
     try support.expectStacks(&.{
         .{
             .name = "a definition referring to a missing export still defines",
@@ -235,10 +238,11 @@ test "stdlib: a loaded module's missing export fails where it is called" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(heap.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // With `result` already registered, the definition still succeeds: a
-    // registered module's missing export is a binding miss like any other.
+    // With `result` already registered, the definition still succeeds,
+    // because a missing export of a registered module is a lookup miss like
+    // any other.
     try expectDisplay(&runtime, "[1] result.ok pop (result.nope) `f def", "");
-    // The call, in its own unit, is what reports it.
+    // The call, in its own unit, reports the miss.
     const failure = switch (try runtime.runUnit("<stdlib-test>", "f")) {
         .err => |item| item,
         .ok => return error.ExpectedLanguageError,
@@ -338,8 +342,9 @@ test "stdlib: embedded resolution precedence against ECL_PATH follows the ruling
     var diagnostics = std.Io.Writer.Allocating.init(allocator);
     defer diagnostics.deinit();
 
-    // A cold registry proves import precedence without a prior spelling having
-    // selected and published the embedded module.
+    // A registry that has loaded nothing proves import precedence, because no
+    // earlier reference has already selected and published the embedded
+    // module.
     {
         var imported_output = std.Io.Writer.Allocating.init(allocator);
         defer imported_output.deinit();
@@ -367,25 +372,28 @@ test "stdlib: embedded resolution precedence against ECL_PATH follows the ruling
     }), .default, .evaluate);
     defer runtime.deinit();
 
-    // The embedded module also wins for a cold literal qualified reference.
+    // The embedded module also takes precedence for a literal qualified
+    // reference to a module that has not been loaded.
     try expectDisplay(&runtime, "[1 2] result.ok", "{ok [1 2]}");
-    // Completion reaches the same ECL_PATH module before any execution or
+    // Completion finds the same ECL_PATH module before any execution or
     // reflection has registered it.
     var completed = try runtime.completionCandidates("cold-local.a");
     defer completed.deinit();
     try std.testing.expectEqual(@as(usize, 2), completed.items().len);
     try std.testing.expectEqualStrings("cold-local.also", completed.items()[0]);
     try std.testing.expectEqualStrings("cold-local.answer", completed.items()[1]);
-    // The same search path still serves a name the stdlib does not claim, so
-    // this is precedence rather than ECL_PATH being ignored.
+    // The same search path still provides a name that the stdlib does not
+    // use. This shows that the stdlib takes precedence, rather than ECL_PATH
+    // being ignored.
     try expectDisplay(&runtime, "site-local.answer", "{ok [1 2]} 7");
 }
 
 test "stdlib: concurrent first references converge on one published module" {
-    // Both spellings of the miss (a reader-qualified word and one built at
-    // run time) race for the same lazy registration, from tasks, which are
-    // not roots, against a cold module. The loading lease serializes them,
-    // so every unit observes one module.
+    // Both spellings of the miss (a word qualified by the reader, and a word
+    // built at run time) race for the same lazy registration of a module that
+    // has not been loaded. They race from tasks, which are not root units. The
+    // registry's loading lease serializes them, so every unit uses the same
+    // module.
     for ([_]usize{ 1, 8 }) |workers| {
         var heap: test_heap.SessionHeap = .init;
         defer test_heap.retire(&heap);
@@ -409,10 +417,10 @@ test "stdlib: embedded module names complete before anything has loaded them" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // The bug this pins: the registry knows only published modules, so a
-    // stdlib name used to appear as a completion only after an import or a
-    // qualified call had already loaded it — you had to type the name in
-    // full before the editor would offer it.
+    // The registry knows only published modules. Completion must still
+    // list a stdlib module name before an import or a qualified call has
+    // loaded the module. Otherwise a user would have to type the name in full
+    // before the editor listed it.
     const expected = [_][]const u8{ "result", "rand" };
     var cold = try runtime.completionCandidates("r");
     defer cold.deinit();

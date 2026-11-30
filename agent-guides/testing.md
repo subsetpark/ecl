@@ -5,266 +5,315 @@ Read this guide for every source or test change. The short rules in
 
 ## Behavioral test boundaries
 
-- Test externally observable program behavior through runtime or public interfaces.
-- Never write a unit or integration test that reads or embeds another implementation
-  source file merely to assert that particular substrings, symbols, imports, data
-  structures, or call patterns are present or absent.
-- Enforce source-level architecture and style constraints with the compiler, a linter,
-  or dedicated build tooling—not by treating implementation text as test behavior.
-- Inspect text in a test only when that text is itself a documented program input or
-  output, such as parser input, formatter output, or a generated artifact contract.
-- Do not add test-only accessors that expose a private table, dispatch choice, layout,
-  field, or other representation merely so a test can inspect it. Enforce static
-  completeness, size, and layout rules with production `comptime` validation or the
-  source audit; keep runtime tests about observable results and errors.
-- Never let a test read an ambient resource: standard input, a tty, the network,
-  or the wall clock. An in-process test that reads real stdin blocks forever on
-  whatever pipe the runner inherited, and the suite looks slow rather than hung.
-  Prove a capability that genuinely needs a real stream against the built binary
-  through an explicit pipe in `test/e2e.zig`, and keep the in-process test on the
-  part that needs no stream—the mode gate, the claim, the error kind.
+- Test externally observable program behavior through runtime or public
+  interfaces.
+- Never write a unit or integration test that reads or embeds another
+  implementation source file only to assert that particular substrings,
+  symbols, imports, data structures, or call patterns are present or absent.
+- Enforce source-level architecture and style constraints with the compiler, a
+  linter, or dedicated build tooling. Do not treat implementation text as test
+  behavior.
+- Inspect text in a test only when that text is itself a documented program
+  input or output, such as parser input, formatter output, or a generated
+  artifact contract.
+- Do not add test-only accessors that expose a private table, dispatch choice,
+  layout, field, or other representation only so that a test can inspect it.
+  Enforce static completeness, size, and layout rules with production
+  `comptime` validation or with the source audit, and keep runtime tests about
+  observable results and errors.
+- Never let a test read an ambient resource: standard input, a tty, the
+  network, or the wall clock. For example, an in-process test that reads the
+  real stdin blocks forever on whatever pipe the test runner inherited, and the
+  suite then appears slow rather than hung. When a capability really needs a
+  real stream, test it against the built binary through an explicit pipe in
+  `test/e2e.zig`. Keep the in-process test on the part that needs no stream,
+  such as the mode check, the claim, or the error kind.
 - A golden transcript asserts behavior independently of incidental source
   coordinates. `test/reference_snapshots.zig` records errors raised inside
-  `src/prelude.ecl`, whose `` `data `` reports a prelude line number; pinning that
-  number makes every unrelated prelude edit fail the snapshot while proving
-  nothing about the edit. Those positions use the transcript's one placeholder,
-  `<^\d+$>`, which stands for one or more digits (`` `line <^\d+$> ``); the
-  snapshot still fails if the field goes missing or non-numeric. Keep the kind,
-  message, word, trace, and source file literal; use the placeholder only for
-  the coordinate.
+  `src/prelude.ecl`, and the `` `data `` of such an error reports a prelude
+  line number. A snapshot that fixed that number would fail after every
+  unrelated prelude edit, and the failure would say nothing about the edit.
+  Those positions therefore use the transcript's one placeholder, `<^\d+$>`,
+  which matches one or more digits (`` `line <^\d+$> ``). The snapshot still
+  fails if the field is missing or not numeric. Keep the kind, message, word,
+  trace, and source file literal, and use the placeholder only for the
+  coordinate.
 
 ## Running commands safely
 
-- Run every build, test, or script invocation with standard input closed
-  (`< /dev/null`) and under a `timeout` shorter than whatever will give up on it
-  first. Closing stdin turns an accidental blocking read into immediate EOF, and
-  a timeout that fires later than its supervisor reports nothing about why the
-  run died.
+- Run every build, test, or script with standard input closed
+  (`< /dev/null`) and under a `timeout` that is shorter than the timeout of
+  whatever supervises the run. Closing stdin turns an accidental blocking read
+  into an immediate end of file. A timeout that fires later than its
+  supervisor's timeout reports nothing about why the run stopped.
 - **Read the exit code of the run you care about.** Give that run its own
-  invocation and capture its status
-  immediately: `timeout 500 zig build test < /dev/null > run.log 2>&1; code=$?`.
-  Appending a `tail`, `head`, or `grep`—or piping into one—replaces the
-  status with the helper's. `grep` is the worst of them, because it exits 1 when
-  it matches nothing: a clean run then reads as a failure, and a filtered summary
-  of a *timed-out* run reads as success. Both have happened here. A `zig build
-  test` that gave up at 900 seconds was recorded as passing because the
-  invocation ended in `tail`, and the real `test_exit=124` sat unread; the wrong
-  reading nearly retired a correct diagnosis of a hang.
-- **A silent run is not a passing run.** The captured test runner prints nothing
-  when everything passes, so an empty log is evidence about output and none at
-  all about what executed. The fast-core tier selects by name prefix, so a new
-  test file that nobody added to the filter list passes by never running, and the
-  source audit will not notice either until the file is in its manifest. Prove a
-  new test can fail before trusting it to pass: break its assertion on purpose,
-  watch the tier report the failure, then put it back.
+  command and capture its status immediately:
+  `timeout 500 zig build test < /dev/null > run.log 2>&1; code=$?`. Appending
+  a `tail`, `head`, or `grep`, or piping into one, replaces the run's status
+  with the helper's status. `grep` is the worst of these, because it exits 1
+  when it matches nothing. As a result, a clean run reads as a failure, and a
+  filtered summary of a *timed-out* run reads as success. For example, a
+  `zig build test` that timed out at 900 seconds once ended in `tail`, so its
+  status of 124 was never read and the run was recorded as passing.
+- **A silent run is not a passing run.** The captured test runner prints
+  nothing when every test passes, so an empty log shows that there was no
+  failure output, but it says nothing about which tests ran. The fast-core
+  tier selects tests by name prefix, so a new test file that nobody added to
+  the filter list passes because it never runs. The source audit does not
+  detect this until the file is in the audit's manifest. Before you trust a
+  new test to pass, prove that it can fail: break its assertion on purpose,
+  confirm that the tier reports the failure, and then restore the assertion.
 - **Build checks capture their output.** Every test and check Run step in
-  `build.zig` goes through `captureCheck`: a step that inherits stdio holds the
-  build runner's global stderr lock for its whole run, which once serialized
-  every check in `precommit`. A passing check prints nothing; a failing one
-  reports its stderr, and `addCheckCommand` folds stdout into it for commands
-  such as `ecl test` and `pant` that report failures there. Read `--summary all`
-  to see what ran. A new check that bypasses these helpers runs alone, and a
-  test compile that imports an emitted artifact path waits for that artifact to
-  link.
+  `build.zig` goes through `captureCheck`, because a step that inherits stdio
+  holds the build runner's global stderr lock for its whole run, and that lock
+  once serialized every check in `precommit`. A passing check prints nothing,
+  and a failing check reports its stderr. For commands such as `ecl test` and
+  `pant` that report failures on stdout, `addCheckCommand` folds stdout into
+  stderr. Read the output of `--summary all` to find out what ran. A new check
+  that bypasses these helpers runs alone, and a test compile that imports an
+  emitted artifact path waits for that artifact to link.
 
 ## Test tiers
 
-There are exactly three test tiers, and only the first one is the ordinary local
-tier.
+There are exactly three test tiers, and only the first one is the ordinary
+local tier.
 
-- **Local: `zig build precommit`.** Roughly 50 seconds after a source change
-  and 20 with nothing changed.
-  It lints (when `zlint` is on PATH), checks Zig formatting and the checked-in
-  ECL source conventions (`check-ecl`: canonical formatting, and a standard
-  module's terminal form is `@defm`), runs the architecture audit, builds the
-  binary, semantically analyzes *every* test root with codegen suppressed, and
-  then executes the fast core of the suite (`zig build test-precommit` alone).
-  Run it before every commit and after every patch in a stack. Iterate faster
-  still with `zig build` plus real behavior against `./zig-out/bin/ecl`, and
-  `zig build check` when all you need is “does the tree still compile.”
+- **Local: `zig build precommit`.** It takes roughly 50 seconds after a source
+  change and 20 seconds when nothing has changed. It runs these steps:
+  1. It lints, when `zlint` is on the PATH.
+  2. It checks Zig formatting and the conventions of checked-in ECL source
+     (`check-ecl`: canonical formatting, and the rule that a standard module's
+     terminal form is `@defm`).
+  3. It runs the architecture audit.
+  4. It builds the binary.
+  5. It semantically analyzes *every* test root with code generation
+     suppressed.
+  6. It executes the fast core of the suite (the same tests that
+     `zig build test-precommit` runs alone).
+
+  Run it before every commit and after every patch in a stack. To iterate
+  faster, run `zig build` and test real behavior against
+  `./zig-out/bin/ecl`, or run `zig build check` when you only need to know
+  whether the tree still compiles.
 - **CI: `.github/workflows/ci.yml`.** Pull requests run the Debug precommit
-  tier and one complete ReleaseSafe suite, with the public formatter, native
-  SDK rejection, PTY, standalone native acceptance, and Linux Valgrind Memcheck
-  over short core, JSON, and native CLI paths. They also run TSan, the idiom
-  differential, and the core and surface OOM sweeps (the latter two as
-  parallel jobs over one shared compile), because those are the gates most
-  expensive or least portable to run locally. Pushes to master and manual
-  runs add the full Debug suite, bounded fuzz campaigns, eight-worker
-  concurrency, and ReleaseFast snapshots.
-  Debug owns one long-lived job so its later tiers reuse its Zig cache and
-  emitted artifacts. ReleaseSafe instead runs the suite and each slow side
-  check (Memcheck, Git snapshots, the benchmark smoke, eight workers) as
-  parallel lanes; those side checks build their own artifacts anyway, so
-  only the suite lane saves the shared cache and the side lanes restore it
-  read-only. The reusable build-type workflow also
-  persists host-mounted Zig local and global caches under a key containing the
-  runner OS, architecture, Zig and Pantagruel versions, optimization mode,
-  ISO week, cooperating-job scope, and commit; a new commit may restore the
-  previous mode-specific prefix within the same week and let Zig validate its
-  content-addressed entries. Zig never evicts stale outputs, so the week
-  bucket is what bounds a cache's growth. Only master pushes save the general
-  caches; pull requests restore master's and save nothing, except the OOM
-  producer, whose sweeps consume its cache within the same run. Do
-  not run this locally. `zig build test`
-  alone is a five-minute round trip after a one-line change, and re-running
-  the matrix by hand replaces CI's evidence with a slower copy of it.
-  Use the authenticated GitHub CLI to list, inspect, and manage workflow runs;
-  do not scrape the Actions website or guess run URLs. Start with
-  `gh run list --workflow ci.yml --limit <n>` and inspect a selected run with
+  tier and one complete ReleaseSafe suite. They also run the
+  public formatter, native SDK rejection, PTY tests, standalone native
+  acceptance, and Linux Valgrind Memcheck over short core, JSON, and native
+  CLI paths. Pull requests also run TSan, the idiom differential, and the core
+  and surface OOM sweeps, because those gates are the most expensive or the
+  least portable to run locally. The two OOM sweeps run as parallel jobs over
+  one shared compile. Pushes to master and manual runs add the full Debug
+  suite, bounded fuzz campaigns, eight-worker concurrency, and ReleaseFast
+  snapshots.
+
+  The Debug build uses one long-lived job, so that its later tiers reuse its
+  Zig cache and emitted artifacts. ReleaseSafe instead runs the suite and each
+  slow side check (Memcheck, Git snapshots, the benchmark smoke test, and
+  eight workers) as parallel lanes. Those side checks build their own
+  artifacts anyway, so only the suite lane saves the shared cache, and the
+  side lanes restore it read-only.
+
+  The reusable build-type workflow also persists host-mounted Zig local and
+  global caches. Their key contains the runner OS, the architecture, the Zig
+  and Pantagruel versions, the optimization mode, the ISO week, the scope of
+  cooperating jobs, and the commit. A new commit may restore the previous
+  cache for the same mode from the same week, and Zig validates the
+  content-addressed entries. Zig never evicts stale outputs, so the week in
+  the key is what bounds a cache's growth. Only pushes to master save the
+  general caches. Pull requests restore master's caches and save nothing,
+  except for the OOM producer job, whose cache the sweeps consume within the
+  same run.
+
+  Do not run this tier locally. `zig build test` alone takes five minutes
+  after a one-line change, and rerunning the matrix by hand only replaces
+  CI's evidence with a slower copy of it. Use the authenticated GitHub CLI to
+  list, inspect, and manage workflow runs, and do not scrape the Actions
+  website or guess run URLs. Start with
+  `gh run list --workflow ci.yml --limit <n>`, and inspect a selected run with
   `gh run view <run-id> --log-failed`.
-- **Release candidate: `.github/workflows/release-candidate.yml`.** A manual
-  exhaustive superset of the pull-request and post-merge matrices, plus the
-  initialized-Session OOM sweeps and complete ReleaseFast suite, run once
-  against a candidate commit. Core, standard-library, module-search, and host OOM
-  families use independent runners and wall-clock budgets. Package policy runs
-  through the maintained application's ECL acceptance; allocation lifetimes
-  are covered at the public module, archive, filesystem, and native boundaries. A compile-only producer publishes their one shared ReleaseSafe Zig
-  cache before those runners start. Its separate `oom` namespace prevents a
-  parallel general job from claiming the immutable cache key first while still
-  allowing the producer to restore a general ReleaseSafe cache as a fallback.
-  The unified local entry point remains
-  `zig build test-oom`. It is the single workflow that exercises every test
-  surface.
+- **Release candidate: `.github/workflows/release-candidate.yml`.** This
+  manual workflow runs once against a candidate commit. It runs a superset of
+  the pull-request and post-merge matrices, and it adds the OOM sweeps over an
+  initialized Session and the complete ReleaseFast suite. The core,
+  standard-library, module-search, and host OOM families use independent
+  runners and wall-clock budgets. Package policy is tested through the ECL
+  acceptance tests of the maintained application. Allocation lifetimes are
+  covered at the public module, archive, filesystem, and native boundaries. A
+  compile-only producer job publishes one shared ReleaseSafe Zig cache for
+  those runners before they start. The producer's cache key uses a separate
+  `oom` namespace, so that a parallel general job cannot claim the immutable
+  cache key first, and the producer can still restore a general ReleaseSafe
+  cache as a fallback. The local entry point for all of these families is
+  `zig build test-oom`. The release-candidate workflow is the only workflow
+  that exercises every test surface.
 
 Run a single CI gate locally only when you have a specific reason to expect
-that gate to fail—a scheduler lifetime change wants `test-tsan`, a new
-allocation site in an initialized Session wants `test-oom`. Start from the
-reason before selecting the matrix.
+that gate to fail. For example, a change to scheduler lifetimes calls for
+`test-tsan`, and a new allocation site in an initialized Session calls for
+`test-oom`. Start from the reason, and then select the gate.
 
 - Do not chain slice steps after `zig build test`. `test-kernels`,
   `test-ports`, and `test-native-runtime` are filtered builds of the same test
-  root, and Zig filters are compile-time, so each one recompiles that root
-  and reruns tests `test` already ran. Likewise keep one optimization mode per
-  local run: mixing `precommit` (Debug) with `-Doptimize=safe` steps compiles
-  every large test binary twice.
+  root, and Zig applies filters at compile time. As a result, each slice step
+  recompiles that root and reruns tests that `test` already ran. For the same
+  reason, keep one optimization mode per local run, because mixing
+  `precommit` (Debug) with `-Doptimize=safe` steps compiles every large test
+  binary twice.
+- The fast-core filter list of the precommit tier is in `build.zig`, next to
+  the measurements that justify it. A test that costs more than about one
+  second belongs outside the fast core. When you add such a test, either put
+  it in a family that is already excluded, or explain in the filter comment
+  why the budget grew. Analysis is deliberately separate from execution, so
+  that excluding a test from the fast core never excludes it from compiling.
+- Reviewers do not rerun the test suites. Running the gates is the
+  implementer's job. In addition, a reviewer's rerun measures the shared
+  working tree, which changes during patch execution, rather than the change
+  under review. Review by reading the diff, and test suspected findings by
+  running targeted inputs against `./zig-out/bin/ecl`. Confirm that a finding
+  reproduces before you report it. The tests themselves are in scope for
+  review like any other code. Check whether the new tests assert the
+  contracts that were decided, whether coverage reaches the edge cases that
+  the policy specifies, and whether a passing suite would actually catch the
+  regression in question.
+- Never report a performance measurement from a Debug binary. The default
+  `zig build` output uses the DebugAllocator, whose bookkeeping for each
+  allocation can be hundreds of times slower on allocation-heavy paths. That
+  overhead can produce a convincing but false per-operation defect, with
+  clean-looking scaling curves. Rebuild with `-Doptimize=safe` before you time
+  anything.
 
-- The precommit tier's fast-core filter list lives in `build.zig` beside its
-  measured justification. A test that costs more than about a second belongs
-  outside it; when you add one, either keep it in an already-excluded family or
-  say in the filter comment why the budget grew. Analysis is separate from
-  execution on purpose: excluding a test from the fast core must never exclude
-  it from compiling.
-- Reviewers do not rerun the test suites: running the gates is the implementer's
-  job, and a reviewer's rerun measures the shared working tree—a moving target
-  during patch execution—rather than the change under review. Review by reading
-  the diff and by executing targeted inputs against `./zig-out/bin/ecl` to test
-  suspected findings empirically; verify a finding reproduces before reporting
-  it. The testing *layer* is in scope for review like any other code: whether the
-  new tests assert the ruled contracts, whether coverage reaches the edges the
-  policy specifies, and whether a passing suite would actually catch the regression
-  in question.
-- Never report a performance observation from a Debug binary: the default
-  `zig build` output runs the DebugAllocator, whose per-allocation machinery can
-  be hundreds of times slower on allocation-heavy paths and can fabricate a
-  convincing per-operation “defect” with clean-looking scaling curves. Rebuild
-  with `-Doptimize=safe` before timing anything. Release builds strip the CLI's
-  debug info and symbols by default; add `-Dstrip=false` before profiling it
-  with `sample` or reproducing a crash. The flag only changes what a build
-  emits: it cannot restore symbols to an already stripped binary, and a rebuild
-  from different source or build inputs may not symbolize an existing trace.
-  Build the exact binary under investigation with `-Dstrip=false`, and keep
-  the matching unstripped artifact to symbolicate a crash trace.
+  Release builds strip the CLI's debug information and symbols by default.
+  Add `-Dstrip=false` before you profile the binary with `sample` or reproduce
+  a crash. The flag changes only what a build emits: it cannot restore symbols
+  to a binary that is already stripped, and a rebuild from different source or
+  build inputs may not symbolize an existing trace. Therefore, build the exact
+  binary under investigation with `-Dstrip=false`, and keep the matching
+  unstripped artifact so that you can symbolize a crash trace.
 
 ## Allocators, OOM, and ownership in tests
 
-- Keep focused allocator failure sweeps in the normal suite. Consolidate exhaustive
-  initialized-Session coverage in `src/tests/oom_test.zig`, run together by
-  `zig build test-oom`. `zig build test-oom-core` and `zig build test-oom-surfaces`
-  are the independently schedulable subsets; `-Doom-filter=<substring>` narrows
-  the latter to one named surface family at runtime. Every subset uses the same
-  binary compiled with the stable `oom:` prefix; do not turn a family selector
-  back into a compile-time filter, because that defeats artifact reuse across
-  runners. Split logical module and host surfaces so unrelated snippets never
-  become prefixes of one another's ordinal replay, but do not bootstrap a
-  Session independently for every word in one module.
-- Choose a test's allocator deliberately; `src/tests/test_heap.zig` is the policy and the
-  table of what each one provides. The choice decides which assertions are even possible,
-  and the wrong choice does not fail—it passes, having tested less:
-  - **Allocation failure is injected only by `checkAllAllocationFailures` probes.** Every
-    ordinary test runs each allocation once and it succeeds. Component-level probes sit
-    next to their component (`list.zig`, `dict.zig`, `env.zig`, `equal.zig`, and the
-    reader, formatter, line-editor, registry, and native-validation probes); none of them
-    bootstraps a Session. `oom_test` is the only sweep over a *fully initialized* Session,
-    so any surface reachable only through a live one—words, prelude, modules, scheduler,
-    reflection, loader—has no allocation-failure coverage unless a snippet in that
-    enumerated probe reaches it, however well the behavioral suites cover it.
-  - **An `oom_test` snippet must be the smallest program that reaches its paths.** The
-    sweep replays a snippet once per allocation point, so its cost is quadratic in how
-    much the snippet allocates and every snippet pays into one shared wall clock. Reach a
-    path with 2 elements: additional volume adds no new allocation sites. Note the gate's
-    own baseline is over ten minutes regardless—background it with a generous timeout,
-    and do not read a timeout as evidence about any one snippet.
-  - **Bounded-memory claims need `DebugAllocator{.enable_memory_limit}`**, the only
-    allocator populating `total_requested_bytes`. Assert a measured delta against a warmed
-    baseline, never a fixed number, and set `requested_memory_limit` to force failure at a
-    budget. Do not move these tests onto a shared session heap: it makes the assertion
-    unwriteable rather than wrong.
-  - **Leak detection is universal; leak attribution is opt-in.** Every test allocator detects
-    leaks, and none records allocation sites by default: on macOS each trace is a DWARF
-    unwind, about 19x on session bootstrap. When you have a leak to chase, rerun with
+- Keep focused allocation-failure sweeps in the normal suite. Put exhaustive
+  coverage of an initialized Session in `src/tests/oom_test.zig`, which
+  `zig build test-oom` runs as a whole. `zig build test-oom-core` and
+  `zig build test-oom-surfaces` are subsets that can be scheduled
+  independently, and `-Doom-filter=<substring>` narrows the surfaces subset to
+  one surface family at run time. Every subset uses the same binary, compiled
+  with the stable `oom:` prefix. Do not turn a family selector back into a
+  compile-time filter, because that prevents runners from reusing the
+  artifact. Split logical module and host surfaces so that unrelated snippets
+  never become prefixes of one another's ordinal replay, but do not bootstrap
+  a separate Session for every word in one module.
+- Choose each test's allocator deliberately. `src/tests/test_heap.zig` states
+  the policy and lists what each allocator provides. The choice decides which
+  assertions are possible at all, and a wrong choice does not fail: the test
+  passes, but it has tested less.
+  - **Only `checkAllAllocationFailures` probes inject allocation failure.** In
+    every ordinary test, each allocation runs once and succeeds.
+    Component-level probes are next to their components (`list.zig`,
+    `dict.zig`, `env.zig`, `equal.zig`, and the reader, formatter,
+    line-editor, registry, and native-validation probes), and none of them
+    bootstraps a Session. `oom_test` is the only sweep over a *fully
+    initialized* Session. Therefore, a surface that only a live Session can
+    reach, such as words, the prelude, modules, the scheduler, reflection, or
+    the loader, has no allocation-failure coverage unless a snippet in that
+    probe reaches it, however well the behavioral suites cover it.
+  - **An `oom_test` snippet must be the smallest program that reaches its
+    paths.** The sweep replays a snippet once for each allocation point, so
+    its cost is quadratic in how much the snippet allocates, and every snippet
+    adds to one shared wall-clock budget. Reach a path with 2 elements,
+    because more elements add no new allocation sites. The gate's own baseline
+    is over ten minutes regardless, so run it in the background with a
+    generous timeout, and do not treat a timeout as evidence about any one
+    snippet.
+  - **Claims of bounded memory need `DebugAllocator{.enable_memory_limit}`**,
+    because it is the only allocator that fills in `total_requested_bytes`.
+    Assert a measured difference from a warmed-up baseline, never a fixed
+    number, and set `requested_memory_limit` to force a failure at a budget.
+    Do not move these tests onto a shared session heap, because the assertion
+    then becomes impossible to write.
+  - **Every test allocator detects leaks, but leak attribution is opt-in.**
+    No test allocator records allocation sites by default, because on macOS
+    each stack trace is a DWARF unwind, which makes session bootstrap about 19
+    times slower. When you need to find the source of a leak, rerun with
     `-Dalloc-trace-frames=7`. That one build option sets the frame count for
-    `std.testing.allocator`, every `DebugAllocator` in the tree, and the Debug CLI, so it
-    restores attribution everywhere, and the leak is never in the suite you predicted.
-- A session must own every value it will free, and no compiler checks it. Building a heap
-  value with one allocator and handing it to a session backed by another (define,
-  pushOwned, publishTop, publishModule) aborts with “Invalid free” deep inside
-  `heap.freePayload`, far from the line at fault. Suites that pass only source strings to a
-  session may use the shared session heap; suites that mix host-built values in stay on
-  `std.testing.allocator`, where value and session already agree.
+    `std.testing.allocator`, every `DebugAllocator` in the tree, and the Debug
+    CLI. It therefore restores attribution everywhere, which matters because
+    the leak is never in the suite you predicted.
+- A session must own every value it will free, and the compiler does not check
+  this. Suppose a test builds a heap value with one allocator and passes it to
+  a session backed by another allocator, through `define`, `pushOwned`,
+  `publishTop`, or `publishModule`. The program then aborts with "Invalid
+  free" deep inside `heap.freePayload`, far from the line at fault. Suites
+  that pass only source strings to a session may use the shared session heap.
+  Suites that pass in values built by the host must use
+  `std.testing.allocator`, because then the values and the session use the
+  same allocator.
 
 ## TSan
 
-- **`test-tsan` is the only gate that finds scheduler lifetime bugs**, so run it for any
-  change that alters *when* modules load, *when* tasks park, or how long scheduler objects
-  live—not only for edits to `scheduler.zig`. A real use-after-free in
-  `WaitSet.advanceSetup` sat green under `zig build test`, `test-workers` at 1 and 8, and
-  `test-oom`; it fired only once a module auto-load inside racing children widened the
-  window. When TSan does crash, isolate with a counterfactual run—remove the suspected
-  trigger with the fix still absent—before claiming a cause.
-- **Run Zig 0.16's bundled Linux TSan against glibc.** Alpine/musl is unsupported. On
-  GitHub-hosted runners the musl binary leaves multiple TSan libc interceptors
-  unresolved and crashes before an ECL test body executes. Confirming
-  backtraces reach address zero from `___interceptor_sigaltstack`,
-  `___interceptor_sigemptyset`, `___interceptor_dl_iterate_phdr`, and
-  `___interceptor_sched_getaffinity`. CI therefore runs only the TSan gate in a
-  dedicated Ubuntu container; do not weaken the test runner by disabling each
-  intercepted feature. ASLR and Docker seccomp counterfactuals also left the
-  hosted crash unchanged.
-- **Never run `zig build test-tsan` directly on macOS. It is Docker-only, without
-  exception.** Zig 0.16's native arm64 macOS sanitizer runtime segfaults *before `main`*:
-  `libclang_rt.tsan_osx_dynamic.dylib` faults in `__tsan::InitializePlatform` →
-  `get_dyld_hdr` → `dyld_shared_cache_iterate_text_swift` with `EXC_BAD_ACCESS`, during
-  dyld's initializer phase. Confirmed on Darwin 25.6.0, 2026-08-25.
+- **`test-tsan` is the only gate that finds scheduler lifetime bugs.** Run it
+  for any change that alters *when* modules load, *when* tasks park, or how
+  long scheduler objects live, not only for edits to `scheduler.zig`. For
+  example, a real use-after-free in `WaitSet.advanceSetup` passed
+  `zig build test`, `test-workers` with 1 and 8 workers, and `test-oom`. TSan
+  reported it only after a module auto-load inside racing child tasks widened
+  the race window. When TSan does crash, isolate the cause with a
+  counterfactual run before you claim a cause: remove the suspected trigger
+  while the fix is still absent, and check whether the crash goes away.
+- **Run Zig 0.16's bundled Linux TSan against glibc.** Alpine and musl are not
+  supported. On GitHub-hosted runners, the musl binary leaves several TSan
+  libc interceptors unresolved, and it crashes before any ECL test body runs.
+  The backtraces confirm this: they reach address zero from
+  `___interceptor_sigaltstack`, `___interceptor_sigemptyset`,
+  `___interceptor_dl_iterate_phdr`, and `___interceptor_sched_getaffinity`.
+  CI therefore runs only the TSan gate in a dedicated Ubuntu container. Do not
+  weaken the test runner by disabling each intercepted feature. Counterfactual
+  runs that changed ASLR and the Docker seccomp profile also left the crash on
+  hosted runners unchanged.
+- **Never run `zig build test-tsan` directly on macOS. It runs only under
+  Docker, without exception.** Zig 0.16's native arm64 macOS sanitizer runtime
+  segfaults *before `main`*. During dyld's initializer phase,
+  `libclang_rt.tsan_osx_dynamic.dylib` faults with `EXC_BAD_ACCESS` in the
+  call chain `__tsan::InitializePlatform` → `get_dyld_hdr` →
+  `dyld_shared_cache_iterate_text_swift`. This was confirmed on Darwin 25.6.0
+  on 2026-08-25.
 
-  This produces a uniquely misleading failure, so treat any native-macOS TSan result as
-  **no information at all**, never as evidence: the tier exits 139 with no output, every
-  `--test-filter` fails identically, and the exit code is independent of what the working
-  tree contains. Two false conclusions were drawn from it in one session—“the pin-only
-  variant SEGVs, so the tier discriminates” and “the real implementation SEGVs, so patch 5
-  regressed”—before anyone checked. The 30-second refutation, worth running before
-  interpreting *any* TSan crash: pass a filter that matches no test. If it still SEGVs, the
-  binary is dying in startup and no test is involved.
+  This failure is unusually misleading, so treat any TSan result from native
+  macOS as **no information at all**, never as evidence. The tier exits with
+  status 139 and no output, every `--test-filter` fails in the same way, and
+  the exit code does not depend on the contents of the working tree. It is
+  therefore easy to conclude wrongly that one variant of the code crashes
+  because it is defective. Before you interpret *any* TSan crash, run this
+  30-second check: pass a filter that matches no test. If the binary still
+  segfaults, it is failing during startup, and no test is involved.
 
-  Prefer CI, which runs TSan natively on every pull request. Locally, run it
-  in Linux under Docker. CI uses Linux/x86_64 glibc, but on Apple silicon Docker
-  Desktop's Rosetta emulation cannot load the x86_64 Zig 0.17 compiler
-  (`rosetta error: bss_size overflow`); use QEMU emulation or the
-  Linux/arm64 image with the aarch64 compiler instead, which runs natively. Keep the checkout
-  read-only and caches container-local. Copy the checkout to a writable directory inside
-  the container rather than building in the read-only mount: suites that call
-  `std.testing.tmpDir` create their directory under the working directory, so a read-only
-  `-w /work` aborts them with `ReadOnlyFileSystem` before any race can be observed.
-  Under amd64 emulation the test step alone takes about 20 minutes; an exit of 124 is
-  the timeout, not a test result, so read the build summary before the exit code.
-  `--init` is what lets the host timeout stop the run: without it the shell is the
-  container's PID 1, which ignores SIGTERM, so the run continues to completion and
+  Prefer CI, which runs TSan natively on every pull request. Locally, run TSan
+  in Linux under Docker. CI uses Linux/x86_64 with glibc. On Apple silicon,
+  however, the Rosetta emulation in Docker Desktop cannot load the x86_64 Zig
+  0.17 compiler (`rosetta error: bss_size overflow`). Use QEMU emulation
+  instead, or use the Linux/arm64 image with the aarch64 compiler, which runs
+  natively. Mount the checkout read-only and keep the caches inside the
+  container. Copy the checkout to a writable directory inside the container
+  rather than building in the read-only mount, because suites that call
+  `std.testing.tmpDir` create their directory under the working directory. A
+  read-only `-w /work` therefore aborts them with `ReadOnlyFileSystem` before
+  TSan can detect any race.
+
+  Under amd64 emulation, the test step alone takes about 20 minutes. An exit
+  status of 124 means that the timeout fired, not that a test failed, so read
+  the build summary before the exit code. The `--init` flag is what lets the
+  host timeout stop the run. Without `--init`, the shell is the container's
+  PID 1, and PID 1 ignores SIGTERM, so the run continues to completion and
   still reports 124.
 
-  For arm64, use `--platform linux/arm64`, the `zig-aarch64-linux-0.17.1`
-  tarball (sha256 `a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795`),
-  and add `llvm-18` with `TSAN_OPTIONS=external_symbolizer_path=/usr/bin/llvm-symbolizer-18`
-  so reports carry symbols. Run one TSan container at a time: two concurrent
-  builds exhaust Docker Desktop's memory and the compiler is killed.
+  For arm64, use `--platform linux/arm64` and the `zig-aarch64-linux-0.17.1`
+  tarball (sha256
+  `a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795`). Also
+  install `llvm-18` and set
+  `TSAN_OPTIONS=external_symbolizer_path=/usr/bin/llvm-symbolizer-18`, so that
+  reports include symbols. Run one TSan container at a time, because two
+  concurrent builds exhaust Docker Desktop's memory and the compiler is
+  killed.
 
   ```sh
   timeout 50m docker run --rm --init --platform linux/amd64 \
@@ -288,26 +337,33 @@ reason before selecting the matrix.
 
 ## Specialized proof surfaces
 
-- Treat a model-only property as specification evidence. Proof of the production
-  implementation requires concurrency and reclamation acceptance against the real
-  publisher, views/cursors, mutation path, and retirement domain through public or
+- Treat a property that holds only in a model as evidence about the
+  specification. A proof about the production implementation requires
+  concurrency and reclamation acceptance tests against the real publisher,
+  views and cursors, mutation path, and release domain, through public or
   production-connected interfaces.
-- For snapshot reclamation, run real readers that repeatedly acquire, resolve through,
-  and release production views while real writers publish and the same domain reclaims.
-  Assert stable observable values and, after delayed readers release and retirement
-  settles, memory bounded independently of update count. Run that path under TSan and
-  retain a counting-allocator delayed-reader property covering Directory
-  histories, import churn, and distinct-module publication.
-- Keep gameplan proof traceability exact while executing an active gameplan: every
-  `testMap` row identifies exactly one existing test in its declared file and exactly one
-  introducing and implementing patch entry. Reject duplicate, stale, missing, or
-  mismatched ledger entries. A gameplan remains a planning input and creates no
-  implementation requirement to add or maintain a repository artifact.
-- Exercise every operation of an opaque public capability through its real factory,
-  registration, or runtime path so Zig analyzes lazily reached method bodies. A type
-  declaration compiling without any caller is not proof that its public surface works.
-- Keep line-editor coverage claims aligned with the seam actually exercised. Fuzz the
-  production edit buffer and viewport projection, and query Session completion before
-  the first Fiber. Use the real Debug and ReleaseSafe artifacts under a PTY for redraw,
-  raw-mode queue preservation, EOF/error handling, history, and terminal restoration;
-  an in-process model cannot prove compiler-codegen or kernel termios behavior.
+- For snapshot reclamation, run real readers that repeatedly acquire
+  production views, resolve words through them, and release them, while real
+  writers publish and the same release domain reclaims. Assert that observable
+  values stay stable. After delayed readers release their views and
+  retirement finishes, also assert that memory is bounded independently of
+  the number of updates. Run that path under TSan, and keep a delayed-reader
+  property test with a counting allocator that covers directory histories,
+  repeated imports, and publication of distinct modules.
+- While you execute an active gameplan, keep its proof traceability exact.
+  Every `testMap` row identifies exactly one existing test in its declared
+  file, exactly one patch entry that introduces the test, and exactly one that
+  implements it. Reject duplicate, stale, missing, or mismatched entries. A
+  gameplan remains a planning input, and it creates no requirement to add or
+  maintain a repository artifact.
+- Exercise every operation of an opaque public capability through its real
+  factory, registration, or runtime path, so that Zig analyzes method bodies
+  that are reached lazily. A type declaration that compiles without any caller
+  does not prove that its public surface works.
+- Keep claims about line-editor coverage consistent with the boundary that
+  the tests actually exercise. Fuzz the production edit buffer and the
+  viewport projection, and query Session completion before the first fiber
+  exists. Use the real Debug and ReleaseSafe artifacts under a PTY to test
+  redraw, preservation of the raw-mode queue, end-of-file and error handling,
+  history, and terminal restoration, because an in-process model cannot prove
+  the behavior of compiler code generation or of kernel termios.

@@ -14,7 +14,8 @@ swap port.shutdown
 ```
 
 A one-connection greeting server, which blocks until a peer connects. The
-first close drains and closes the connection; the second closes the listener.
+first `port.shutdown` delivers the queued bytes and closes the connection, and
+the second `port.shutdown` closes the listener.
 
 ```ecl
 {address "127.0.0.1" port 8080} net.listen

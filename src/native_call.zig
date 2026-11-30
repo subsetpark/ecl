@@ -1,4 +1,24 @@
-//! Transactional host implementation of the native call capability table.
+//! The host side of the table of functions that a native call may use. Each
+//! call runs as a transaction: its outputs are published only when the call
+//! completes.
+//!
+//! A `Transaction` is a work driver. The word's declared inputs stay on the
+//! operand stack while the callback runs, and the callback builds its outputs
+//! in storage that the transaction owns. When the callback returns `complete`,
+//! `advance` replaces the inputs with the outputs through
+//! `Fiber.reserveStackReplacement`. When the callback fails, the operand stack
+//! is unchanged and the failure unwinds as any other failure does. External
+//! effects that the callback performed are not reversed.
+//!
+//! The callback receives a `HostTable` reduced to the capabilities that its
+//! descriptor requested (`ModuleInstance.restrictHostTable`). Value views
+//! expose a port only as its kind, and task and address values are refused,
+//! so no callback can reach scheduler state through an input.
+//!
+//! The transaction pins its module instance for its whole life
+//! (`ModuleInstance.retainCall`). Its scratch bytes are charged to that
+//! instance's native memory, and `deinit` frees them before it releases the
+//! pin, so the instance's account outlives every allocation charged to it.
 
 const std = @import("std");
 const abi = @import("native-abi");
@@ -15,6 +35,17 @@ const value = @import("value.zig");
 const Value = value.Value;
 const BuilderKind = enum { list, dict };
 
+/// A list that a native call builds in bulk, owned by the call's output
+/// transaction.
+///
+/// - An append that returns `yield_required` has not consumed its input, so
+///   the callback repeats it in the next turn.
+/// - After an allocation failure, all partial storage stays owned by the
+///   transaction, which releases it with the rest of its outputs.
+/// - A list filled forward exposes only its initialized prefix.
+/// - A generic list filled in reverse first writes placeholders over its
+///   whole length, charged to the work budget (`prepare`), before any write,
+///   so the list never exposes an uninitialized element.
 const BulkList = struct {
     kind: abi.BulkKind,
     expected: usize,
@@ -70,8 +101,11 @@ const BulkList = struct {
     }
 };
 
-/// Partial decoding belongs to the output transaction, including on retry and
-/// cancellation. Input coordinates identify a borrow from its pinned operands.
+/// The state of a text span that a native call decodes into a builder across
+/// several host calls. The partially decoded text belongs to the call's output
+/// transaction, including when the call is retried or cancelled. `request`
+/// holds the coordinates of the span in an input, and they identify a borrowed
+/// slice of an operand that the call holds a reference to.
 const TextSpan = struct {
     request: [5]u64,
     builder: heap.AnyListBuilder,
@@ -145,7 +179,7 @@ const TextSpan = struct {
 };
 
 const BuilderOrigin = struct {
-    slot: u32,
+    builder_id: u32,
     serial: u32,
 };
 
@@ -401,8 +435,9 @@ const Transaction = struct {
     candidate_generation: u32 = 0,
     terminal: Terminal = .idle,
     continuation: ?[]align(64) u8 = null,
-    /// Variable-length companion to the continuation, drawn from the instance's
-    /// native memory and released before the instance pin.
+    /// Variable-length scratch bytes that accompany the continuation. They are
+    /// allocated from the instance's native memory, and they are released
+    /// before the call releases its reference to the instance.
     scratch: []align(64) u8 = &.{},
     yield_requested: bool = false,
 
@@ -421,7 +456,7 @@ const Transaction = struct {
             .releases = fiber.releases,
             .instance = callable.instance,
             .definition = definition,
-            .host_table = callable.instance.mintHostTable(full_host_table),
+            .host_table = callable.instance.restrictHostTable(full_host_table),
         };
         errdefer {
             call.instance.releasePin();
@@ -509,8 +544,8 @@ const Transaction = struct {
 
     fn consumeOrigin(self: *Transaction, origin: ?BuilderOrigin) void {
         const identity = origin orelse return;
-        if (identity.slot >= abi.max_builder_slots) return;
-        const entry = &self.builders[identity.slot];
+        if (identity.builder_id >= abi.max_builder_slots) return;
+        const entry = &self.builders[identity.builder_id];
         const aggregate = entry.* orelse return;
         if (aggregate.serial != identity.serial) return;
         aggregate.retire(self.releases);
@@ -520,14 +555,14 @@ const Transaction = struct {
 
     fn builder(
         self: *Transaction,
-        slot: u32,
+        builder_id: u32,
         expected_wire: u64,
         kind: BuilderKind,
     ) error{ OutOfMemory, Invalid }!*AggregateBuilder {
-        if (slot >= abi.max_builder_slots) return error.Invalid;
+        if (builder_id >= abi.max_builder_slots) return error.Invalid;
         const expected = std.math.cast(usize, expected_wire) orelse return error.Invalid;
         if (expected >= std.math.maxInt(u32)) return error.Invalid;
-        if (self.builders[slot]) |existing| {
+        if (self.builders[builder_id]) |existing| {
             const matches = switch (existing.value) {
                 .list => |builder_value| kind == .list and builder_value.expected == expected,
                 .dict => |builder_value| kind == .dict and builder_value.expected == expected,
@@ -547,7 +582,7 @@ const Transaction = struct {
         };
         self.next_builder_serial +%= 1;
         if (self.next_builder_serial == 0) self.next_builder_serial = 1;
-        self.builders[slot] = result;
+        self.builders[builder_id] = result;
         return result;
     }
 
@@ -695,8 +730,9 @@ fn writeView(call: *Transaction, item: Value, output: *abi.ValueView) abi.HostSt
     return .ok;
 }
 
-/// Extension work draws on the calling unit's budget. A request the budget
-/// cannot cover spends what remains and asks the extension to yield.
+/// Charges `units` of extension work to the calling fiber's work budget. When
+/// the budget cannot cover the request, this function spends what remains,
+/// records a yield request, and returns `yield_required`.
 fn charge(call: *Transaction, units: u32) abi.HostStatus {
     if (call.activeFiber().workBudget().take(units) == units) return .ok;
     call.yield_requested = true;
@@ -770,9 +806,9 @@ fn hostReadUnits(context: *anyopaque, input_index: u32, start: u64, output: [*]u
     return .ok;
 }
 
-fn hostBulkBuild(context: *anyopaque, slot: u32, action: abi.BulkAction, kind: abi.BulkKind, count_wire: u64, reverse_wire: u32, words: [*]u64, n: u32, output: *abi.Candidate) callconv(.c) abi.HostStatus {
+fn hostBulkBuild(context: *anyopaque, builder_id: u32, action: abi.BulkAction, kind: abi.BulkKind, count_wire: u64, reverse_wire: u32, words: [*]u64, n: u32, output: *abi.Candidate) callconv(.c) abi.HostStatus {
     const call = transactionFrom(context);
-    if (call.terminal != .idle or slot >= abi.max_builder_slots or n > abi.max_bulk_units or reverse_wire > 1) return .invalid;
+    if (call.terminal != .idle or builder_id >= abi.max_builder_slots or n > abi.max_bulk_units or reverse_wire > 1) return .invalid;
     const count = std.math.cast(usize, count_wire) orelse return .invalid;
     if (count >= std.math.maxInt(u32)) return .invalid;
     switch (kind) {
@@ -784,7 +820,7 @@ fn hostBulkBuild(context: *anyopaque, slot: u32, action: abi.BulkAction, kind: a
         else => return .invalid,
     }
     if (charge(call, @max(n, 1)) != .ok) return .yield_required;
-    if (call.builders[slot] == null) {
+    if (call.builders[builder_id] == null) {
         const aggregate = call.allocator.create(AggregateBuilder) catch return .out_of_memory;
         aggregate.* = .{ .serial = call.next_builder_serial, .value = .{ .bulk = BulkList.init(call.allocator, kind, count, reverse_wire != 0) catch {
             call.allocator.destroy(aggregate);
@@ -792,9 +828,9 @@ fn hostBulkBuild(context: *anyopaque, slot: u32, action: abi.BulkAction, kind: a
         } } };
         call.next_builder_serial +%= 1;
         if (call.next_builder_serial == 0) call.next_builder_serial = 1;
-        call.builders[slot] = aggregate;
+        call.builders[builder_id] = aggregate;
     }
-    const aggregate = call.builders[slot].?;
+    const aggregate = call.builders[builder_id].?;
     if (aggregate.value != .bulk) return .invalid;
     const builder = &aggregate.value.bulk;
     if (builder.kind != kind or builder.expected != count or builder.reverse != (reverse_wire != 0)) return .invalid;
@@ -852,8 +888,9 @@ fn hostBulkBuild(context: *anyopaque, slot: u32, action: abi.BulkAction, kind: a
             if (!std.mem.eql(u64, &span.request, request)) return .invalid;
             const status = span.advance(call);
             if (status != .ok) return status;
-            // Decoding charged every unit before mutation; this final transfer
-            // is O(1) and cannot yield after consuming the completed string.
+            // Decoding charged every unit before it changed anything. This
+            // final transfer takes constant time, so it never needs to yield
+            // after it has taken the completed string.
             const text: Value = .{ .list = span.builder.finish() };
             builder.text_span = null;
             if (!builder.write(text)) unreachable;
@@ -862,8 +899,9 @@ fn hostBulkBuild(context: *anyopaque, slot: u32, action: abi.BulkAction, kind: a
         .append_candidate => {
             if (kind != .values) return .invalid;
             const item = call.candidate(output.*) orelse return .invalid;
-            // A builder cannot consume itself through a candidate alias.
-            if (item.origin) |origin| if (origin.slot == slot) return .invalid;
+            // A builder must not append itself, which a candidate that refers
+            // to the builder would do.
+            if (item.origin) |origin| if (origin.builder_id == builder_id) return .invalid;
             if (!builder.write(item.value)) return .invalid;
             call.consumeOrigin(item.origin);
         },
@@ -875,7 +913,7 @@ fn hostBulkBuild(context: *anyopaque, slot: u32, action: abi.BulkAction, kind: a
             }
             const result = builder.state.complete;
             heap.retainValue(result);
-            const status = call.appendCandidate(result, .{ .slot = slot, .serial = aggregate.serial });
+            const status = call.appendCandidate(result, .{ .builder_id = builder_id, .serial = aggregate.serial });
             if (status == .ok) output.* = call.candidateWire();
             return status;
         },
@@ -907,10 +945,11 @@ fn hostListAt(
     return writeView(call, list.atUnchecked(source, @intCast(item_index)), output);
 }
 
-/// Walks a declared input down one bounded path. Charging one unit per step
-/// keeps the whole read constant-cost against the scheduler budget, and every
-/// rejection is a wire status rather than a host-side assumption about the
-/// author's arithmetic.
+/// Follows a bounded path into a declared input and writes a view of the value
+/// it reaches. The function charges one unit of work per step, so the cost of
+/// the whole read is bounded against the work budget. Every invalid path
+/// returns a status to the extension; the host does not assume that the
+/// extension computed its path correctly.
 fn hostReadPath(
     context: *anyopaque,
     input_index: u32,
@@ -1034,13 +1073,14 @@ fn hostScalar(
         _ => return .invalid,
     };
     if (units > abi.max_guest_scalar_bytes) return .invalid;
-    // A scalar is bounded work and has no resumable half, so it never yields:
-    // it spends what remains and the next metered step asks for the yield.
+    // A scalar is bounded work and cannot be resumed partway through, so this
+    // code never yields. It spends what remains of the budget, and the next
+    // charged step requests the yield.
     _ = call.activeFiber().workBudget().take(units);
     const item: Value = switch (scalar.kind) {
         .int => .{ .int = @bitCast(scalar.bits) },
-        // ECL has no NaN value, so a NaN bit pattern is an invalid scalar,
-        // exactly as a non-scalar codepoint is.
+        // ECL has no NaN value, so a NaN bit pattern is an invalid scalar, in
+        // the same way that a codepoint that is not a Unicode scalar value is.
         .float => if (std.math.isNan(@as(f64, @bitCast(scalar.bits))))
             return .invalid
         else
@@ -1068,14 +1108,14 @@ fn hostScalar(
 
 fn hostBuildListAppend(
     context: *anyopaque,
-    slot: u32,
+    builder_id: u32,
     item_count: u64,
     item_wire: abi.Candidate,
 ) callconv(.c) abi.HostStatus {
     const call = transactionFrom(context);
     if (call.terminal != .idle) return .invalid;
     const item = call.candidate(item_wire) orelse return .invalid;
-    const aggregate = call.builder(slot, item_count, .list) catch |err| return switch (err) {
+    const aggregate = call.builder(builder_id, item_count, .list) catch |err| return switch (err) {
         error.OutOfMemory => .out_of_memory,
         error.Invalid => .invalid,
     };
@@ -1091,13 +1131,13 @@ fn hostBuildListAppend(
 
 fn hostBuildListFinish(
     context: *anyopaque,
-    slot: u32,
+    builder_id: u32,
     item_count: u64,
     output: *abi.Candidate,
 ) callconv(.c) abi.HostStatus {
     const call = transactionFrom(context);
     if (call.terminal != .idle) return .invalid;
-    const aggregate = call.builder(slot, item_count, .list) catch |err| return switch (err) {
+    const aggregate = call.builder(builder_id, item_count, .list) catch |err| return switch (err) {
         error.OutOfMemory => .out_of_memory,
         error.Invalid => .invalid,
     };
@@ -1106,14 +1146,14 @@ fn hostBuildListFinish(
         else => unreachable,
     } orelse return if (call.yield_requested) .yield_required else .invalid;
     heap.retainValue(result);
-    const status = call.appendCandidate(result, .{ .slot = slot, .serial = aggregate.serial });
+    const status = call.appendCandidate(result, .{ .builder_id = builder_id, .serial = aggregate.serial });
     if (status == .ok) output.* = call.candidateWire();
     return status;
 }
 
 fn hostBuildDictAppend(
     context: *anyopaque,
-    slot: u32,
+    builder_id: u32,
     entry_count: u64,
     key_wire: abi.Candidate,
     item_wire: abi.Candidate,
@@ -1122,7 +1162,7 @@ fn hostBuildDictAppend(
     if (call.terminal != .idle) return .invalid;
     const key = call.candidate(key_wire) orelse return .invalid;
     const item = call.candidate(item_wire) orelse return .invalid;
-    const aggregate = call.builder(slot, entry_count, .dict) catch |err| return switch (err) {
+    const aggregate = call.builder(builder_id, entry_count, .dict) catch |err| return switch (err) {
         error.OutOfMemory => .out_of_memory,
         error.Invalid => .invalid,
     };
@@ -1139,13 +1179,13 @@ fn hostBuildDictAppend(
 
 fn hostBuildDictFinish(
     context: *anyopaque,
-    slot: u32,
+    builder_id: u32,
     entry_count: u64,
     output: *abi.Candidate,
 ) callconv(.c) abi.HostStatus {
     const call = transactionFrom(context);
     if (call.terminal != .idle) return .invalid;
-    const aggregate = call.builder(slot, entry_count, .dict) catch |err| return switch (err) {
+    const aggregate = call.builder(builder_id, entry_count, .dict) catch |err| return switch (err) {
         error.OutOfMemory => .out_of_memory,
         error.Invalid => .invalid,
     };
@@ -1154,7 +1194,7 @@ fn hostBuildDictFinish(
         else => unreachable,
     } orelse return if (call.yield_requested) .yield_required else .invalid;
     heap.retainValue(result);
-    const status = call.appendCandidate(result, .{ .slot = slot, .serial = aggregate.serial });
+    const status = call.appendCandidate(result, .{ .builder_id = builder_id, .serial = aggregate.serial });
     if (status == .ok) output.* = call.candidateWire();
     return status;
 }
@@ -1252,8 +1292,9 @@ fn hostContinuationScratch(
                 } else {
                     call.scratch = call.instance.resizeNative(call.scratch, length) orelse return .out_of_memory;
                 }
-                // A moved prefix is work the call asked for; it spends budget so
-                // the next metered step yields, but never fails the resize.
+                // Copying the kept prefix is work that the call requested, so
+                // it is charged to the budget. The charge may cause the next
+                // charged step to yield, but it never fails the resize.
                 _ = call.activeFiber().workBudget().take(kept / abi.max_bulk_units + 1);
             }
         },

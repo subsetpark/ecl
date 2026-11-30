@@ -1,7 +1,14 @@
-//! The operand stack's floor: how far down a word may reach. A boundary or an
-//! isolated application sets a hard floor; a measured application sets one that
-//! lowers on demand and puts back afterwards what its quotation only looked
-//! at. Everything that reads or moves the floor lives here.
+//! The operand stack's floor, which is the lowest depth that a word may reach.
+//! A boundary or an isolated application sets a hard floor. A measured
+//! application sets a soft floor, which moves down on demand, and afterwards
+//! the application restores the values that its quotation only read. All code
+//! that reads or moves the floor is in this file.
+//!
+//! Floors nest. Code that sets a floor over another floor keeps the floor
+//! beneath as one `Beneath` value and restores it when it closes. A boundary
+//! or an isolated application sets a hard floor, so a soft floor beneath it
+//! admits nothing while that boundary or application is open. Underflow
+//! happens only at the lowest hard floor.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -11,31 +18,32 @@ const Value = value.Value;
 const Fiber = machine.Fiber;
 const MachineError = machine.MachineError;
 
-/// A fiber's current floor. `guard` is what an operand check compares
-/// against: the base, or one past the highest returned original of the
-/// innermost soft floor. It is never above the stack depth, and every
-/// change to the floor goes through `set`.
+/// A fiber's current floor. `guard` is the depth that an operand check
+/// compares against: either the base, or one past the highest returned
+/// original of the innermost soft floor. `guard` is never above the stack
+/// depth, and every change to the floor goes through `set`.
 pub const StackFloor = struct {
     base: usize = 0,
-    /// The innermost soft floor, when the current floor is one; its
-    /// `floor` then equals `base`.
+    /// The innermost soft floor when the current floor is a soft floor, and
+    /// null otherwise. When it is set, its `floor` equals `base`.
     soft: ?*SoftFloor = null,
     guard: usize = 0,
 
-    /// The floor an application or boundary sets or restores, and whether it
-    /// is a soft one. `guard` follows.
+    /// Sets the floor that an application or boundary installs or restores,
+    /// and whether that floor is soft. `guard` is updated to match.
     pub fn set(self: *StackFloor, base: usize, soft: ?*SoftFloor) void {
         self.base = base;
         self.soft = soft;
         self.guard = if (soft) |floor| floor.watermark() else base;
     }
 
-    /// The current floor as something `restore` can put back.
+    /// Returns the current floor in the form that `restore` accepts.
     pub fn beneath(self: *const StackFloor) Beneath {
         return if (self.soft) |outer| .{ .soft = outer } else .{ .hard = self.base };
     }
 
-    /// Puts back a floor that an application or boundary set another over.
+    /// Restores a floor that an application or boundary replaced with its own
+    /// floor.
     pub fn restore(self: *StackFloor, saved: Beneath) void {
         switch (saved) {
             .hard => |base| self.set(base, null),
@@ -43,16 +51,16 @@ pub const StackFloor = struct {
         }
     }
 
-    /// Makes `floor` the innermost soft floor at `base`, over whatever
-    /// floor is current; `restore(floor.beneath)` undoes it.
+    /// Makes `floor` the innermost soft floor at `base`, above the current
+    /// floor. `restore(floor.beneath)` undoes this.
     pub fn enter(self: *StackFloor, floor: *SoftFloor, base: usize) void {
         floor.floor = base;
         floor.beneath = self.beneath();
         self.set(base, floor);
     }
 
-    /// A shrink to `depth` that no operand check covered consumes any
-    /// returned original at or above it.
+    /// Records that the stack shrank to `depth` without an operand check. The
+    /// shrink consumes every returned original at or above `depth`.
     pub fn noteShrink(self: *StackFloor, depth: usize) void {
         if (depth >= self.guard) return;
         const floor = self.soft.?;
@@ -60,7 +68,8 @@ pub const StackFloor = struct {
         self.guard = floor.watermark();
     }
 
-    /// The hard floor beneath every soft floor: where underflow happens.
+    /// Returns the hard floor beneath every soft floor, which is the depth at
+    /// which underflow happens.
     fn hard(self: *const StackFloor) usize {
         var floor = self.soft orelse return self.base;
         while (true) switch (floor.beneath) {
@@ -70,44 +79,53 @@ pub const StackFloor = struct {
     }
 };
 
-/// The floor beneath the current one: a hard floor at a depth, or a soft
-/// floor, whose depth is read when it is restored because a soft floor
-/// moves. Whatever sets a floor over another keeps one of these.
+/// The floor beneath the current one: either a hard floor at a depth, or a
+/// soft floor. A soft floor's depth is read when the floor is restored,
+/// because a soft floor moves. Any code that sets a floor above another floor
+/// keeps one of these values.
 pub const Beneath = union(enum) {
     hard: usize,
     soft: *SoftFloor,
 };
 
-/// The floor of a measured application: its quotation runs on a substack that
-/// starts empty and takes operands from beneath on demand. When a word needs
-/// more operands than the substack holds, the fiber retains a copy of each
-/// missing value in `originals` and lowers the floor to include it, so the
-/// quotation consumes exactly what its words required: the stack effect it
-/// presents as a black box. Underflow remains the hard floor's beneath.
+/// The floor of a measured application. The application's quotation runs on
+/// a substack that starts empty and takes operands from beneath on demand.
+/// When a word needs more operands than the substack holds, the fiber
+/// retains a copy of each missing value in `originals` and lowers the floor
+/// to include it. These copies are called originals, and lowering the floor
+/// over a value is called admitting it. As a result, the quotation consumes
+/// exactly the values that its words required, which is the stack effect
+/// that the quotation has when it is treated as a black box. Underflow still
+/// happens only at the hard floor beneath.
 ///
-/// An implicit restore is not producing. A guard test or a cleave
-/// quotation consumes nothing on behalf of its combinator, so a value it
-/// admitted that this floor holds as an original too goes back as the same
-/// original, recorded here by its position until a later word requires it.
-/// A finalize sweeps the recorded values out before it restores its own
-/// copies. A word that puts values back, such as `dip`, `above`, or
-/// `below`, is an ordinary stack operation: what it puts back it produces.
+/// An implicit restore does not produce values. A guard test or a cleave
+/// quotation consumes nothing on behalf of its combinator. Therefore, when
+/// such a quotation admitted a value that this floor also holds as an
+/// original, the restore puts the value back as the same original, and this
+/// floor records its position until a later word requires it. Such a value
+/// is called a returned original. A finalize removes the recorded values
+/// before it restores its own copies. By contrast, a word that puts values
+/// back, such as `dip`, `above`, or `below`, is an ordinary stack operation,
+/// and it produces the values that it puts back.
 pub const SoftFloor = struct {
-    /// This application's floor: the fiber's floor base while it is the
-    /// innermost soft floor.
+    /// This application's floor. While this is the innermost soft floor, it
+    /// equals the fiber's floor base.
     floor: usize = 0,
-    /// The floor this one was entered over.
+    /// The floor that was current when this floor was entered.
     beneath: Beneath = .{ .hard = 0 },
-    /// Retained copies of the admitted values, the one nearest the entry first.
-    /// A few live inline, so a small quotation admits them without allocating.
+    /// Retained copies of the admitted values, with the value nearest the
+    /// entry first. A few copies are stored inline, so a small quotation admits
+    /// values without allocating.
     originals: heap.InlineList(Original, 4, .{ .value = .{ .int = 0 }, .shared = false }) = .empty,
-    /// Positions of returned originals in the substack, ascending.
+    /// The positions of returned originals in the substack, in ascending
+    /// order.
     returned: std.ArrayList(u32) = .empty,
 
     const Original = struct {
         value: Value,
-        /// The floor beneath holds this value as an original as well, so a
-        /// restore puts it back as that floor's returned original.
+        /// Whether the floor beneath also holds this value as an original. When
+        /// it does, a restore puts the value back as that floor's returned
+        /// original.
         shared: bool,
     };
 
@@ -117,19 +135,21 @@ pub const SoftFloor = struct {
             .soft => |outer| outer.floor,
         };
     }
-    /// The depth an operand check compares against while this floor is
-    /// innermost: one past the highest returned original, or the floor
-    /// itself.
+    /// Returns the depth that an operand check compares against while this
+    /// floor is innermost: one past the highest returned original, or the
+    /// floor itself when there is none.
     fn watermark(self: *const SoftFloor) usize {
         if (self.returned.items.len == 0) return self.floor;
         return @as(usize, self.returned.items[self.returned.items.len - 1]) + 1;
     }
-    /// Every returned original at or above `position` is consumed now.
+    /// Consumes every returned original at or above `position` by removing
+    /// its record.
     fn dropReturnedFrom(self: *SoftFloor, position: usize) void {
         while (self.returned.items.len != 0 and self.returned.items[self.returned.items.len - 1] >= position)
             _ = self.returned.pop();
     }
-    /// Whether `position` is a returned original, consuming its record.
+    /// Whether `position` is a returned original. When it is, this function
+    /// consumes the original's record.
     fn takeReturnedAt(self: *SoftFloor, position: usize) bool {
         if (self.returned.items.len == 0) return false;
         if (self.returned.items[self.returned.items.len - 1] != position) return false;
@@ -144,9 +164,10 @@ pub const SoftFloor = struct {
 };
 
 /// Makes `count` operands available across the innermost soft floor, when
-/// there is one: a returned original the count reaches is consumed now, and
-/// values the substack lacks are admitted from beneath. False when a hard
-/// floor leaves the count short; the caller reports the failure.
+/// there is one. Any returned original that the count reaches is consumed,
+/// and values that the substack lacks are admitted from beneath. Returns
+/// false when a hard floor leaves fewer than `count` values, and the caller
+/// then reports the failure.
 pub fn cover(fiber: *Fiber, count: usize) error{OutOfMemory}!bool {
     const floor = fiber.floor.soft orelse return false;
     std.debug.assert(floor.floor == fiber.floor.base);
@@ -160,9 +181,10 @@ pub fn cover(fiber: *Fiber, count: usize) error{OutOfMemory}!bool {
 }
 
 /// Admits `needed` values across `innermost`, and across each enclosing
-/// soft floor whose region cannot cover them, so every floor the values
-/// crossed accounts for them. Nothing changes when a hard floor leaves the
-/// count short. The copies are bounded by the requiring word's arity.
+/// soft floor whose region does not hold enough of them, so that every
+/// floor that the values cross records them. Nothing changes when a hard
+/// floor leaves fewer than `needed` values. The number of copies is bounded
+/// by the arity of the word that requires them.
 fn admit(fiber: *Fiber, innermost: *SoftFloor, needed: usize) error{OutOfMemory}!bool {
     var floor = innermost;
     var deficit = needed;
@@ -182,9 +204,10 @@ fn admit(fiber: *Fiber, innermost: *SoftFloor, needed: usize) error{OutOfMemory}
     deficit = needed;
     while (true) {
         const held = floor.floor - floor.beneathFloor();
-        // The floor beneath holds a value as an original too when it lies
-        // beneath that floor, which the next round admits it across, or when
-        // it is one of that floor's returned originals.
+        // The floor beneath also holds a value as an original in two cases:
+        // when the value lies beneath that floor, because the next iteration
+        // admits it across that floor, or when the value is one of that
+        // floor's returned originals.
         const outer: ?*SoftFloor = switch (floor.beneath) {
             .hard => null,
             .soft => |outer| outer,
@@ -212,7 +235,7 @@ fn admit(fiber: *Fiber, innermost: *SoftFloor, needed: usize) error{OutOfMemory}
         floor = floor.beneath.soft;
     }
     // Enclosing floors that admitted nothing may still hold returned originals
-    // inside the region the innermost floor now covers.
+    // inside the region that the innermost floor now covers.
     while (floor.beneath == .soft) {
         floor = floor.beneath.soft;
         floor.dropReturnedFrom(innermost.floor);
@@ -225,9 +248,9 @@ fn admit(fiber: *Fiber, innermost: *SoftFloor, needed: usize) error{OutOfMemory}
 /// the innermost soft floor.
 const Taken = struct { item: heap.OwnedValue, original: bool };
 
-/// Pops the top operand, reporting whether it is an original of the
-/// innermost soft floor: admitted just now for this purpose, or returned
-/// by an implicit restore.
+/// Pops the top operand, and reports whether it is an original of the
+/// innermost soft floor. The operand is an original when this call admits
+/// it, or when an implicit restore returned it.
 fn takeOriginal(fiber: *Fiber) MachineError!Taken {
     var original = false;
     if (fiber.floor.soft) |floor| {
@@ -244,10 +267,11 @@ fn takeOriginal(fiber: *Fiber) MachineError!Taken {
 }
 
 /// Records the value at `position` as a returned original of the innermost
-/// soft floor, when there is one: a value put back that the floor holds as
-/// an original too, so the first operand check that reaches it consumes it
-/// and a restore sweeps it out. Positions are recorded ascending, above every
-/// record the floor holds.
+/// soft floor, when there is one. The value was put back, and the floor also
+/// holds it as an original. Because of the record, the first operand check
+/// that reaches the value consumes it, and a restore removes it. Positions
+/// are recorded in ascending order, above every record that the floor
+/// already holds.
 fn noteReturned(fiber: *Fiber, position: usize) error{OutOfMemory}!void {
     const floor = fiber.floor.soft orelse return;
     std.debug.assert(position >= floor.watermark());
@@ -255,9 +279,9 @@ fn noteReturned(fiber: *Fiber, position: usize) error{OutOfMemory}!void {
     fiber.floor.guard = position + 1;
 }
 
-/// Fails as an operand check would unless `count` values lie above the hard
-/// floor, without admitting any of them, so a word that takes a user-sized
-/// count can take them one at a time.
+/// Fails the way an operand check would, unless `count` values lie above the
+/// hard floor. This function admits none of the values, so a word that takes
+/// a user-sized count can then take them one at a time.
 pub fn requireReachable(fiber: *Fiber, count: usize) MachineError!void {
     if (count > fiber.stack.items.len - fiber.floor.hard()) return fiber.failShort(count);
 }
@@ -267,15 +291,16 @@ pub fn reachable(fiber: *const Fiber, count: usize) bool {
     return count <= fiber.stack.items.len - fiber.floor.hard();
 }
 
-/// Pushes copies of the `count` values beneath stack depth `top`, in order:
-/// the inputs a counted quotation is about to consume.
+/// Pushes copies of the `count` values beneath stack depth `top`, in order.
+/// These copies are the inputs that a counted quotation is about to
+/// consume.
 pub fn copyInputs(fiber: *Fiber, top: usize, count: usize) error{OutOfMemory}!void {
     for (top - count..top) |position| try fiber.pushBorrowed(fiber.stack.items[position]);
 }
 
-/// Removes the `count` values beneath the top `kept` ones, closing the gap.
-/// Both counts come from a quotation's summary, which a constant bounds, so
-/// this is not user-sized work.
+/// Removes the `count` values beneath the top `kept` values, and closes the
+/// gap. Both counts come from a quotation's summary, which a constant
+/// bounds, so this is not user-sized work.
 pub fn dropBeneath(fiber: *Fiber, count: usize, kept: usize) void {
     const items = fiber.stack.items;
     const start = items.len - kept - count;
@@ -286,9 +311,10 @@ pub fn dropBeneath(fiber: *Fiber, count: usize, kept: usize) void {
 }
 
 /// One in-place reversal of the stack span `[lo, hi)`, advanced under a
-/// work budget. Swapping inward from both ends keeps every slot live between
-/// steps, so a fiber torn down mid-reversal releases each value once.
-/// Rotating a block of the stack is three reversals.
+/// work budget. The reversal swaps values inward from both ends, which keeps
+/// every stack position live between steps. Therefore a fiber that is torn
+/// down during a reversal releases each value exactly once. A rotation of a
+/// block of the stack is done as three reversals.
 const StackReversal = struct {
     lo: usize,
     hi: usize,
@@ -300,7 +326,8 @@ const StackReversal = struct {
         return .{ .lo = lo, .hi = hi };
     }
 
-    /// Advances as far as `work` allows; true once the span is reversed.
+    /// Advances as far as `work` allows. Returns true once the span is
+    /// reversed.
     fn advance(self: *StackReversal, items: []Value, work: *poll_api.WorkBudget) bool {
         std.debug.assert(self.hi <= items.len);
         const granted = work.take((self.hi - self.lo) / 2);
@@ -313,14 +340,15 @@ const StackReversal = struct {
     }
 };
 
-/// One in-place sweep that carries the values at ascending stack positions
-/// to the top of the stack and closes the gaps beneath them in order,
-/// advanced under a work budget. Every step swaps rather than moves, so each
-/// slot stays live until the caller discards the swept top.
+/// One in-place sweep, advanced under a work budget, that moves the values at
+/// ascending stack positions to the top of the stack and closes the gaps
+/// beneath them in order. Every step swaps values rather than moving them,
+/// so each stack position stays live until the caller discards the swept
+/// values at the top.
 const StackSweep = struct {
     read: usize,
     write: usize,
-    /// The next position to carry up.
+    /// The index in `positions` of the next value to move to the top.
     next: usize = 0,
 
     fn from(position: usize) StackSweep {
@@ -328,8 +356,9 @@ const StackSweep = struct {
     }
 
     /// Advances over the stack above the read position as far as `work`
-    /// allows; true once the values at `positions` occupy the top of the
-    /// stack, the values between them packed beneath in their order.
+    /// allows. Returns true once the values at `positions` occupy the top of
+    /// the stack, with the values between them packed beneath in their
+    /// original order.
     fn advance(self: *StackSweep, items: []Value, positions: []const u32, work: *poll_api.WorkBudget) bool {
         const granted = work.take(items.len - self.read);
         for (0..granted) |_| {
@@ -345,26 +374,27 @@ const StackSweep = struct {
     }
 };
 
-/// What becomes of the region a measured quotation leaves.
+/// What happens to the region that a measured quotation leaves.
 pub const Placement = enum {
     /// The restored originals go on top of the region.
     above,
     /// The restored originals go beneath the region.
     below,
-    /// The region is dropped: a test's result was read from it, and the
-    /// test's only lasting effect on the stack is none.
+    /// The region is dropped. A test's result was read from the region, and
+    /// the test has no lasting effect on the stack.
     discarded,
-    /// The region moves into `results`, in stack order, for a cleave to put
+    /// The region moves into `results`, in stack order, and a cleave puts it
     /// back once every quotation has run.
     collected,
     /// The region moves into `results` from its top down, and the originals
-    /// are let go rather than restored: a spread's quotation keeps what it
-    /// consumed, and the quotation before it takes from what remains.
+    /// are released rather than restored. This is because a spread's quotation
+    /// keeps what it consumed, and the quotation before it takes from what
+    /// remains.
     taken,
 
     /// Whether the restore is the combinator's own bookkeeping rather than a
-    /// word putting values back: its originals were not consumed, so they
-    /// are not produced either.
+    /// word that puts values back. An implicit restore's originals were not
+    /// consumed, so they are not produced either.
     fn implicit(self: Placement) bool {
         return switch (self) {
             .above, .below => false,
@@ -373,30 +403,38 @@ pub const Placement = enum {
     }
 };
 
-/// A quotation run over a soft floor, and the bounded phases that put the
-/// stack back together once it returns: originals an inner implicit restore
-/// returned are swept to the top of the region and dropped, the region is placed, and the admitted
-/// originals come back in their original order. Each phase is user-sized and
-/// advances only as far as the turn's budget allows, and no phase takes a
-/// live value off the stack except to release it or to collect it.
+/// A quotation that runs over a soft floor, together with the bounded phases
+/// that restore the stack after the quotation returns. The phases run in
+/// this order:
 ///
-/// When the restore is implicit, a restored original the floor beneath holds
-/// too goes back as that floor's returned original, so a guard test or a
-/// cleave quotation that only looked at a value beneath the floor did not
-/// produce it. `above` and `below` produce what they restore.
+/// 1. Originals that an inner implicit restore returned are moved to the top
+///    of the region and dropped.
+/// 2. The region is placed according to `placement`.
+/// 3. The admitted originals are put back in their original order.
+///
+/// Each phase does user-sized work, and it advances only as far as the
+/// turn's work budget allows. No phase takes a live value off the stack
+/// except to release it or to collect it.
+///
+/// When the restore is implicit, a restored original that the floor beneath
+/// also holds goes back as that floor's returned original. Therefore a guard
+/// test or a cleave quotation that only read a value beneath the floor did
+/// not produce it. `above` and `below` produce the values that they
+/// restore.
 pub const Region = struct {
     placement: Placement,
-    /// What `Fiber.beginApplication` runs the quotation over.
+    /// The soft floor that `Fiber.beginApplication` runs the quotation over.
     floor: SoftFloor = .{},
-    /// What a collected region held, in stack order.
+    /// The values that a collected region held, in stack order.
     results: heap.InlineList(Value, 4, .{ .int = 0 }) = .empty,
-    /// The region's base: the floor as the quotation left it.
+    /// The region's base, which is the floor as the quotation left it.
     base: usize = 0,
-    /// How many originals come back: the floor's count before they do.
+    /// The number of originals that are put back, which is the floor's count of
+    /// originals before the restore starts.
     restored: usize = 0,
     sweep: StackSweep = .from(0),
-    /// The reversal that orders a collected region, or the three that rotate
-    /// the restored originals beneath the region.
+    /// The reversal that orders a collected region, or the three reversals that
+    /// rotate the restored originals beneath the region.
     spans: [3]StackReversal = @splat(.none),
     reversed: usize = 0,
     phase: Phase = .begin,
@@ -407,16 +445,17 @@ pub const Region = struct {
         return .{ .placement = placement };
     }
 
-    /// Readies the floor for another quotation once a restore has finished.
+    /// Prepares the floor for another quotation after a restore has finished.
     pub fn reset(self: *Region) void {
         std.debug.assert(self.floor.originals.len() == 0 and self.floor.returned.items.len == 0);
         self.phase = .begin;
         self.reversed = 0;
     }
 
-    /// The value a test left on top of its region. A test that left nothing
-    /// took its result from beneath, like any operand its words required: the
-    /// value is admitted now, so the restore gives it back.
+    /// Returns the value that a test left on top of its region. A test that
+    /// left nothing took its result from beneath, like any operand that its
+    /// words required. In that case the value is admitted now, so the restore
+    /// puts it back.
     pub fn takeTestResult(self: *Region, fiber: *Fiber) MachineError!heap.OwnedValue {
         if (fiber.stack.items.len != self.base) return fiber.popValue();
         try self.floor.originals.ensureUnusedCapacity(fiber.allocator, 1);
@@ -427,8 +466,8 @@ pub const Region = struct {
         return taken.item;
     }
 
-    /// Restores the stack as far as the turn's budget allows; true once the
-    /// region is placed and every original is back.
+    /// Restores the stack as far as the turn's work budget allows. Returns true
+    /// once the region is placed and every original is back.
     pub fn advance(self: *Region, fiber: *Fiber) MachineError!bool {
         const work = fiber.workBudget();
         while (true) switch (self.phase) {
@@ -440,9 +479,9 @@ pub const Region = struct {
                 } else if (returned.len == 0) {
                     self.placeRegion(fiber);
                 } else {
-                    // The region lies above the floor beneath, whose returned
-                    // originals all sit below it, so only this floor's records
-                    // refer to slots in it.
+                    // The region lies above the floor beneath, and that floor's
+                    // returned originals all lie below the region. Therefore only
+                    // this floor's records refer to positions in the region.
                     self.sweep = .from(returned[0]);
                     self.phase = .sweep;
                 }
@@ -493,8 +532,8 @@ pub const Region = struct {
                     const index = self.restored - originals.len();
                     const original = originals.pop().?;
                     try fiber.pushOwned(original.value);
-                    // Beneath the region, the originals end up at the base
-                    // once rotated; the records refer to those slots now.
+                    // With `below`, the originals end up at the base after the
+                    // rotation, so the records refer to those positions now.
                     const position = if (self.placement == .below) self.base + index else fiber.stack.items.len - 1;
                     if (original.shared and self.placement.implicit()) try noteReturned(fiber, position);
                 }
@@ -518,7 +557,8 @@ pub const Region = struct {
         };
     }
 
-    /// The region holds only results now; what happens to it is the placement.
+    /// Chooses the next phase from the placement. When this is called, the
+    /// region holds only results.
     fn placeRegion(self: *Region, fiber: *const Fiber) void {
         switch (self.placement) {
             .above, .below => self.phase = .surface,
@@ -526,7 +566,8 @@ pub const Region = struct {
                 self.spans[0] = .of(self.base, fiber.stack.items.len);
                 self.phase = .reverse;
             },
-            // Gathered from the top down, so nothing is reversed first.
+            // The values are gathered from the top down, so nothing is reversed
+            // first.
             .taken => {
                 self.spans[0] = .of(fiber.stack.items.len, fiber.stack.items.len);
                 self.phase = .reverse;

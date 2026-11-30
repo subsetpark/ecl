@@ -1,12 +1,13 @@
 //! Public Session coverage for the `net` listener capability.
 //!
-//! Every case runs source text through a Session and uses loopback sockets,
-//! observing effects through
-//! the public runtime plus a Zig-side loopback probe: a connect that succeeds
-//! while the socket is bound and is refused once it closes. Sessions run only
-//! source strings, so the traceless session heap is the right allocator (see
-//! `test_heap.zig`). No wall-clock sleeps, no ambient network; the one fixture
-//! is the process executable, used only to produce a foreign port value.
+//! Every case runs source text through a Session and uses loopback sockets.
+//! The cases check effects through the public runtime, and through a Zig
+//! loopback probe: a connect that succeeds while the socket is bound and is
+//! refused after it closes. Sessions run only source strings, so the traceless
+//! session heap is the right allocator (`test_heap.zig` explains why). The
+//! tests use no wall-clock sleeps and no ambient network. The only fixture is
+//! the process executable, which is used only to produce a port value of
+//! another kind.
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
 const fixture = @import("process_fixture_options");
@@ -28,8 +29,8 @@ const LimitsConfig = struct {
     process: process.Limits = .{},
 };
 
-/// One Session plus the writers it borrows. Open it in place and never move
-/// it afterwards: the Session holds pointers into this struct.
+/// One Session, plus the writers that it uses. Open it in place and never
+/// move it afterwards, because the Session holds pointers into this struct.
 const Runtime = struct {
     inputs: ?runtime_fixture.Fixture = null,
     heap: test_heap.SessionHeap = .init,
@@ -93,7 +94,7 @@ const Runtime = struct {
         try std.testing.expectEqualStrings(expected, display.bytes());
     }
 
-    /// Every `'port N` in the current stack display, in order.
+    /// Returns every `'port N` in the current stack display, in order.
     fn ports(self: *Runtime, storage: []u16) ![]u16 {
         var display = try self.session.stackDisplay();
         defer display.deinit();
@@ -106,7 +107,8 @@ fn portsIn(text: []const u8, storage: []u16) ![]u16 {
     var rest = text;
     while (std.mem.indexOf(u8, rest, "port ")) |start| {
         rest = rest[start + "port ".len ..];
-        // The type symbol `'port` also matches; only a digit run is a port.
+        // The type symbol `'port` also matches, so only a following run of
+        // digits counts as a port.
         const end = std.mem.indexOfNone(u8, rest, "0123456789") orelse rest.len;
         if (end == 0) continue;
         if (count == storage.len) return error.TooManyPorts;
@@ -133,11 +135,12 @@ fn expectError(limits: LimitsConfig, program: []const u8, expected: support.Erro
 
 const Probe = enum { accepted, refused };
 
-/// Connect to the loopback port from outside the Session. A bound listener
-/// completes the handshake into its backlog; a closed one refuses. Loopback
-/// answers synchronously either way. No deadline is set because Zig 0.17's
-/// threaded backend panics on `ConnectOptions.timeout` (`TODO implement
-/// netConnectIpPosix with timeout`); revisit when std implements it.
+/// Connects to the loopback port from outside the Session. A bound listener
+/// completes the handshake into its backlog, and a closed one refuses the
+/// connection. In both cases the loopback connect completes synchronously. No
+/// deadline is set, because Zig 0.17's threaded backend panics on
+/// `ConnectOptions.timeout` (`TODO implement netConnectIpPosix with timeout`).
+/// A deadline can be added when std implements it.
 fn probe(port: u16) !Probe {
     const address: IpAddress = .{ .ip4 = .loopback(port) };
     const stream = IpAddress.connect(&address, io, .{ .mode = .stream }) catch |err| switch (err) {
@@ -239,9 +242,9 @@ test "net: a bind conflict is an io initialization failure" {
 }
 
 test "net: a port left in TIME_WAIT by a closed connection can be bound again at once" {
-    // A server that closes a connection first leaves its port in TIME_WAIT;
-    // without address reuse the next listen on that port fails for up to a
-    // minute, which is how a restarted program finds its own port "in use".
+    // A server that closes a connection first leaves its port in TIME_WAIT.
+    // Without address reuse, the next listen on that port fails for up to a
+    // minute. This is why a restarted program can find its own port "in use".
     var runtime: Runtime = .{};
     try runtime.open(.{}, .cooperative);
     defer runtime.close();
@@ -261,8 +264,8 @@ test "net: a port left in TIME_WAIT by a closed connection can be bound again at
 }
 
 test "net: config validation rejects malformed dictionaries before listening" {
-    // No limits: a malformed config must fail on its own terms, never as
-    // `'unavailable`.
+    // No limits are set, so a malformed config must fail because it is
+    // malformed, and never with `'unavailable`.
     const cases = [_]struct { source: []const u8, kind: []const u8 }{
         .{ .source = "1 net.listen", .kind = "type" },
         .{ .source = "{} net.listen", .kind = "domain" },
@@ -414,29 +417,32 @@ test "net: words cold-load through the builtin manifest and are documented" {
     try support.expectStack("`net (listen local-address) import 1", "1");
 }
 
-// Connection words. Every case drives the public Session and observes the
-// other end through a `Peer`: a Zig thread that connects to the listener's
-// port and runs one closed script. Synchronization is by bytes on the socket,
-// never by sleeping: a peer that must act after the server has reached a
-// point waits for a sync byte the program writes.
+// Connection words. Every case drives the public Session, and a `Peer` acts as
+// the other end of the connection. A `Peer` is a Zig thread that connects to
+// the listener's port and runs one fixed script. Synchronization happens
+// through bytes on the socket, never through sleeping: a peer that must act
+// after the server has reached a certain point waits for a sync byte that the
+// program writes.
 
 const posix = std.posix;
 
 const Script = union(enum) {
     /// Connect, then read until EOF.
     read_until_eof,
-    /// Reply only after observing the server's send-side EOF.
+    /// Connect, and reply only after reading EOF from the server's sending
+    /// side.
     read_eof_then_reply: []const u8,
     /// Connect, write the bytes, then read until EOF.
     write_then_read_until_eof: []const u8,
-    /// Connect, write the bytes, then close at once so the server sees EOF.
+    /// Connect, write the bytes, then close at once so that the server reads
+    /// EOF.
     write_then_close: []const u8,
     /// Connect and close at once, sending nothing.
     connect_then_close,
     /// Connect, wait for one sync byte, write the bytes, then read until EOF.
     sync_then_write: []const u8,
-    /// Connect, wait for one sync byte, then close with SO_LINGER zero so the
-    /// server observes a reset.
+    /// Connect, wait for one sync byte, then close with SO_LINGER zero so that
+    /// the server's connection is reset.
     sync_then_reset,
 };
 
@@ -485,8 +491,8 @@ const Peer = struct {
         };
         var closed = false;
         defer if (!closed) stream.close(io);
-        // SAFETY: getsockname fills `storage` before it is read; on failure the
-        // local port simply stays zero.
+        // SAFETY: getsockname fills `storage` before it is read. On failure,
+        // the local port stays zero.
         var storage: std.Io.Threaded.PosixAddress = undefined;
         var length: posix.socklen_t = @sizeOf(std.Io.Threaded.PosixAddress);
         if (posix.system.getsockname(stream.socket.handle, &storage.any, &length) == 0)
@@ -554,8 +560,8 @@ fn expectPeerBytes(observed: Observed, expected: []const u8) !void {
     try std.testing.expectEqualSlices(u8, expected, observed.bytes());
 }
 
-/// Bind an ephemeral listener under `limits`, run `program` with `l` bound to
-/// it, and return the port so peers can connect.
+/// Binds an ephemeral listener under `limits`, runs `program` with `l` set to
+/// the listener, and returns the port so that peers can connect.
 fn listenerPort(runtime: *Runtime) !u16 {
     try runtime.run(listen_ephemeral ++ " `l set l net.local-address `port at");
     var display = try runtime.session.stackDisplay();
@@ -618,8 +624,8 @@ test "net: accept parks until a peer connects and yields a connection port" {
     try runtime.open(.{}, .cooperative);
     defer runtime.close();
     const port = try listenerPort(&runtime);
-    // The peer connects before any accept is outstanding: the handshake
-    // completes into the kernel backlog and waits there.
+    // The peer connects before any accept is outstanding, so the handshake
+    // completes into the kernel backlog and the connection waits there.
     const early = try Peer.start(port, .{ .write_then_read_until_eof = "hello" });
     try runtime.run("l net.accept `c set c type c 5 net.read c port.shutdown");
     try runtime.expectDisplay("port [104 101 108 108 111]");
@@ -691,7 +697,7 @@ test "net: peer-address and local-address describe both ends of a connection" {
         .word = "port.core.begin",
         .message_contains = "closed",
     });
-    // New address operations are rejected after resource closure.
+    // New address operations are rejected after the resource is closed.
     try runtime.runError("c net.local-address", .{
         .name = "closed connection local end",
         .source = "c net.local-address",
@@ -827,13 +833,15 @@ test "net: overlapping reads on one connection are a contract failure" {
     defer runtime.close();
     const port = try listenerPort(&runtime);
     const peer = try Peer.start(port, .{ .sync_then_write = "ab" });
-    // The child parks in its read first; the parent yields once so that is
-    // certain, then its own read finds the reader slot taken.
+    // The child parks in its read first. The parent yields once to make sure
+    // of that order, and then the parent's own read finds that the connection
+    // already has a reader.
     try runtime.run("l net.accept `c set (c 2 net.read) @spawn `reader set 0 clock.sleep " ++
         "(c 2 net.read) @attempt `err at `kind at " ++
         "c [1] net.write reader task.await `ok at first c port.shutdown");
     try runtime.expectDisplay("contract [97 98]");
-    // The peer consumed the sync byte before writing; nothing else reached it.
+    // The peer consumed the sync byte before writing, and no other bytes
+    // reached it.
     try expectPeerBytes(peer.join(), "");
 }
 
@@ -857,8 +865,8 @@ test "net: a peer reset fails reads and address operations" {
         .word = "stream.core.read",
         .message_contains = "reset",
     });
-    // A connection the peer tore down is terminal: its endpoints are no
-    // longer observable as live addresses.
+    // A connection that the peer reset cannot recover, and its address words
+    // no longer return live addresses.
     try runtime.runError("c net.peer-address", .{
         .name = "peer-address after reset",
         .source = "c net.peer-address",
@@ -875,16 +883,18 @@ test "net: accept parks at the live-connection quota and proceeds when a connect
     defer runtime.close();
     const port = try listenerPort(&runtime);
     const first = try Peer.start(port, .read_until_eof);
-    // One connection fills the quota; a child's accept parks behind it. The
-    // child reads and closes inside its own scope, which owns the connection.
+    // One connection fills the quota, so a child's accept parks behind it. The
+    // child reads and closes inside its own task scope, which owns the
+    // connection.
     try runtime.run("l net.accept `c set (l net.accept dup 1 net.read swap port.shutdown) @spawn `waiting set 0 clock.sleep");
     // A second peer completes its handshake into the kernel backlog. The
     // parked accept neither fails with the limit nor proceeds.
     const second = try Peer.start(port, .{ .write_then_read_until_eof = "x" });
     try runtime.run("waiting 0 task.await-for `err at `kind at");
     try runtime.expectDisplay("timeout");
-    // Closing the first connection frees the slot; the child's accept yields
-    // the queued peer and reads what it wrote.
+    // Closing the first connection frees its place in the quota. Then the
+    // child's accept returns the queued peer, and the child reads what the
+    // peer wrote.
     try runtime.run("pop c port.shutdown waiting task.await `ok at first");
     try runtime.expectDisplay("[120]");
     try expectPeerBytes(first.join(), "");
@@ -896,9 +906,9 @@ test "net: cancelling a parked accept or read leaves the listener and connection
     try runtime.open(.{}, .cooperative);
     defer runtime.close();
     const port = try listenerPort(&runtime);
-    // The cancelled accept had the acceptor waiting in poll; the connection
-    // that arrives afterwards must stay in the kernel backlog, unreset, until
-    // the next accept takes it.
+    // The cancelled accept had left the acceptor waiting in poll. The
+    // connection that arrives afterwards must stay in the kernel backlog,
+    // without a reset, until the next accept takes it.
     try runtime.run("(l net.accept) @spawn `waiting set 0 clock.sleep waiting dup task.cancel task.await `err at `kind at");
     try runtime.expectDisplay("cancelled");
     const early = try Peer.start(port, .{ .write_then_read_until_eof = "q" });
@@ -959,8 +969,8 @@ test "net: concurrent connections under the worker pool close with their scopes"
         };
         peer.* = try Peer.start(port, .{ .write_then_read_until_eof = payload });
     }
-    // Each child keeps its connection on its own stack: a shared `set` name
-    // would race across workers and hand one child another's connection.
+    // Each child keeps its connection on its own stack. A shared `set` name
+    // would race across workers and give one child another child's connection.
     const child = "(l net.accept 1 net.read) @spawn";
     try runtime.run(child ++ " " ++ child ++ " " ++ child ++ " `t3 set `t2 set `t1 set " ++
         "t1 task.await `ok at first t2 task.await `ok at first t3 task.await `ok at first cat cat");
@@ -982,7 +992,8 @@ test "net: connection words cold-load through the builtin manifest and are docum
     try support.expectStack("`net (accept read write peer-address) import 1", "1");
 }
 
-/// Run a program that leaves one integer on the stack and return it.
+/// Runs a program that leaves one integer on the stack, and returns the
+/// integer.
 fn runForPort(runtime: *Runtime, program: []const u8) !u16 {
     try runtime.run(program);
     var display = try runtime.session.stackDisplay();
@@ -993,7 +1004,8 @@ fn runForPort(runtime: *Runtime, program: []const u8) !u16 {
 test "net: @give moves listener ownership, so the child's end closes the socket" {
     const capture = listen_ephemeral ++ " dup net.local-address `port at swap ";
     {
-        // Given away: the child owns the listener, so it dies with the child.
+        // `@give` transfers the listener, so the child owns it and the listener
+        // closes when the child ends.
         var runtime: Runtime = .{};
         try runtime.open(.{}, .cooperative);
         defer runtime.close();
@@ -1002,7 +1014,8 @@ test "net: @give moves listener ownership, so the child's end closes the socket"
         try std.testing.expectEqual(Probe.refused, try probe(port));
     }
     {
-        // Merely passed: the caller still owns it, so it outlives the child.
+        // A listener that is only passed as a value is still owned by the
+        // caller, so it outlives the child.
         var runtime: Runtime = .{};
         try runtime.open(.{}, .cooperative);
         defer runtime.close();
@@ -1081,8 +1094,9 @@ test "net: a process port is givable too, and dies with the unit it was given to
         .{fixture_path},
     );
     defer allocator.free(program);
-    // Scope exit joins the child-owned process. Retaining its identity does
-    // not permit the caller to admit a new operation after closure.
+    // When the child's task scope exits, it joins the process that the child
+    // owns. The caller still holds the process value, but that does not allow
+    // the caller to start a new operation after the process is closed.
     try runtime.run(program);
     var display = try runtime.session.stackDisplay();
     defer display.deinit();
@@ -1105,8 +1119,8 @@ test "net: a @give child starts on exactly the given ports, in list order" {
 }
 
 test "net: @give bounds its port list before doing any per-port work" {
-    // The cap is checked ahead of the element scan, so the whole transaction
-    // stays inside one scheduler step whatever the caller passes.
+    // The limit is checked before the elements are scanned, so the whole
+    // operation stays inside one scheduler step whatever the caller passes.
     const over = "[1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17] (pop) @give";
     try support.expectStack(
         "(" ++ over ++ ") @attempt `err at `kind at",
@@ -1168,8 +1182,9 @@ test "net: giving a completed accept transfers provisional result ownership" {
         try runtime.expectDisplay("port io");
         const observed = peer.join();
         joined = true;
-        // Explicit graceful completion is needed to promise delivery; scope
-        // closure here proves cleanup and may discard the accepted byte.
+        // Only an explicit graceful completion guarantees delivery. Here the
+        // task scope's exit proves that cleanup happens, and it may discard the
+        // accepted byte.
         if (observed.failure) |failure| return failure;
         try std.testing.expect(observed.eof);
     }

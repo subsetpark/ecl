@@ -1,7 +1,8 @@
 ### module test.default
-(: "The bundled runner is ordinary ECL policy over the closed `tests` / `@test` substrate. Projects
-    may replace it with any public qualified runner word. The host supplies only catalog discovery,
-    protected invocation, and root dispatch.")
+(: "The bundled test runner, written in ordinary ECL on top of the `tests` and `@test` words, which
+    exist only in a test session. A project may replace it with any public qualified runner word.
+    The host supplies only the discovery of the test catalog, protected invocation, and dispatch
+    from the root.")
 (
  ### defp report
  (descriptor -- failed :

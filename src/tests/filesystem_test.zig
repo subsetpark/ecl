@@ -1,11 +1,11 @@
-//! Public behavior of the pure `path` module and the `fs`
-//! module.
+//! Public behavior of the pure `path` module and the `fs` module.
 //!
-//! Every filesystem case runs against a fresh temporary directory declared as a
-//! Session root through `Host.filesystem`; effects are observed through
-//! the public runtime and the real directory, never through implementation
-//! state. Sessions run only source text, so the traceless session heap is the
-//! right allocator (see `test_heap.zig`).
+//! Every filesystem case runs against a new temporary directory, which the
+//! case declares as a filesystem root of the Session through
+//! `Host.filesystem`. The cases check effects through the public runtime and
+//! the real directory, never through implementation state. Sessions run only
+//! source text, so the traceless session heap is the right allocator
+//! (`test_heap.zig` explains why).
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
 const filesystem_module = @import("../session.zig").Filesystem;
@@ -18,12 +18,13 @@ const io = std.testing.io;
 
 const Config = filesystem_module.Configuration;
 
-/// A temporary directory plus the absolute path that designates it as a root.
+/// A temporary directory, plus the absolute path that declares it as a
+/// filesystem root.
 const Scratch = struct {
     directory: std.testing.TmpDir,
     path: [:0]u8,
-    /// Backing storage for `filesystem`, so the returned configuration borrows this
-    /// value rather than a temporary.
+    /// Backing storage for `filesystem`, so that the returned configuration
+    /// refers to this value rather than to a temporary.
     root_storage: [1]filesystem_module.Root,
 
     fn init() !Scratch {
@@ -69,8 +70,8 @@ const Scratch = struct {
         return count;
     }
 
-    /// Every private staging entry is prefixed `.ecl-fs-`; none may survive
-    /// an operation, whichever way it ended.
+    /// Every private staging entry has the prefix `.ecl-fs-`. No such entry may
+    /// remain after an operation, whether the operation succeeded or failed.
     fn expectNoStaging(self: *Scratch, name: []const u8) !void {
         var directory = try self.directory.dir.openDir(io, name, .{ .iterate = true });
         defer directory.close(io);
@@ -249,8 +250,8 @@ test "path: valid-relative? agrees with fs path acceptance" {
     var scratch = try Scratch.init();
     defer scratch.deinit();
     const options = scratch.filesystem();
-    // A parent must exist for `exists?` to report a definite absence; a
-    // missing intermediate is a traversal failure, not `0`.
+    // `exists?` returns `0` only when the parent exists. A missing
+    // intermediate directory is a traversal failure, not `0`.
     try scratch.directory.dir.createDir(io, "a", .default_dir);
     const accepted = [_][]const u8{ ".", "a", "a/b", "a\\\\b", "héllo" };
     const rejected = [_][]const u8{ "", "/a", "a/", "a//b", "./a", "a/../b", "..", "a/." };
@@ -296,7 +297,8 @@ test "fs: unknown roots and malformed operands fail before filesystem work" {
     try expectFailure(all, "`root \"n\" [300] fs.create-bytes", .{ .name = "invalid byte member", .source = "`root \"n\" [300] fs.create-bytes", .kind = "type", .word = "fs.create-bytes" });
     try scratch.expectAbsent("n");
 
-    // Root names select directories; copies may cross named roots.
+    // Root names select directories, and a copy may go from one named root to
+    // another.
     const two_roots: Config = .{ .roots = &.{
         .{ .name = "root", .absolute_path = scratch.path },
         .{ .name = "sink", .absolute_path = scratch.path },
@@ -341,7 +343,8 @@ test "fs: options validation is a distinct Session construction failure" {
             .filesystem = options,
         }), .default, .evaluate));
     }
-    // The copied options outlives the borrowed inputs it was built from.
+    // The copied options value outlives the inputs it was built from, which it
+    // did not own.
     var heap: test_heap.SessionHeap = .init;
     defer test_heap.retire(&heap);
     var output_buffer: [64]u8 = undefined;
@@ -420,7 +423,8 @@ test "fs: text and byte reads round trip exactly across chunk boundaries" {
     try expectFsFailure(options, "`root \"dir\" fs.read-bytes", "io", "fs.read-bytes", "is-directory");
     try expectFsFailure(options, "`root \"text/child\" fs.read-text", "io", "fs.read-text", "not-directory");
 
-    // The transfer limit is enforced from the observed size.
+    // The transfer limit is enforced against the file's size as the read
+    // finds it.
     const limited: Config = .{
         .roots = &.{.{ .name = "root", .absolute_path = scratch.path }},
         .limits = .{ .max_transfer_bytes = 8 },
@@ -440,16 +444,18 @@ test "filesystem: open-reader is a scope-owned readable endpoint" {
     try scratch.write("empty", "");
     try scratch.directory.dir.createDir(io, "dir", .default_dir);
 
-    // Line reads, chunk reads, and the whole rest of the stream, through one
-    // value; after EOF every read is empty.
+    // Line reads, chunk reads, and reads of the whole rest of the stream, all
+    // through one value. After EOF, every read returns an empty list.
     try expectStack(options, "`root \"text\" fs.open-reader dup stream.read-line chars swap dup 2 stream.read swap dup io.read-line swap dup stream.read-all swap dup stream.read-all swap stream.read-line", "\"héllo\\n\" [119 111] \"rld\\n\" () () []");
-    // The rest of the stream is the last line; the empty file is EOF at once.
+    // A last line without a newline is returned whole, and a read of an empty
+    // file returns EOF at once.
     try expectStack(options, "`root \"tail\" fs.open-reader dup stream.read-line swap stream.read-line `root \"empty\" fs.open-reader stream.read-line", "[97 10] [98] []");
     try expectStack(options, "`root \"text\" fs.open-reader io.lines `root \"text\" fs.open-reader io.read", "(\"héllo\" \"world\") \"héllo\\nworld\\n\"");
     // Two readers over one file are independent.
     try expectStack(options, "`root \"text\" fs.open-reader `root \"text\" fs.open-reader stream.read-line swap stream.read-line match?", "1");
-    // port.close closes the file and is idempotent; a read afterwards is 'io,
-    // as is a read through a value whose opening scope has ended.
+    // port.close closes the file, and a second close has no effect. A read
+    // after the close fails with kind 'io. A read through a value whose
+    // opening task scope has ended also fails with kind 'io.
     try expectStack(options, "`root \"text\" fs.open-reader dup port.close dup port.close (1 stream.read) cons @attempt `err at `kind at", "io");
     try expectStack(options, "(`root \"text\" fs.open-reader) @spawn task.await `ok at first (1 stream.read) cons @attempt `err at `kind at", "io");
     try expectFsFailure(options, "`root \"absent\" fs.open-reader", "io", "fs.open-reader", "not-found");
@@ -624,8 +630,8 @@ test "fs: stat lstat exists and list describe entries exactly" {
     try expectFsFailure(options, "`root \"absent\" fs.lstat", "io", "fs.lstat", "not-found");
     try expectStack(options, "`root \"file\" fs.exists? `root \"dangling\" fs.exists? `root \"absent\" fs.exists? `root \".\" fs.exists?", "1 1 0 1");
     try expectFsFailure(options, "`root \"file/x\" fs.exists?", "io", "fs.exists?", "not-directory");
-    // Listing is sorted by Unicode scalar order, classifies without
-    // following, and excludes dot entries.
+    // A listing is sorted in Unicode scalar order, classifies each entry
+    // without following symlinks, and excludes dot entries.
     try expectStack(
         options,
         "`root \"dir\" fs.list",
@@ -695,7 +701,8 @@ test "fs: create is exclusive and replace is strict" {
     try std.testing.expectEqualStrings("\x07", through_link);
 
     // Replacement keeps the target's permissions through the exchange, so an
-    // executable stays executable; a created file gets the host default.
+    // executable stays executable. A created file gets the host's default
+    // permissions.
     const script = try scratch.directory.dir.createFile(io, "script", .{ .permissions = .executable_file });
     script.close(io);
     const before = try scratch.directory.dir.statFile(io, "script", .{ .follow_symlinks = false });
@@ -728,7 +735,7 @@ test "fs: mkdir copy rename and removal act on final entries without following" 
     try expectFsFailure(options, "`root \"absent\" `root \"made/again\" fs.copy", "io", "fs.copy", "not-found");
     try expectFsFailure(options, "`root \"file\" `root \".\" fs.copy", "domain", "fs.copy", "invalid-path");
     try scratch.expectAbsent("made/again");
-    // A copy carries the source permissions, as `cp` does.
+    // A copy keeps the source's permissions, as `cp` does.
     const script = try scratch.directory.dir.createFile(io, "script", .{ .permissions = .executable_file });
     script.close(io);
     try expectStack(options, "`root \"script\" `root \"script-copy\" fs.copy `root \"script-copy\" fs.exists?", "1");
@@ -805,8 +812,8 @@ test "fs: symlink resolution is confined to the root" {
     try expectFsFailure(options, "`root \"loop\" fs.read-text", "io", "fs.read-text", "symlink-loop");
     try expectFsFailure(options, "`root \"ping\" fs.stat", "io", "fs.stat", "symlink-loop");
     try expectFsFailure(options, "`root \"to-file/x\" fs.exists?", "io", "fs.exists?", "not-directory");
-    // A link is a collision for create and mkdir, rejected by replace, and
-    // removed as itself.
+    // A symlink counts as an existing entry for create and mkdir, replace
+    // rejects it, and remove deletes the link itself rather than its target.
     try expectFsFailure(options, "`root \"escape\" \"x\" fs.create-text", "io", "fs.create-text", "already-exists");
     try expectFsFailure(options, "`root \"escape\" fs.mkdir", "io", "fs.mkdir", "already-exists");
     try expectFsFailure(options, "`root \"to-file\" \"x\" fs.replace-text", "io", "fs.replace-text", "not-regular");
@@ -822,8 +829,9 @@ test "fs: symlink resolution is confined to the root" {
         .limits = .{ .max_resolved_path_bytes = 12 },
     };
     try expectFsFailure(expansion_limited, "`root \"inside/file\" fs.read-text", "overflow", "fs.read-text", "limit");
-    // The initial path pays into the same budget as spliced link targets, so
-    // a long link-free path is refused before any handle is opened.
+    // The initial path counts against the same limit as the link targets that
+    // resolution splices in. Therefore a long path with no links is refused
+    // before any handle is opened.
     try expectFsFailure(expansion_limited, "`root \"a/b/file-with-a-long-name\" fs.exists?", "overflow", "fs.exists?", "limit");
     try expectStack(expansion_limited, "`root \"a/b/file\" fs.exists?", "1");
 }
@@ -838,10 +846,10 @@ test "fs: the live-operation quota is released after each operation" {
         .roots = &.{.{ .name = "root", .absolute_path = scratch.path }},
         .limits = .{ .max_live_operations = 1 },
     };
-    // Sequential operations each take and release the single slot.
+    // Sequential operations each take and release the single permit.
     try expectStack(options, "`root \"file\" fs.read-text `root \"file\" fs.read-text `root \"file\" fs.exists?", "\"x\" \"x\" 1");
-    // Concurrent tasks contend for one slot. A contender waits for it rather
-    // than failing, so every outcome is success and the slot is free again
+    // Concurrent tasks contend for one permit. A contender waits for it rather
+    // than failing, so every outcome is success and the permit is free again
     // afterwards.
     const big = try allocator.alloc(u8, 512 * 1024);
     defer allocator.free(big);
@@ -952,12 +960,12 @@ test "fs: streaming publication enforces total limits and rollback" {
     try scratch.expectNoStaging(".");
 }
 
-test "fs: open writers and lock waiters hold no live-operation slot" {
+test "fs: open writers and lock waiters hold no admission permit" {
     for ([_]session.Config{ .cooperative, .{ .worker_pool = 1 }, .{ .worker_pool = 4 } }) |config| {
         var scratch = try Scratch.init();
         defer scratch.deinit();
         const options: Config = .{ .roots = scratch.root_storage[0..], .limits = .{ .max_live_operations = 1 } };
-        // Two writers stay open across path operations under a one-slot limit.
+        // Two writers stay open across path operations under a one-permit limit.
         try runCase(options, config, "`root \"first\" fs.open-writer `first set `root \"second\" fs.open-writer `second set " ++
             "`root \"other\" \"x\" fs.publish-text first [65] fs.write-chunk second [66] fs.write-chunk " ++
             "first fs.commit-file second fs.commit-file " ++
@@ -966,8 +974,9 @@ test "fs: open writers and lock waiters hold no live-operation slot" {
     var scratch = try Scratch.init();
     defer scratch.deinit();
     const options: Config = .{ .roots = scratch.root_storage[0..], .limits = .{ .max_live_operations = 1 } };
-    // The waiter parks on contention before the holder's next path operation;
-    // if it kept its slot, that operation could never be admitted.
+    // The waiter parks on the held lock before the holder's next path
+    // operation. If the waiter kept its permit, that operation could never be
+    // admitted.
     try runCase(options, .{ .worker_pool = 2 },
         \\`root "mutex" fs.lock `holder set
         \\(`root "mutex" fs.lock port.close) @spawn `waiter set

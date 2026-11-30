@@ -1,4 +1,5 @@
-//! Poll-aware ordering and output for interned reflection names.
+//! Sorting and output of the interned names that reflection words return,
+//! done in bounded steps.
 const std = @import("std");
 const heap = @import("heap.zig");
 const env = @import("env.zig");
@@ -12,23 +13,24 @@ const value = @import("value.zig");
 pub const Action = union(enum) {
     bytes: []const u8,
     name: u32,
-    /// A word whose spelling may be qualified by the registration it was
-    /// reached through. Rendering writes the two atoms with a separator rather
-    /// than interning a third, because this sink is already a byte stream.
+    /// A word whose spelling may be qualified by the registration through
+    /// which it was reached. Rendering writes the two interned names with a
+    /// separator rather than interning a third name, because this output is
+    /// already a byte stream.
     trace_word: intern.TraceWord,
     value: value.Value,
     /// A documentation string written as prose: quoted, with only the quote
-    /// and backslash escaped, so its line breaks reach the reader intact.
+    /// and the backslash escaped, so its line breaks reach the reader intact.
     /// Canonical rendering would spell them `\n`.
     document: value.Value,
 };
 
 pub const VisibleNameRoot = union(enum) {
-    /// The session's top-level names in one captured view, which the cursor
-    /// owns.
+    /// The session's top-level names in one captured view, which the
+    /// cursor owns.
     session: modules.View,
-    /// The names of a module's current registration, in a view the cursor
-    /// owns.
+    /// The names of a module's current registration, in a view that the
+    /// cursor owns.
     image: struct {
         entries: env.NameMap.RawEntryCursor,
         view: modules.View,
@@ -38,8 +40,8 @@ pub const VisibleNameRoot = union(enum) {
 };
 
 pub const VisibleNameProgress = poll.StreamProgress(u32);
-/// The one public-name traversal shared by reflection and Session completion:
-/// a root's own public names, then core's.
+/// The traversal of public names that reflection and Session completion
+/// share. It returns a root's own public names, and then core's.
 pub const VisibleNameCursor = struct {
     environment: *env.Env,
     root: VisibleNameRoot,
@@ -127,15 +129,15 @@ pub const VisibleNameCursor = struct {
 };
 
 pub const PlanProgress = poll.Progress(void);
-/// Characters of documentation written per plan step.
+/// The number of characters of documentation written per plan step.
 const document_slice: usize = 256;
 pub const PlanCursor = struct {
     allocator: std.mem.Allocator,
     actions: []const Action,
     action_index: usize = 0,
     byte_index: usize = 0,
-    /// Which segment of a qualified spelling is being written: prefix, the
-    /// separator, then the local name.
+    /// The segment of a qualified spelling that is being written: first the
+    /// prefix, then the separator, and then the local name.
     word_part: enum { prefix, separator, local } = .prefix,
     renderer: ?printer.RenderCursor = null,
 
@@ -151,8 +153,8 @@ pub const PlanCursor = struct {
         writer: *std.Io.Writer,
         work: *poll.WorkBudget,
     ) (error{OutOfMemory} || std.Io.Writer.Error)!PlanProgress {
-        // A step handed to the renderer is charged by the renderer; spending a
-        // unit here first would starve it at a one-unit grain.
+        // The renderer charges a step that is passed to it. Spending a unit here
+        // first would leave the renderer no budget when the budget is one unit.
         while (true) {
             if (self.renderer) |*renderer| switch (try renderer.advance(writer, work)) {
                 .pending => return .pending,
@@ -186,9 +188,9 @@ pub const PlanCursor = struct {
         self.byte_index = 0;
         return true;
     }
-    /// Write a documentation string in bounded slices, `byte_index` counting
-    /// characters. The opening quote goes out with the first slice and the
-    /// closing quote with the last.
+    /// Writes a documentation string in bounded slices, with `byte_index`
+    /// counting characters. The opening quote is written with the first slice,
+    /// and the closing quote with the last.
     fn writeDocument(self: *PlanCursor, writer: *std.Io.Writer, item: value.Value) std.Io.Writer.Error!void {
         const count: usize = @intCast(item.list.length());
         if (self.byte_index == 0) try writer.writeByte('"');
@@ -219,8 +221,9 @@ pub const PlanCursor = struct {
     fn writeBytes(self: *PlanCursor, writer: *std.Io.Writer, bytes: []const u8) std.Io.Writer.Error!void {
         if (try self.writeSegment(writer, bytes)) self.action_index += 1;
     }
-    /// A qualified spelling retains three distinct segments: the
-    /// registration's name, the separator, and the definition's own name.
+    /// Writes a trace word. A qualified spelling is written as three
+    /// separate segments: the registration's name, the separator, and the
+    /// definition's own name.
     fn writeTraceWord(
         self: *PlanCursor,
         writer: *std.Io.Writer,
@@ -300,9 +303,10 @@ pub const OwnedPlanCursor = struct {
     }
 };
 
-/// Non-relocating action accumulation followed by one exact materialization
-/// and the shared resumable renderer. Callers never count actions or couple a
-/// fixed buffer to another component's capacity.
+/// A list of output actions. Actions are appended to storage that never
+/// moves, then copied once into an allocation of exactly the right size, and
+/// then rendered by the shared resumable renderer. Callers never count
+/// actions, and never size a fixed buffer by another component's capacity.
 pub const ActionPlan = struct {
     pub const owned_disposal: heap.OwnedDisposal = .retire;
 
@@ -348,7 +352,7 @@ pub const ActionPlan = struct {
         return self.pending.count;
     }
 
-    pub fn seal(self: *ActionPlan) void {
+    pub fn finish(self: *ActionPlan) void {
         std.debug.assert(self.state == .building);
         self.state = .sealed;
     }
@@ -447,8 +451,9 @@ const NameSortCursor = struct {
     }
 };
 
-/// Owned sorted/unique names. `storage` retains the original exact allocation
-/// while `items` exposes only the compacted prefix.
+/// Sorted, deduplicated names, owned by this value. `storage` keeps the
+/// original allocation of exactly the collected size, and `items` returns
+/// only the compacted prefix of unique names.
 pub const SortedUniqueNames = struct {
     pub const owned_disposal: heap.OwnedDisposal = .deinit;
 
@@ -466,8 +471,9 @@ pub const SortedUniqueNames = struct {
 
 pub const SortedUniqueNameProgress = poll.Progress(SortedUniqueNames);
 
-/// Common post-collection traversal for reflection names: exact
-/// materialization, lexical sort, and in-place deduplication.
+/// The shared processing that reflection applies to names after it
+/// collects them: copying them into an allocation of exactly the right
+/// size, sorting them lexically, and removing duplicates in place.
 pub const SortedUniqueNameCursor = struct {
     allocator: std.mem.Allocator,
     iterator: poll.ChunkList(u32).Iterator,

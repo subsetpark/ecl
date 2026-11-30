@@ -1,11 +1,23 @@
-//! Lossless source parsing and width-aware document rendering for `ecl fmt`.
+//! The source formatter behind `ecl fmt`. It parses source without losing any
+//! text, including comments and spacing, and renders the result as a document
+//! that fits a maximum line width.
 //!
-//! Formatting is a cursor: every pass that grows with the source — scanning,
-//! parsing, indexing each sequence, laying out documentation, and rendering —
-//! keeps its next position in owned state and charges one unit of the
-//! caller's budget per codepoint, part, or document node. Storage that grows
-//! with the source is sized before it is filled, so no step relocates
-//! partially built output.
+//! The formatter is a cursor. Each pass whose work grows with the source
+//! (scanning, parsing, indexing each sequence, laying out documentation, and
+//! rendering) keeps its next position in state that the cursor owns. Each pass
+//! charges the caller's work budget one unit per codepoint, per part, or per
+//! document node. Storage whose size grows with the source is allocated at its
+//! full size before it is filled, so no step moves partially built output.
+//!
+//! The formatter keeps its own syntax tree because the reader discards
+//! comments, spacing, and delimiter choice, and the formatter must preserve
+//! them. The tree is lowered to a Wadler/Oppen-style document, which the
+//! renderer lays out iteratively. The parse runs twice: the first pass
+//! measures each sequence and the second fills it at its exact size. Before
+//! layout, each sequence gets an index of its neighbouring parts, so no layout
+//! decision rescans a run of trivia. `format` also reads the source with the
+//! ordinary reader and discards that result without running it, so the
+//! formatter rejects every source that the reader rejects.
 const std = @import("std");
 const heap = @import("heap.zig");
 const lexer = @import("lexer.zig");
@@ -23,19 +35,22 @@ const none: usize = std.math.maxInt(usize);
 const Trivia = struct {
     kind: enum { space, comment },
     bytes: []const u8,
-    /// Line breaks in a space run, counted while it was scanned.
+    /// The number of line breaks in a run of spaces, counted while the run was
+    /// scanned.
     breaks: usize = 0,
 };
 const Part = union(enum) {
     trivia: Trivia,
     form: *Form,
 };
-/// The neighbours each part's layout consults, indexed once per sequence so
-/// no part's decision rescans a run of trivia.
+/// The neighbouring parts that each part's layout reads. The formatter builds
+/// this index once per sequence, so that no part's layout decision has to scan
+/// a run of trivia again.
 const Neighbours = struct {
     previous: []usize,
     next: []usize,
-    /// For an ordinary comment, the definition or registration it documents.
+    /// For each ordinary comment, the index of the definition or registration
+    /// that the comment documents.
     attached: []usize,
 };
 const Sequence = struct {
@@ -43,7 +58,8 @@ const Sequence = struct {
     definitions: bool = true,
     neighbours: Neighbours = .{ .previous = &.{}, .next = &.{}, .attached = &.{} },
 };
-/// Facts about a delimited form's direct contents, gathered as they are read.
+/// Facts about a delimited form's direct contents, gathered while the contents
+/// are read.
 const Marks = struct {
     forms: usize = 0,
     colon: ?usize = null,
@@ -60,21 +76,22 @@ const Delimited = struct {
 };
 const Atom = struct {
     bytes: []const u8,
-    /// Reads as a valid bare symbol.
+    /// Whether the atom reads as a valid bare symbol.
     word: bool = false,
-    /// Spells a quoted symbol, `` `name ``.
+    /// Whether the atom is a quoted symbol, `` `name ``.
     quoted_symbol: bool = false,
-    /// Reads as an integer or float literal.
+    /// Whether the atom reads as an integer or float literal.
     number: bool = false,
 };
 const FormKind = union(enum) { atom: Atom, string: []const u8, delimited: Delimited };
 const Form = struct {
     kind: FormKind,
-    /// A delimited form's layout and its contents' document, computed once,
-    /// children before parents.
+    /// A delimited form's layout and the document for its contents. Each is
+    /// computed once, and children are computed before their parents.
     layout: ?*const Doc = null,
     nested: ?NestedDoc = null,
-    /// The documented-definition layout, when this form annotates the next.
+    /// The layout of a documented definition, set when this form is an
+    /// annotation of the form after it.
     annotated: ?*const Doc = null,
 };
 
@@ -85,7 +102,8 @@ fn decodeAt(source: []const u8, index: usize) Error!struct { codepoint: u21, len
     return .{ .codepoint = codepoint, .len = length };
 }
 
-/// Lexical events in source order, one codepoint or delimiter per unit.
+/// The scanner that produces lexical events in source order. Each step
+/// consumes one codepoint or one delimiter.
 const Scanner = struct {
     source: []const u8,
     index: usize = 0,
@@ -165,7 +183,7 @@ const Scanner = struct {
                     }
                     const next = try decodeAt(source, self.index);
                     if (lexer.isWhitespace(next.codepoint)) {
-                        // `\r\n` is one break.
+                        // `\r\n` counts as one line break.
                         if (isLineBreak(next.codepoint) and !(next.codepoint == '\n' and token.after_return))
                             token.breaks += 1;
                         token.after_return = next.codepoint == '\r';
@@ -203,7 +221,8 @@ const Scanner = struct {
                 return null;
             },
             .atom => {
-                // A `'...'` segment keeps its delimiters and whitespace.
+                // A `'...'` segment keeps its delimiters and any whitespace
+                // inside them.
                 if (token.quoted) {
                     if (self.index == source.len) return try finishAtom(source, token.start, self.index);
                     if (source[self.index] == '\'') token.quoted = false;
@@ -231,8 +250,9 @@ const Scanner = struct {
     }
 };
 
-/// The first parse pass: how many parts each sequence holds, in the order the
-/// sequences open, so the second pass allocates each exactly once.
+/// The first parse pass. It counts the parts of each sequence, in the order in
+/// which the sequences open, so that the second pass can allocate each
+/// sequence exactly once.
 const Measure = struct {
     scanner: Scanner,
     counts: poll.ChunkList(usize),
@@ -243,7 +263,7 @@ const Measure = struct {
 
     fn init(arena: std.mem.Allocator, source: []const u8) error{OutOfMemory}!Measure {
         var self: Measure = .{ .scanner = .{ .source = source }, .counts = .init(arena) };
-        // The stack is bounded by the nesting limit.
+        // The nesting limit bounds the size of this stack.
         try self.stack.append(arena, .{ .count = try self.counts.appendPtr(0), .expected = 0 });
         return self;
     }
@@ -280,7 +300,8 @@ const Measure = struct {
     }
 };
 
-/// What an atom reads as, decided one codepoint per unit.
+/// The classification of an atom: what the atom reads as. Each step examines
+/// one codepoint.
 const AtomFacts = struct {
     form: *Form,
     stage: union(enum) {
@@ -334,7 +355,8 @@ const AtomFacts = struct {
     }
 };
 
-/// The second parse pass: the same events, filling exactly sized sequences.
+/// The second parse pass. It scans the same events again and fills the
+/// sequences, which were allocated at their exact sizes.
 const Build = struct {
     scanner: Scanner,
     counts: poll.ChunkList(usize).Iterator,
@@ -366,7 +388,7 @@ const Build = struct {
         context.len += 1;
     }
 
-    /// Records a finished form in its parent's marks.
+    /// Records a finished form in the marks of its parent.
     fn mark(self: *Build, form: *Form) void {
         const parent = self.stack.items[self.stack.items.len - 1].form orelse return;
         const marks = &parent.kind.delimited.marks;
@@ -374,13 +396,13 @@ const Build = struct {
         marks.forms += 1;
         marks.last = form;
         const bytes = wordBytes(form) orelse return;
-        const slot = if (std.mem.eql(u8, bytes, ":"))
+        const marked = if (std.mem.eql(u8, bytes, ":"))
             &marks.colon
         else if (std.mem.eql(u8, bytes, "--"))
             &marks.separator
         else
             return;
-        if (slot.* != null) marks.repeated = true else slot.* = ordinal;
+        if (marked.* != null) marks.repeated = true else marked.* = ordinal;
     }
 
     /// Whether the pass is complete.
@@ -454,7 +476,7 @@ const Mode = enum { flat, broken };
 const FitScope = enum { group, local, first_line };
 const Fill = struct {
     words: []const []const u8,
-    /// Each word's display width, counted while it was escaped.
+    /// The display width of each word, counted while the word was escaped.
     widths: []const usize,
     final_reserve: usize,
 };
@@ -462,14 +484,15 @@ const Doc = union(enum) {
     empty,
     text: []const u8,
     concat: []const *const Doc,
-    /// One item of a sequence that grows by appending: the item, then the
-    /// rest of the sequence.
+    /// One item of a sequence that grows by appending. It holds the item and
+    /// then the rest of the sequence.
     link: struct { head: *const Doc, next: ?*const Doc },
     softline,
     hardline,
     group: *const Doc,
-    /// A fill decision scoped to one separator and the term after it. Unlike
-    /// a structural group, this does not reserve width for later siblings.
+    /// A group whose break decision covers only one separator and the term
+    /// after it. Unlike a structural group, it does not reserve width for the
+    /// siblings that follow.
     local_group: *const Doc,
     aligned: *const Doc,
     fill_sep: Fill,
@@ -489,8 +512,8 @@ const DocBuilder = struct {
         if (bytes.len == 0) return self.empty();
         return self.node(.{ .text = bytes });
     }
-    /// A fixed handful of items; a sequence that grows with the source is a
-    /// `Chain`.
+    /// Returns a document that concatenates a small, fixed number of items. A
+    /// sequence whose length grows with the source uses `Chain` instead.
     fn concat(self: *DocBuilder, items: []const *const Doc) Error!*const Doc {
         if (items.len == 0) return self.empty();
         if (items.len == 1) return items[0];
@@ -512,7 +535,8 @@ const DocBuilder = struct {
         return self.node(.{ .aligned = item });
     }
 };
-/// A document sequence built one item at a time without relocation.
+/// A document sequence that is built one item at a time, without moving the
+/// items already built.
 const Chain = struct {
     first: ?*Doc = null,
     last: ?*Doc = null,
@@ -561,15 +585,18 @@ const ProbeStack = struct {
         return self.items[self.len];
     }
 };
-/// Renders one frame, fill word, line break, or output codepoint per unit.
+/// The renderer, which turns a document into text. Each unit of work handles
+/// one frame, one fill word, one line break, or one output codepoint.
 const Renderer = struct {
     output: poll.ChunkList(u8),
-    /// Bounded by the document's nesting, not its width: a sequence keeps
-    /// one frame for its rest.
+    /// The frames still to render. The stack's depth is bounded by the
+    /// document's nesting and not by its width, because a sequence keeps only
+    /// one frame for the rest of its items.
     stack: std.ArrayList(Frame) = .empty,
     column: usize = 0,
     pending_indent: usize = 0,
-    /// Output in flight: indentation spaces, then text.
+    /// Output that has started but is not finished: first the indentation
+    /// spaces, and then the text.
     spaces: usize = 0,
     text: []const u8 = "",
     fill: ?struct { fill: Fill, index: usize, frame: Frame, separated: bool } = null,
@@ -662,7 +689,9 @@ const Renderer = struct {
         }
         return false;
     }
-    /// A probe is bounded by `max_probe_steps`; it charges the steps it took.
+    /// Whether `candidate` fits in `available` columns in the given scope. The
+    /// probe takes at most `max_probe_steps` steps, and it charges the steps it
+    /// took to `work`.
     fn fits(
         self: *Renderer,
         work: *poll.WorkBudget,
@@ -672,7 +701,7 @@ const Renderer = struct {
     ) bool {
         var steps: usize = 0;
         defer _ = work.take(steps);
-        // SAFETY: ProbeStack reads only initialized slots below `len`.
+        // SAFETY: ProbeStack reads only the initialized items below `len`.
         var commands: ProbeStack = .{ .items = undefined };
         _ = commands.push(.{ .frame = .{ .doc = candidate, .indent = 0, .mode = .flat } });
         var pending = if (scope == .group) self.stack.items.len else 0;
@@ -757,7 +786,8 @@ const Renderer = struct {
             }
         }
     }
-    /// Queues text behind any indentation a line break left pending.
+    /// Queues `bytes` for output, after any indentation that a line break left
+    /// pending.
     fn writeText(self: *Renderer, bytes: []const u8) void {
         if (bytes.len == 0) return;
         self.spaces = self.pending_indent;
@@ -779,14 +809,15 @@ const NestedDoc = struct {
     trailing_hardlines: usize,
 };
 
-/// Lays out one documented definition's annotation: its effect slots, then
-/// its documentation decoded, normalized, and broken into lines and words.
+/// The cursor that lays out the annotation of one documented definition.
+/// First it lays out the items of the stack effect. Then it decodes the
+/// documentation string, normalizes it, and breaks it into lines and words.
 const AnnotationCursor = struct {
     form: *Form,
     separator: bool,
     colon: usize,
     stage: union(enum) {
-        slots: struct { part: usize = 0, ordinal: usize = 0, header: Chain = .{} },
+        elements: struct { part: usize = 0, ordinal: usize = 0, header: Chain = .{} },
         decode: struct { header: ?*const Doc, decoder: Decoder },
         normalize: struct { header: ?*const Doc, normalizer: doc_text.CodepointNormalizer },
         content: struct { header: ?*const Doc, content: ContentCursor },
@@ -794,8 +825,9 @@ const AnnotationCursor = struct {
 
     const Result = union(enum) { pending, plain, annotated: *const Doc };
 
-    /// The cursor for `parent.parts[index]` when its shape annotates the
-    /// definition or registration after it.
+    /// Returns the cursor for `parent.parts[index]` when that part has the shape
+    /// of an annotation for the definition or registration after it, and null
+    /// otherwise.
     fn init(parent: Sequence, index: usize) ?AnnotationCursor {
         const form = parent.parts[index].form;
         const body_index = nextFormPart(parent, index) orelse return null;
@@ -809,36 +841,37 @@ const AnnotationCursor = struct {
         const marks = delimited.marks;
         if (marks.comment or marks.repeated) return null;
         const colon = marks.colon orelse return null;
-        // `@defm` reads only `(: "text")` as module documentation; any other
-        // list before a registration is the caller's data and stays verbatim.
+        // `@defm` reads only `(: "text")` as module documentation. Any other
+        // list before a registration is the caller's data, so the formatter
+        // leaves it verbatim.
         if (!defines and marks.separator != null) return null;
         if (marks.separator) |separator| if (separator > colon) return null;
         if (marks.separator == null and colon != 0) return null;
         if (marks.forms != colon + 2 or marks.last.?.kind != .string) return null;
-        return .{ .form = form, .separator = marks.separator != null, .colon = colon, .stage = .{ .slots = .{} } };
+        return .{ .form = form, .separator = marks.separator != null, .colon = colon, .stage = .{ .elements = .{} } };
     }
 
     fn step(self: *AnnotationCursor, arena: std.mem.Allocator, docs: *DocBuilder, work: *poll.WorkBudget) Error!Result {
         const delimited = self.form.kind.delimited;
         switch (self.stage) {
-            .slots => |*slots| {
+            .elements => |*elements| {
                 const parts = delimited.contents.parts;
-                if (slots.ordinal <= self.colon) {
-                    const part = parts[slots.part];
-                    slots.part += 1;
+                if (elements.ordinal <= self.colon) {
+                    const part = parts[elements.part];
+                    elements.part += 1;
                     const item = switch (part) {
                         .trivia => return .pending,
                         .form => |item| item,
                     };
-                    const slot = try effectSlot(docs, item) orelse return .plain;
+                    const element = try effectElement(docs, item) orelse return .plain;
                     if (self.separator) {
-                        if (slots.header.len != 0) try slots.header.append(docs, try docs.softline());
-                        try slots.header.append(docs, slot);
+                        if (elements.header.len != 0) try elements.header.append(docs, try docs.softline());
+                        try elements.header.append(docs, element);
                     }
-                    slots.ordinal += 1;
+                    elements.ordinal += 1;
                     return .pending;
                 }
-                const header: ?*const Doc = if (self.separator) try docs.group(try slots.header.doc(docs)) else null;
+                const header: ?*const Doc = if (self.separator) try docs.group(try elements.header.doc(docs)) else null;
                 self.stage = .{ .decode = .{
                     .header = header,
                     .decoder = try .init(arena, delimited.marks.last.?.kind.string),
@@ -880,15 +913,16 @@ const AnnotationCursor = struct {
         return .pending;
     }
 
-    /// Whether this cursor's next step hands the budget to the normalizer,
-    /// which charges its own work.
+    /// Whether this cursor's next step passes the work budget to the
+    /// normalizer, which charges its own work.
     fn delegates(self: *const AnnotationCursor) bool {
         return self.stage == .normalize;
     }
 };
 
-/// Decodes a string token the scanner closed, one codepoint or escape per
-/// step, into storage sized by the token.
+/// The decoder for a string token that the scanner has closed. Each step
+/// decodes one codepoint or one escape into storage whose size is the token's
+/// length.
 const Decoder = struct {
     token: []const u8,
     index: usize = 1,
@@ -940,8 +974,9 @@ const Decoder = struct {
     }
 };
 
-/// Normalized documentation as prose: one fill per paragraph line, verbatim
-/// lines kept as written. One codepoint, line, or word per step.
+/// The cursor that lays out normalized documentation as prose. Each paragraph
+/// line becomes one fill, and verbatim lines are kept as written. Each step
+/// handles one codepoint, one line, or one word.
 const ContentCursor = struct {
     text: []const u32,
     lines: []DocumentLine,
@@ -986,9 +1021,9 @@ const ContentCursor = struct {
                 lines.start = lines.index;
                 lines.in_breaks = false;
             },
-            // Normalized prose is one line per paragraph or bullet, so a
-            // paragraph of several lines without bullets, or any indented
-            // line, is verbatim.
+            // Normalized prose has one line per paragraph or bullet. Therefore
+            // a paragraph of several lines without bullets is verbatim, and so
+            // is any indented line.
             .scan => |*scan| {
                 if (scan.first == self.line_count) {
                     self.phase = .{ .build = .{} };
@@ -1001,7 +1036,8 @@ const ContentCursor = struct {
                     scan.index += 1;
                     return null;
                 }
-                // Built in locals: the new phase overwrites `scan`.
+                // These values are copied into locals because the new phase
+                // overwrites `scan`.
                 const first = scan.first;
                 const last = scan.index;
                 const verbatim = !scan.bulleted and (scan.indented or last > first);
@@ -1020,8 +1056,9 @@ const ContentCursor = struct {
                 if (!build.started) {
                     build.started = true;
                     // A verbatim first paragraph keeps its indentation only
-                    // if the first line has a column of its own; beside the
-                    // quote the next pass would fold it.
+                    // if its first line starts on a line of its own. If the
+                    // line started beside the opening quote, the next
+                    // formatting pass would fold it.
                     if (self.line_count > 0 and self.lines[0].verbatim)
                         try self.output.append(docs, try docs.hardline());
                     return null;
@@ -1035,7 +1072,7 @@ const ContentCursor = struct {
                 try self.output.append(docs, line_doc);
                 build.line += 1;
                 if (last) return null;
-                // A verbatim line cannot be flattened into `\n` escapes.
+                // A verbatim line must not be flattened into `\n` escapes.
                 if (line.verbatim or self.lines[build.line].verbatim) {
                     try self.output.appendHardlines(docs, line.breaks);
                 } else {
@@ -1047,8 +1084,9 @@ const ContentCursor = struct {
     }
 };
 
-/// One documentation line escaped as source: a verbatim line whole, a prose
-/// line as fill words. One codepoint per step, into storage sized by the line.
+/// The cursor that escapes one documentation line as source. A verbatim line
+/// is escaped as a whole, and a prose line is split into fill words. Each step
+/// handles one codepoint, and the output storage is sized from the line.
 const WordCursor = struct {
     text: []const u32,
     verbatim: bool,
@@ -1060,13 +1098,15 @@ const WordCursor = struct {
     len: usize = 0,
     word_start: ?usize = null,
     width: usize = 0,
-    /// The word holds a line break, so it never shares a line.
+    /// Whether the word contains a line break. Such a word never shares a
+    /// line.
     breaks: bool = false,
     words: [][]const u8,
     widths: []usize,
     word_count: usize = 0,
 
-    /// The most bytes one escaped codepoint takes, `\u{9f}`.
+    /// The maximum number of bytes that one escaped codepoint takes, as in
+    /// `\u{9f}`.
     const max_escape = 6;
 
     fn init(arena: std.mem.Allocator, text: []const u32, line: ContentCursor.DocumentLine, reserve: usize) Error!WordCursor {
@@ -1112,7 +1152,8 @@ const WordCursor = struct {
         }
         const emitted = try escapeInto(self.bytes[self.len..], codepoint);
         self.len += emitted;
-        // An escape is several source columns; a plain codepoint is one.
+        // An escape takes several source columns, and a plain codepoint takes
+        // one.
         self.width += if (isEscaped(codepoint)) emitted else 1;
         self.breaks = self.breaks or isLineBreak(@intCast(@min(codepoint, 0x10ffff)));
         return null;
@@ -1156,8 +1197,9 @@ fn copyInto(output: []u8, bytes: []const u8) usize {
     return bytes.len;
 }
 
-/// Lays out one sequence: its neighbour index, its locals, its annotations,
-/// then one part per step.
+/// The cursor that lays out one sequence. It first builds the sequence's
+/// neighbour index, then lays out its locals declaration and its annotations,
+/// and finally lays out the parts, one part per step.
 const SequenceCursor = struct {
     sequence: *Sequence,
     root: bool,
@@ -1167,7 +1209,8 @@ const SequenceCursor = struct {
     locals_open: ?usize = null,
     locals_names: usize = 0,
     locals: ?LocalsBounds = null,
-    /// The locals' names laid out so far, then the finished layout.
+    /// The locals' names laid out so far. `locals_layout` holds the finished
+    /// layout.
     locals_names_chain: Chain = .{},
     locals_layout: ?*const Doc = null,
     annotation: ?AnnotationCursor = null,
@@ -1226,8 +1269,8 @@ const SequenceCursor = struct {
                 neighbours.next[self.index] = self.last_form;
                 if (parts[self.index] == .form) self.last_form = self.index;
             },
-            // Backward, so each comment's documented target is decided from
-            // the comment after it.
+            // This phase walks backward, so that the target of each comment is
+            // decided from the target of the comment after it.
             .attached => {
                 if (self.index == 0) {
                     self.phase = if (self.root) .annotate else .locals;
@@ -1270,7 +1313,8 @@ const SequenceCursor = struct {
                     },
                 }
             },
-            // One name per step, so a long locals list stays within budget.
+            // This phase lays out one name per step, so that a long locals list
+            // stays within the work budget.
             .locals_doc => {
                 const bounds = self.locals.?;
                 if (self.index >= bounds.close) {
@@ -1569,7 +1613,7 @@ fn moduleHeader(docs: *DocBuilder, name: []const u8) Error!*const Doc {
 fn formatDelimited(docs: *DocBuilder, delimited: Delimited, nested_doc: NestedDoc) Error!*const Doc {
     if (!nested_doc.has_content)
         return docs.concat(&.{ try docs.text(delimited.open), try docs.text(delimited.close) });
-    // SAFETY: only the prefix counted by `count` is read.
+    // SAFETY: code reads only the prefix whose length is `count`.
     var pieces: [5]*const Doc = undefined;
     var count: usize = 0;
     pieces[count] = try docs.text(delimited.open);
@@ -1584,8 +1628,9 @@ fn formatDelimited(docs: *DocBuilder, delimited: Delimited, nested_doc: NestedDo
     count += 1;
     return docs.group(try docs.aligned(try docs.concat(pieces[0..count])));
 }
-/// The registration's body reuses the contents layout computed for it; only
-/// the fixed operands after it are laid out here.
+/// Returns the layout of a module registration. The registration's body reuses
+/// the contents layout that was already computed for it, so this function lays
+/// out only the fixed operands after the body.
 fn formatModuleRegistration(
     docs: *DocBuilder,
     sequence: Sequence,
@@ -1620,13 +1665,14 @@ fn formatModuleRegistration(
     try body.appendHardlines(docs, nested_doc.trailing_hardlines);
     try body.append(docs, try closing.doc(docs));
     const registered_body = try docs.group(try docs.aligned(try body.doc(docs)));
-    // A module's documentation stands on its own line above the operands.
+    // A module's documentation goes on its own line above the operands.
     if (start == registration.body) return registered_body;
     return docs.concat(&.{ try partLayout(docs, sequence, start), try docs.hardline(), registered_body });
 }
-/// An effect slot's layout: a word, or a nested effect, which keeps the
-/// layout of the quotation it is.
-fn effectSlot(docs: *DocBuilder, item: *Form) Error!?*const Doc {
+/// Returns the layout of one item of a stack effect, or null when the item is
+/// not valid in an effect. An item is a word or a nested effect. A nested
+/// effect is a quotation, so it keeps the layout of that quotation.
+fn effectElement(docs: *DocBuilder, item: *Form) Error!?*const Doc {
     if (wordBytes(item)) |bytes| return try docs.text(bytes);
     return switch (item.kind) {
         .delimited => |delimited| if (std.mem.eql(u8, delimited.open, "(")) item.layout.? else null,
@@ -1636,16 +1682,17 @@ fn effectSlot(docs: *DocBuilder, item: *Form) Error!?*const Doc {
 
 // --- The cursor -------------------------------------------------------------
 
-/// Formats source as a resumable cursor. Every pass draws on the budget it is
-/// lent: one unit per source codepoint, sequence part, documentation
-/// codepoint, document node, or output codepoint. It formats any source whose
-/// delimiters balance and whose strings close; `format` additionally rejects
-/// source the reader would not accept.
+/// The cursor that formats source. Every pass charges the work budget that the
+/// caller passes in: one unit per source codepoint, sequence part,
+/// documentation codepoint, document node, or output codepoint. The cursor
+/// formats any source whose delimiters balance and whose strings are closed.
+/// `format` also rejects source that the reader would not accept.
 pub const Cursor = struct {
     pub const owned_disposal: heap.OwnedDisposal = .deinit;
 
     allocator: std.mem.Allocator,
-    /// Owns every intermediate structure; allocated so the cursor can move.
+    /// The arena that owns every intermediate structure. It is heap-allocated
+    /// so that the cursor can be moved.
     arena: *std.heap.ArenaAllocator,
     docs: DocBuilder,
     phase: union(enum) {
@@ -1677,11 +1724,13 @@ pub const Cursor = struct {
         self.* = undefined;
     }
 
-    /// The formatted source, owned by the caller's allocator, once done.
+    /// Advances the formatting. When it completes, returns the formatted
+    /// source, which the caller's allocator owns.
     pub fn advance(self: *Cursor, work: *poll.WorkBudget) Error!poll.Progress([]u8) {
         const arena = self.arena.allocator();
         while (true) {
-            // A nested normalizer charges its own work.
+            // A nested normalizer charges its own work, so the cursor does not
+            // charge a unit for a step that delegates to it.
             const delegated = switch (self.phase) {
                 .prepare => |*prepare| prepare.cursor.delegates(),
                 .root => |*root| root.delegates(),
@@ -1712,7 +1761,8 @@ pub const Cursor = struct {
                     .root => |document| self.phase = .{ .render = try .init(arena, document) },
                 },
                 .render => |*renderer| if (try renderer.step(arena, work)) {
-                    // Read before the new phase overwrites `renderer`.
+                    // These values are read before the new phase overwrites
+                    // `renderer`.
                     const chunks = renderer.output.iterator();
                     const output = try self.allocator.alloc(u8, renderer.output.count);
                     self.phase = .{ .materialize = .{ .chunks = chunks, .output = output, .index = 0 } };
@@ -1727,12 +1777,15 @@ pub const Cursor = struct {
                     materialize.index += 1;
                 },
             }
-            // The normalizer returns early only once the budget is spent.
+            // The normalizer returns early only after the budget is
+            // exhausted.
             if (delegated and work.exhausted()) return .pending;
         }
     }
 
-    /// Prepares containers children first, then the root.
+    /// Starts the layout of `containers[index]`, or of the root sequence when
+    /// every container is done. Containers are laid out children first, and the
+    /// root sequence is laid out last.
     fn prepareFrom(self: *Cursor, root: *Sequence, containers: []*Form, index: usize) Error!void {
         const arena = self.arena.allocator();
         if (index == containers.len) {
@@ -1748,9 +1801,10 @@ pub const Cursor = struct {
     }
 };
 
-/// Parses source without evaluating it, formats its CST, and returns owned
-/// UTF-8. Runs on its caller's thread for host tools; a unit drives `Cursor`
-/// on its own budget instead.
+/// Parses source without evaluating it, formats its concrete syntax tree, and
+/// returns the result as UTF-8 that the caller owns. Host tools call this on
+/// their own thread. A unit instead advances a `Cursor` with its own work
+/// budget.
 pub fn format(allocator: std.mem.Allocator, source: []const u8) Error![]u8 {
     if (!std.unicode.utf8ValidateSlice(source)) return error.InvalidUtf8;
     var validation_host = heap.HostOwner.init(allocator);
@@ -1776,8 +1830,8 @@ fn validateSource(host: *const heap.HostCleanup, source: []const u8) Error!void 
 
 // --- Shape predicates -------------------------------------------------------
 //
-// Each reads a part's neighbours through the sequence's index, so each is
-// constant work.
+// Each predicate reads a part's neighbours through the sequence's neighbour
+// index, so each predicate does a constant amount of work.
 
 fn nextFormPart(sequence: Sequence, after: usize) ?usize {
     const index = sequence.neighbours.next[after];
@@ -1871,11 +1925,12 @@ fn isLiteralValueForm(form_item: *const Form) bool {
         .atom => |atom| (atom.bytes.len > 0 and (atom.bytes[0] == '`' or atom.bytes[0] == '\\')) or atom.number,
     };
 }
-/// `(body) 'name @defm`: the fixed-arity registration shape that earns a
-/// navigation header, mirroring definition navigation. A computed name gets
-/// no header, exactly as a definition does. A phrase using ordinary `cat`
-/// composition is not constructor metadata and therefore earns no registration
-/// header.
+/// Returns the module name of a registration with the fixed shape
+/// `(body) 'name @defm`, or null. Only this shape receives a navigation header,
+/// in the same way as definitions do. A registration with a computed name
+/// receives no header, which is also true of a definition. A phrase that builds
+/// the operands with ordinary `cat` composition is not constructor metadata, so
+/// it receives no registration header either.
 fn moduleRegistrationName(sequence: Sequence, start: usize) ?[]const u8 {
     return (moduleRegistrationInfo(sequence, start) orelse return null).name;
 }
@@ -1884,8 +1939,10 @@ const ModuleRegistration = struct {
     body: usize,
     terminator: usize,
 };
-/// A registration phrase, from a leading annotation when one documents it.
-/// The annotation claims the phrase's header, so the operands after it do not.
+/// Returns the registration phrase that starts at `start`. When an annotation
+/// documents the registration, the phrase starts at the annotation. In that
+/// case the annotation holds the phrase's header, so the operands after the
+/// annotation do not start a phrase.
 fn moduleRegistrationInfo(sequence: Sequence, start: usize) ?ModuleRegistration {
     if (!sequence.definitions) return null;
     if (isAnnotationCandidate(sequence.parts[start].form))
@@ -1907,8 +1964,10 @@ fn moduleRegistrationShape(sequence: Sequence, start: usize) ?ModuleRegistration
     if (!std.mem.eql(u8, terminator.bytes, "@defm")) return null;
     return .{ .name = name.bytes[1..], .body = start, .terminator = terminator_index };
 }
-/// Packable only when no comment sits among its operands; the scan stops at
-/// the first comment, and the operands are a fixed handful of forms.
+/// Whether `formatModuleRegistration` can lay out a registration as one unit,
+/// with its operands packed after the body's closing delimiter. This is
+/// possible only when no comment appears among the operands. The scan stops at
+/// the first comment, and the operands are a small, fixed number of forms.
 fn moduleRegistrationIsPackable(
     sequence: Sequence,
     start: usize,
@@ -1921,7 +1980,8 @@ fn moduleRegistrationIsPackable(
     };
     return true;
 }
-/// Line breaks between two forms with only space between them.
+/// Returns the number of line breaks between two forms that have no form
+/// between them. The count is capped at 2.
 fn formBreakCount(sequence: Sequence, before: usize, after: usize) usize {
     var count: usize = 0;
     for (sequence.parts[before + 1 .. after]) |part| switch (part) {
@@ -1965,8 +2025,9 @@ fn existingDefinitionHeader(sequence: Sequence, index: usize, bytes: []const u8)
         std.mem.startsWith(u8, bytes, "### test ");
     if (!definition_prefix and !test_prefix) return null;
     const next = nextFormPart(sequence, index) orelse return null;
-    // The form before `next` is the last before the comment, so the form
-    // after it is `next`: a header may follow its annotation.
+    // If no definition starts at `next`, the definition may start at the
+    // form before `next`, which is the last form before the comment. This
+    // happens when a header comment follows the definition's annotation.
     const part = if (definitionInfo(sequence, next) != null)
         next
     else if (previousFormPart(sequence, next)) |previous|
@@ -1987,9 +2048,11 @@ fn existingModuleHeader(sequence: Sequence, index: usize, bytes: []const u8) ?He
     const part = nextFormPart(sequence, index) orelse return null;
     return .{ .part = part, .name = moduleRegistrationName(sequence, part) orelse return null, .module = true };
 }
-/// The definition or registration a run of ordinary comments documents: each
-/// comment one line above the next, the last one line above the form.
-/// Decided from the part after `index`, whose own target is already known.
+/// Returns the index of the definition or registration that a run of ordinary
+/// comments documents, or `none`. In such a run, each comment is one line above
+/// the next comment, and the last comment is one line above the form. The
+/// result is computed from the part after `index`, whose target is already
+/// known.
 fn attachedTarget(sequence: Sequence, index: usize) usize {
     const parts = sequence.parts;
     const first = switch (parts[index]) {

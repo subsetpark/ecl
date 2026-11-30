@@ -1,5 +1,6 @@
-//! Backend-independent, compile-time port declarations. Bridges generate their
-//! private selectors from these names; neither authors nor ECL coordinate IDs.
+//! Compile-time declarations of a port's endpoints and operations, which do not
+//! depend on any backend. Each bridge generates its private selectors from the
+//! declared names, so neither an extension author nor ECL code assigns ids.
 const std = @import("std");
 
 pub const max_activities = 4;
@@ -18,8 +19,10 @@ pub const Endpoint = struct {
     owner: Owner = .exchange,
 };
 
-/// Entries are a named struct, not a tuple. Names are the public binding names.
-/// The containing declaration supplies nominal identity for each selector.
+/// Returns the endpoint set for `entries`. `entries` must be a struct with
+/// named fields, not a tuple. Each field name is the public binding name of an
+/// endpoint unless the entry sets `name`. The declaration that contains the
+/// endpoint set gives each selector its distinct type.
 pub fn Endpoints(comptime entries: anytype) type {
     const fields = @typeInfo(@TypeOf(entries)).@"struct".field_names;
     if (fields.len > 64) @compileError("port: at most 64 endpoints may be declared");
@@ -54,8 +57,10 @@ pub fn Endpoints(comptime entries: anytype) type {
     };
 }
 
-/// Each entry declares doc, handler, lane, and endpoints together. Handler
-/// signatures are checked by the consuming typed or ABI bridge.
+/// Returns the operation set for `entries`. Each entry declares its
+/// documentation, handler, lane, and endpoints together. This function checks
+/// only that the handler is a function; the typed bridge or the ABI bridge that
+/// uses the set checks each handler's signature.
 pub fn Operations(comptime Lane: type, comptime EndpointSet: type, comptime entries: anytype) type {
     const lanes = @typeInfo(Lane).@"enum";
     if (lanes.field_values.len == 0 or lanes.field_values.len > 16 or lanes.mode != .exhaustive)
@@ -99,8 +104,9 @@ pub fn Operations(comptime Lane: type, comptime EndpointSet: type, comptime entr
     };
 }
 
-/// Every bit pattern denotes a positive, bounded amount of scheduler work.
-/// Storing count-minus-one makes zero and unbounded grants unrepresentable.
+/// A positive, bounded amount of scheduler work. The enum stores the count
+/// minus one, so every bit pattern denotes a count between 1 and 65536, and a
+/// grant of zero or of unbounded work cannot be represented.
 pub const WorkQuantum = enum(u16) {
     q64 = 63,
     q256 = 255,

@@ -1,4 +1,5 @@
-//! Fixed worker pool, write-once task cells, and structured task scopes.
+//! The scheduler: a fixed pool of workers (or a cooperative executor), task
+//! records whose result is written once, and structured task scopes.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -12,8 +13,9 @@ const poll = @import("poll.zig");
 const mailbox = @import("mailbox.zig");
 const task_prims = @import("task_prims.zig");
 
-// A callback borrows only the current executor's allowance. No pointer to a
-// stack-owned budget crosses a suspension or enters an extension descriptor.
+// The work budget of the cooperative executor's current turn. A callback uses
+// only this budget, and only during the turn. No pointer to a budget that
+// lives on the stack crosses a suspension or enters an extension descriptor.
 threadlocal var cooperative_turn: ?struct {
     worker: *const WorkerScheduler,
     budget: *poll.WorkBudget,
@@ -68,7 +70,8 @@ pub const Deadline = enum(i96) {
         return @backingInt(self) < @backingInt(other);
     }
 
-    /// The same instant as a host wait target; meaningful under `host` only.
+    /// Returns the same instant as a host wait target. The result is
+    /// meaningful only for the `host` clock.
     fn hostInstant(self: Deadline) std.Io.Clock.Timestamp {
         return .{ .raw = .{ .nanoseconds = @backingInt(self) }, .clock = .awake };
     }
@@ -103,12 +106,13 @@ const ManualClock = struct {
     }
 };
 
-/// The scheduler's monotonic clock, one variant per source so neither carries
-/// state the other would leave meaningless. The tag is fixed at construction;
-/// only the manual reading ever changes.
+/// The scheduler's monotonic clock. It has one variant per source, so that
+/// neither variant holds state that would be meaningless for the other. The
+/// tag is fixed at construction, and only the manual reading ever changes.
 const MonotonicClock = union(enum) {
-    /// The process's awake clock, with the instant this scheduler started so
-    /// monotonic instants handed to programs count from zero.
+    /// The process's awake clock, together with the instant that this
+    /// scheduler started, so that the monotonic times given to programs count
+    /// from zero.
     host: struct { origin: std.Io.Timestamp },
     /// Moves only through `Scheduler.advanceManualClock`.
     manual: ManualClock,
@@ -134,9 +138,10 @@ const MonotonicClock = union(enum) {
         };
     }
 
-    /// The instant `milliseconds` from now, or `Overflow` when that instant
-    /// lies beyond what this clock can ever report: past the i96 nanoseconds
-    /// of a host timestamp, or past i64 milliseconds for the manual clock.
+    /// Returns the instant `milliseconds` from now, or `Overflow` when that
+    /// instant is later than this clock can ever represent: past the i96
+    /// nanoseconds of a host timestamp, or past i64 milliseconds for the
+    /// manual clock.
     fn deadlineAfter(self: *const MonotonicClock, milliseconds: u63) error{Overflow}!Deadline {
         return switch (self.*) {
             .host => {
@@ -158,10 +163,11 @@ const MonotonicClock = union(enum) {
 
 pub const Config = union(enum) {
     cooperative,
-    /// Cooperative, but the seed chooses which ready entry runs next and
-    /// whether a turn serves ready work or retirement. The scheduler promises
-    /// no order among ready work; this executor makes that contract checkable.
-    /// Admission stays first-come, since that order is promised.
+    /// A cooperative executor in which the seed chooses which ready entry runs
+    /// next, and whether the next step serves ready work or retirement. The
+    /// scheduler promises no order among ready work, and this executor lets
+    /// tests check that no code depends on one. Admission stays first-come,
+    /// because that order is promised.
     cooperative_explored: u64,
     worker_pool: usize,
 
@@ -178,7 +184,8 @@ pub const Config = union(enum) {
 };
 
 /// How far into the ready queue an explored executor looks for its next
-/// entry. A small window keeps the choice cheap and still reorders any pair.
+/// entry. A small window keeps the choice cheap, and it can still reorder any
+/// pair of entries.
 const explored_ready_window = 8;
 
 const TerminalState = union(enum) {
@@ -206,9 +213,10 @@ const TaskExecution = struct {
     phase: ExecutionPhase = .evaluating,
 };
 
-/// Owns either an unpublished execution or a terminal result. The execution's
-/// worker-private phase may advance without mutating the publication tag that
-/// waiters inspect under the cell lock.
+/// The publication state of a task, which owns either an unpublished
+/// execution or a final result. The execution's phase is private to its
+/// worker, so it may advance without changing the publication tag, which
+/// waiters read under the task record's lock.
 const TaskPublication = union(enum) {
     constructing,
     active: *TaskExecution,
@@ -224,20 +232,27 @@ const ParentMembership = union(enum) {
     detached: *TaskScope,
     linked: struct {
         scope: *TaskScope,
-        previous: ?*TaskCell = null,
-        next: ?*TaskCell = null,
+        previous: ?*TaskRecord = null,
+        next: ?*TaskRecord = null,
     },
 };
 
+/// The completion object of one parked root unit. A worker-pool root blocks
+/// on it without competing for the worker queue. A cooperative root instead
+/// keeps running other fibers (`runNextCooperative`) until its own wait
+/// completes, because no other thread would run the fiber that completes it,
+/// and a cooperative Session would otherwise deadlock.
 const RootWaiter = struct {
     fiber: *machine.Fiber,
     mutex: std.Io.Mutex = .init,
     changed: std.Io.Condition = .init,
     ready: bool = false,
 
-    // Completion has one observer. Sharing the worker queue's condition lets
-    // idle workers consume a notification intended for this parked root.
-    // The mutex also keeps the stack-owned waiter alive through publication.
+    // Completion has exactly one waiter, so the root waiter has its own
+    // condition. If it shared the worker queue's condition, an idle worker
+    // could consume a notification meant for this parked root unit. Holding
+    // the mutex also keeps the waiter, which lives on the stack, alive until
+    // publication finishes.
     fn publish(self: *RootWaiter, result: machine.ParkResume) void {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
@@ -260,13 +275,13 @@ const RootWaiter = struct {
 };
 
 const WaitOwner = union(enum) {
-    task: *TaskCell,
+    task: *TaskRecord,
     root: *RootWaiter,
 };
 
 const QueueItem = union(enum) {
-    task: *TaskCell,
-    cancellation: *TaskCell,
+    task: *TaskRecord,
+    cancellation: *TaskRecord,
     wait: *WaitSet,
     external_group: *ExternalGroupState,
     cooperative: *Cooperative,
@@ -277,10 +292,11 @@ const QueueEntry = struct {
     membership: union(enum) { detached, linked: ?*QueueEntry } = .detached,
 };
 
-/// A waiting evaluation owns its FIFO position; a grant reserves one execution
-/// slot until the slice returns. All transitions use the scheduler queue lock.
+/// The admission state of one evaluation. A waiting evaluation holds its FIFO
+/// position, and a grant reserves one admission permit until the slice returns.
+/// Every transition happens under the scheduler queue lock.
 const Admission = struct {
-    owner: union(enum) { root, task: *TaskCell },
+    owner: union(enum) { root, task: *TaskRecord },
     state: union(enum) {
         idle,
         waiting: struct { previous: ?*Admission, next: ?*Admission = null },
@@ -297,9 +313,10 @@ const Admission = struct {
 };
 
 const ExecutorArbitration = struct {
-    // Object destruction includes allocator and typed retirement work, unlike
-    // a scalar kernel iteration. Return to execution/control between batches
-    // even when running tasks continuously replenish the retirement queue.
+    // Destroying an object involves the allocator and typed retirement work,
+    // so it costs more than one iteration of a scalar kernel. The executor
+    // returns to execution and control between batches, even when running
+    // tasks keep adding to the retirement queue.
     const retirement_quantum = 256;
     next: core.ExecutorTurn = .ready,
     explored_due: ?core.ExecutorTurn = null,
@@ -321,7 +338,7 @@ const ExecutorArbitration = struct {
 const WaitRegistration = struct {
     wait: *WaitSet,
     refs: std.atomic.Value(usize) = .init(1),
-    cell: ?*TaskCell = null,
+    cell: ?*TaskRecord = null,
     index: u32 = 0,
     previous: ?*WaitRegistration = null,
     next: ?*WaitRegistration = null,
@@ -342,8 +359,9 @@ const WaitRegistration = struct {
     }
 };
 
-/// A wait's slot in the timer heap. A node carries a deadline only while it
-/// is linked: there is no detached node with a stale instant to misread.
+/// A wait's entry in the timer heap. A node holds a deadline only while it is
+/// linked, so no detached node can hold a stale deadline that code might read
+/// by mistake.
 const TimerNode = struct {
     target: union(enum) { wait: *WaitSet, cooperative: *Cooperative },
     membership: union(enum) {
@@ -397,7 +415,8 @@ const TimerHeap = struct {
     }
 
     fn insert(self: *TimerHeap, allocator: std.mem.Allocator, node: *TimerNode, deadline: Deadline) error{OutOfMemory}!void {
-        // Ordinary waits cannot consume capacity promised to reserved work.
+        // An ordinary wait must not use capacity that was reserved for other
+        // work, so the reservations are counted here too.
         try self.ensureCapacity(allocator, self.len + self.reservations + 1);
         self.insertPrepared(node, deadline);
     }
@@ -488,6 +507,13 @@ const TimerHeap = struct {
     }
 };
 
+/// One parked fiber's wait, on tasks, a deadline, a sleep, external
+/// readiness, or a mailbox. `advanceSetup` creates the registrations in
+/// bounded steps, and the wait becomes active only after every registration
+/// and its timer are in place. Every possible result (a task completion,
+/// cancellation, a timeout, readiness, or a failure) is a candidate for the
+/// one `core.Wait` state. The first candidate is selected, later candidates
+/// are ignored, and only the selected result is delivered and runs cleanup.
 const WaitSet = struct {
     allocator: std.mem.Allocator,
     scheduler: *const WorkerScheduler,
@@ -498,7 +524,7 @@ const WaitSet = struct {
     policy: core.Wait = .registering,
     queue: QueueEntry,
     registrations: []WaitRegistration,
-    canonical: []CanonicalSlot,
+    canonical: []CanonicalEntry,
     wake_handles: usize = 0,
     external_registration: ?external.ReadinessRegistration = null,
     state: State,
@@ -535,8 +561,8 @@ const WaitSet = struct {
         complete,
     };
 
-    const CanonicalSlot = struct {
-        cell: ?*TaskCell = null,
+    const CanonicalEntry = struct {
+        cell: ?*TaskRecord = null,
         index: u32 = 0,
     };
 
@@ -558,7 +584,7 @@ const WaitSet = struct {
             break :capacity std.math.ceilPowerOfTwo(usize, @max(doubled, 2)) catch
                 return error.OutOfMemory;
         } else 0;
-        const canonical = try scheduler.allocator().alloc(CanonicalSlot, canonical_capacity);
+        const canonical = try scheduler.allocator().alloc(CanonicalEntry, canonical_capacity);
         errdefer scheduler.allocator().free(canonical);
         self.* = .{
             .allocator = scheduler.allocator(),
@@ -609,9 +635,10 @@ const WaitSet = struct {
     }
 
     fn select(self: *WaitSet, candidate: core.WakeReason) void {
-        // Delivery releases the owner and registration leases. A selector
-        // needs an independent lease because a competing selector can perform
-        // that delivery while this call is still observing the winner.
+        // Delivery releases the owner's reference and the registrations'
+        // references. A selector therefore takes its own reference, because a
+        // competing selector can perform that delivery while this call is
+        // still reading the winner.
         self.retain();
         defer self.release();
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
@@ -640,12 +667,12 @@ const WaitSet = struct {
     }
 
     fn addTimer(self: *WaitSet, milliseconds: u63) error{ Io, OutOfMemory, Overflow }!void {
-        // The wait's semantic deadline starts before lazy infrastructure work.
-        // A deadline that expires while the timer thread is being created is
-        // resolved here while selectors are excluded, so startup latency can
-        // neither extend the timeout nor let a later completion overtake it.
-        // The factory refuses an instant the clock can never reach, so no
-        // unreachable deadline enters the heap.
+        // The wait's deadline is computed before the timer thread is created
+        // on first use. A deadline that expires while the thread is being
+        // created is resolved here, while selectors are excluded, so the
+        // startup delay can neither extend the timeout nor let a later
+        // completion win over it. `deadlineAfter` refuses an instant that the
+        // clock can never reach, so no unreachable deadline enters the heap.
         return self.addAbsoluteTimer(try self.scheduler.deadlineAfter(milliseconds));
     }
 
@@ -697,9 +724,9 @@ const WaitSet = struct {
     }
 
     fn activate(self: *WaitSet) void {
-        // Publishing `active` lets another selector deliver and release the
-        // wait-set's owner reference. Keep this call's own lease until its
-        // concurrent `maybeDeliver` attempt has returned.
+        // Publishing `active` lets another selector deliver the wait and
+        // release the wait set's owner reference. This call therefore keeps
+        // its own reference until its own delivery attempt has returned.
         self.retain();
         defer self.release();
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
@@ -731,9 +758,10 @@ const WaitSet = struct {
         self.scheduler.enqueueWait(self);
     }
 
-    /// The wait kind selects the resume family, so a sleep can only produce a
-    /// sleep result and a task wait can only produce a task result; the wake
-    /// reason then selects the variant within that family.
+    /// Returns the park result for `reason`. The wait kind selects the kind of
+    /// result, so a sleep can produce only a sleep result and a task wait can
+    /// produce only a task result. The wake reason then selects the variant
+    /// within that kind of result.
     fn materializeResume(self: *WaitSet, reason: core.WakeReason) machine.ParkResume {
         return switch (self.kind) {
             .sleep => .{ .sleep = switch (reason) {
@@ -753,8 +781,9 @@ const WaitSet = struct {
                 .timeout => .timeout,
                 .task, .overflow => unreachable,
             } },
-            // A mailbox reports readiness only, never its own failure, and
-            // its deadline is an ordinary wake: the driver reads the clock.
+            // A mailbox reports only readiness, never its own failure. Its
+            // deadline is an ordinary wake, because the driver reads the
+            // clock itself.
             .mailbox => .{ .mailbox = switch (reason) {
                 .external_ready, .timeout => .ready,
                 .cancellation => .cancelled,
@@ -782,7 +811,8 @@ const WaitSet = struct {
         };
     }
 
-    /// One setup step draws on the scheduler's allowance for that step.
+    /// Performs setup work, and returns whether setup is finished. Setup
+    /// charges the work budget that the scheduler gives this step.
     fn advanceSetup(self: *WaitSet, work: *poll.WorkBudget) bool {
         while (!work.exhausted()) switch (self.state) {
             .initializing => |*initializing| {
@@ -819,34 +849,34 @@ const WaitSet = struct {
                     } };
                     continue;
                 }
-                const cell = requestCell(finding.request, finding.index);
+                const cell = requestRecord(finding.request, finding.index);
                 if (finding.probe == 0) finding.probe = canonicalStart(
                     cell,
                     self.canonical.len,
                 );
-                const slot = &self.canonical[finding.probe - 1];
-                if (slot.cell == null) {
-                    slot.* = .{ .cell = cell, .index = @intCast(finding.index) };
+                const entry = &self.canonical[finding.probe - 1];
+                if (entry.cell == null) {
+                    entry.* = .{ .cell = cell, .index = @intCast(finding.index) };
                     const registering = finding.*;
                     self.state = .{ .registering = .{
                         .request = registering.request,
                         .index = registering.index,
                     } };
-                } else if (slot.cell == cell) {
+                } else if (entry.cell == cell) {
                     const terminal = self.registerCell(
                         finding.index,
                         cell,
-                        slot.index,
+                        entry.index,
                         false,
                     );
-                    if (terminal) self.select(.{ .task = slot.index });
+                    if (terminal) self.select(.{ .task = entry.index });
                     finding.index += 1;
                     finding.probe = 0;
                 } else finding.probe = finding.probe % self.canonical.len + 1;
                 _ = work.spend();
             },
             .registering => |registering| {
-                const cell = requestCell(registering.request, registering.index);
+                const cell = requestRecord(registering.request, registering.index);
                 const terminal = self.registerCell(
                     registering.index,
                     cell,
@@ -929,11 +959,11 @@ const WaitSet = struct {
                 _ = work.spend();
             },
             .activating => {
-                // `activate` publishes the wait set, and publication is what
-                // lets another selector deliver and drop the last reference —
-                // so `self` may be freed the moment it returns. The phase
-                // therefore advances *before* the publish, and this arm
-                // touches nothing afterward.
+                // `activate` publishes the wait set, and publication lets
+                // another selector deliver the wait and release the last
+                // reference. As a result, `self` may be freed as soon as
+                // `activate` returns. The phase therefore advances before the
+                // publication, and this branch touches nothing afterward.
                 self.state = .ready;
                 self.activate();
                 return true;
@@ -944,14 +974,14 @@ const WaitSet = struct {
         return false;
     }
 
-    fn requestCell(request: machine.ParkRequest, index: usize) *TaskCell {
-        return taskCell(request.taskAt(index)).?;
+    fn requestRecord(request: machine.ParkRequest, index: usize) *TaskRecord {
+        return taskRecord(request.taskAt(index)).?;
     }
 
     fn registerCell(
         self: *WaitSet,
         index: usize,
-        cell: *TaskCell,
+        cell: *TaskRecord,
         wake_index: u32,
         link: bool,
     ) bool {
@@ -976,8 +1006,9 @@ const WaitSet = struct {
         return terminal;
     }
 
-    /// Registration cleanup and cell release share the one allowance the
-    /// scheduler lends this delivery step.
+    /// Performs delivery work. Registration cleanup and the release of task
+    /// record references both charge the one work budget that the scheduler
+    /// gives this delivery step.
     fn advanceDelivery(self: *WaitSet, work: *poll.WorkBudget) DeliveryProgress {
         switch (self.state) {
             .discard => |request| return self.advanceDiscard(request),
@@ -1144,28 +1175,28 @@ pub const TaskScope = struct {
     scheduler: *const WorkerScheduler,
     mutex: std.Io.Mutex = .init,
     quiescent: std.Io.Condition = .init,
-    first: ?*TaskCell = null,
-    last: ?*TaskCell = null,
+    first: ?*TaskRecord = null,
+    last: ?*TaskRecord = null,
     external_first: ?*ExternalNode = null,
     external_last: ?*ExternalNode = null,
     external_cancel_next: ?*ExternalNode = null,
     policy: core.Scope = .{ .open = 0 },
-    closing_owner: ?union(enum) { task: *TaskCell, external_group: *ExternalGroupState } = null,
+    closing_owner: ?union(enum) { task: *TaskRecord, external_group: *ExternalGroupState } = null,
     cancellation_walk_active: bool = false,
-    owner: ?*TaskCell = null,
+    owner: ?*TaskRecord = null,
 
     pub fn init(scheduler: *const WorkerScheduler) TaskScope {
         return .{ .scheduler = scheduler };
     }
 
-    /// This scope's identity, for the ownership comparisons ports and
-    /// resources make without referring to the scope type.
+    /// Returns this task scope's identity, which ports and resources compare
+    /// to check ownership without referring to the `TaskScope` type.
     pub fn identity(self: *TaskScope) *external.ScopeIdentity {
         return @ptrCast(self);
     }
 
-    /// The scope an identity denotes. Every identity is minted by `identity`,
-    /// so this is its exact inverse.
+    /// Returns the task scope that an identity denotes. Every identity is
+    /// created by `identity`, so this function is its exact inverse.
     pub fn fromIdentity(scope: *external.ScopeIdentity) *TaskScope {
         return @ptrCast(@alignCast(scope));
     }
@@ -1198,9 +1229,10 @@ const ExternalGroupState = struct {
             .closed => {},
             .cancelling, .waiting => @panic("destroying a closing external group"),
         }
-        // Closed metadata can outlive scheduler teardown while its controller
-        // retirement callback releases the final parent pin. Destruction uses
-        // the allocation's retained authority, never a dead scheduler facade.
+        // A closed group can outlive the scheduler, because a controller's
+        // retirement callback may release the final reference to the parent
+        // after teardown. Destruction therefore uses the allocator stored in
+        // the allocation, never the scheduler, which may already be gone.
         self.allocator.destroy(self);
     }
     fn advance(self: *@This()) void {
@@ -1231,10 +1263,13 @@ const ExternalGroupState = struct {
     }
 };
 
-/// An owner-issued scope for external children only. Closing queues the same
-/// bounded cancellation work used by tasks; it never enters the interpreter
-/// on a controller thread. The parent owns this handle and outlives its open
-/// phase. Closure pins both until every child has propagated final retirement.
+/// An external group: a group, created by an owner, that holds only external
+/// children and closes in the same way as a task scope.
+/// Closing the group queues the same bounded cancellation work that tasks use,
+/// so it never enters the interpreter on a controller thread. The parent owns
+/// this handle and outlives the group's open phase. While the group closes,
+/// it holds references to itself and to the parent until every child has
+/// finished its final retirement.
 pub const ExternalGroup = opaque {
     fn state(self: *@This()) *ExternalGroupState {
         return @ptrCast(@alignCast(self));
@@ -1272,7 +1307,9 @@ pub const ExternalGroup = opaque {
     pub fn release(self: *@This()) void {
         self.state().release();
     }
-    /// Consumes incoming pins on either outcome. A closed group admits none.
+    /// Publishes `incoming` into the group's task scope, and returns whether
+    /// the group accepted them. This function takes ownership of the incoming
+    /// references on every outcome. A closed group accepts no members.
     pub fn publish(self: *@This(), incoming: [16]?external.ScopeMember, guard: anytype) ExternalAttachError!bool {
         const owned = self.state();
         return owned.scope.scheduler.publishExternalBatch(&owned.scope, incoming, guard);
@@ -1311,8 +1348,10 @@ pub const ExternalGroup = opaque {
         defer std.Io.Threaded.mutexUnlock(&owned.scope.mutex);
         return owned.phase == .closed;
     }
-    /// Only controller execution can block on child retirement. Workers use
-    /// their parent's completion notification and continue ordinary scheduling.
+    /// Blocks until the group has closed. Only a controller can block on the
+    /// retirement of children, which is why this function requires an
+    /// `Execution`. A worker instead waits for its parent's completion
+    /// notification and continues ordinary scheduling.
     pub fn join(self: *@This(), _: *@import("port_controller.zig").Execution) void {
         const owned = self.state();
         std.Io.Threaded.mutexLockUncancelable(&owned.scope.mutex);
@@ -1321,6 +1360,27 @@ pub const ExternalGroup = opaque {
     }
 };
 
+/// The scheduler's record of one external resource that is attached to a task
+/// scope.
+///
+/// 1. What it holds: a reference to the backend's member, and one count in the
+///    task scope's children. It starts with two references: one for the task
+///    scope's external list and one for the `external.ScopeMembership` token
+///    that the backend receives after the node is linked.
+/// 2. Who changes it: the backend calls `detachExternalMembership` after its
+///    own final cleanup. A scope cancellation cursor may hold a third
+///    reference while it walks the list.
+/// 3. Why the task scope cannot quiesce while cleanup is still running:
+///    1. `detachExternal` unlinks the node under the task scope's mutex and
+///       releases the list's reference, moving any cursor past the node.
+///    2. The cursor's reference and the membership token's reference are
+///       released, in either order.
+///    3. Only the release that drops the last reference destroys the member
+///       and calls `finishExternalDetach`, which decrements the child count
+///       and publishes quiescence.
+///
+///    Therefore scheduler and allocator teardown, which wait for quiescence,
+///    cannot run before the backend's cleanup has finished.
 pub const ExternalNode = struct {
     allocator: std.mem.Allocator,
     scope: *TaskScope,
@@ -1352,8 +1412,8 @@ pub const ExternalNode = struct {
 
     pub fn detachExternalMembership(self: *ExternalNode) void {
         self.scope.scheduler.detachExternal(self);
-        // The membership token owns the second reference allocated with the
-        // node; list unlink consumed the first one.
+        // The node is created with two references. Unlinking it from the list
+        // released the first, and the membership token owns the second.
         self.release();
     }
 
@@ -1368,7 +1428,7 @@ const CancellationWork = union(enum) {
     external: ScopeCancellationCursor,
 };
 
-const TaskCell = struct {
+const TaskRecord = struct {
     allocator: std.mem.Allocator,
     scheduler: *const WorkerScheduler,
     header_state: TaskHeaderState = .unpublished,
@@ -1385,12 +1445,13 @@ const TaskCell = struct {
     waiter_last: ?*WaitRegistration = null,
     waitset: ?*WaitSet = null,
     cancellation: CancellationWork = .none,
-    /// Created with the cell and closed when the fiber becomes terminal. The
-    /// cell's reference is one of several: every address value holds its
-    /// own, which is why an address can outlive the task it addresses.
+    /// The task's mailbox, which is created with the task record and closed
+    /// when the fiber finishes. The task record's reference is one of
+    /// several: every address value holds its own reference, which is why an
+    /// address can outlive the task that it refers to.
     mailbox: *mailbox.Mailbox,
 
-    pub fn destroy(allocator: std.mem.Allocator, self: *TaskCell) ?Value {
+    pub fn destroy(allocator: std.mem.Allocator, self: *TaskRecord) ?Value {
         std.debug.assert(self.parent_membership == .detached);
         std.debug.assert(self.cancellation == .none);
         self.mailbox.release();
@@ -1405,7 +1466,7 @@ const TaskCell = struct {
         return child;
     }
 
-    fn terminalOwned(self: *TaskCell) error{OutOfMemory}!?Value {
+    fn terminalOwned(self: *TaskRecord) error{OutOfMemory}!?Value {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
         return switch (self.publication) {
@@ -1420,7 +1481,7 @@ const TaskCell = struct {
         };
     }
 
-    fn evaluatingFiber(self: *TaskCell) *machine.Fiber {
+    fn evaluatingFiber(self: *TaskRecord) *machine.Fiber {
         const execution = switch (self.publication) {
             .active => |execution| execution,
             .constructing, .published => unreachable,
@@ -1429,7 +1490,7 @@ const TaskCell = struct {
         return &execution.fiber;
     }
 
-    fn handle(self: *const TaskCell) *TaskHandle {
+    fn handle(self: *const TaskRecord) *TaskHandle {
         return switch (self.header_state) {
             .unpublished => unreachable,
             .published => |header| header,
@@ -1440,13 +1501,15 @@ const TaskCell = struct {
 const cancellation_tree_quantum = 256;
 const task_waiter_quantum = 256;
 
-/// Stable, resumable pre-order traversal of a closing task scope. Tree links
-/// are borrowed only while holding `tree_mutex`; a retained cursor keeps the
-/// next cell alive between slices. A mutation invalidates the saved path and
-/// restarts the idempotent cancellation walk from the root.
+/// A resumable pre-order traversal of a closing task scope, which stays at one
+/// address. The cursor reads the tree links only while it holds `tree_mutex`.
+/// Between slices, the cursor holds a reference to the next task record, which
+/// keeps that record alive. A change to the tree invalidates the saved path,
+/// and the cancellation walk then restarts from the root. Restarting is safe
+/// because cancelling a task twice has the same effect as cancelling it once.
 const CancellationCursor = struct {
     root: *TaskScope,
-    retained_next: ?*TaskCell = null,
+    retained_next: ?*TaskRecord = null,
     observed_epoch: u64 = 0,
     started: bool = false,
 
@@ -1518,33 +1581,42 @@ const ScopeCancellationCursor = struct {
 
 pub const SpawnSite = union(enum) {
     /// The child applies its quotation in the spawner's current root.
-    inherited: env.ScopeId,
+    inherited: env.RootId,
     /// The child runs one registered module's own code.
     module: modules.ModuleRoot,
 };
 
-/// The scheduler learns only that a transfer refused. Which resource refused
-/// and why is recorded by the caller in its own transfer context, so the
-/// language-level error can report the port and the reason.
+/// The errors of a task scope transfer. The scheduler learns only that a
+/// transfer was refused. The caller records which resource refused, and why,
+/// in its own transfer context, so that the language-level error can report
+/// the port and the reason.
 pub const ScopeTransferError = error{ OutOfMemory, Transfer };
 
 pub const SpawnRequest = struct {
     parent_fiber: *machine.Fiber,
     site: SpawnSite,
     quotation: *ListHandle,
-    /// Moves external resources from the spawning scope into the child's
-    /// scope as part of constructing the child, so a resource is never
-    /// unowned and never visible to the child before the child's scope owns
-    /// it: prepare attaches to the new scope leaving the originals in place
-    /// and reserves room on the child's stack, commit swaps them in, releases
-    /// the originals, and puts the ports on that stack, and abort undoes a
-    /// prepare when a later step of the spawn fails. It is the only way a new
-    /// unit starts on a non-empty stack.
+    /// The transfer that moves external resources from the spawning task
+    /// scope into the child's task scope while the child is constructed. As a
+    /// result, a resource is never unowned, and the child never sees a
+    /// resource before the child's task scope owns it. The transfer has three
+    /// operations:
+    ///
+    /// 1. Prepare attaches each resource to the new task scope, leaves the
+    ///    original memberships in place, and reserves space on the child's
+    ///    stack.
+    /// 2. Commit makes the new memberships the owners, releases the originals,
+    ///    and puts the ports on the child's stack.
+    /// 3. Abort undoes a prepare when a later step of the spawn fails.
+    ///
+    /// A transfer is the only way that a new unit starts with a nonempty
+    /// stack.
     transfer: ?*task_prims.GiveCursor = null,
 };
 
 pub const SpawnError = error{ OutOfMemory, Io };
-/// `spawn` additionally refuses when a requested resource transfer refuses.
+/// The errors of a spawn with a transfer. `spawn` also fails when a requested
+/// resource transfer is refused.
 pub const SpawnTransferError = SpawnError || error{Transfer};
 pub const ExternalAttachError = error{ OutOfMemory, ScopeClosing };
 
@@ -1577,10 +1649,11 @@ const WorkerState = struct {
     cooperative_arbitration: ExecutorArbitration = .{},
 };
 
-/// Reserved bounded work on the ordinary scheduler queue. Its owner controls
-/// admission and cancellation; this capability only schedules and joins slices.
-/// Creation reserves its timer slot and executor before publication. Neither a
-/// wake nor a suspended callback's retirement allocates or starts a thread.
+/// Bounded work that runs in slices on the ordinary scheduler queue. Its owner
+/// controls admission and cancellation, and this handle only schedules slices
+/// and waits for them. `create` reserves a timer heap entry and starts the
+/// executor before the work is published. As a result, neither a wake nor the
+/// retirement of a suspended callback allocates or starts a thread.
 pub const Cooperative = opaque {
     pub const Progress = union(enum) { yielded, waiting, parked: Deadline, completed };
     const State = struct {
@@ -1599,8 +1672,11 @@ pub const Cooperative = opaque {
     fn state(self: *Cooperative) *State {
         return @ptrCast(@alignCast(self));
     }
-    /// Failure borrows the parent. Success owns reserved storage; start acquires
-    /// the execution pin. Discard an unstarted reservation with deinit.
+    /// Creates the reservation for `parent`. On failure, the function has
+    /// taken nothing from the parent. On success, the reservation owns its
+    /// storage, and `start` later takes the reference that execution holds on
+    /// the parent. A reservation that is never started must be destroyed with
+    /// `deinit`.
     pub fn create(worker: *const WorkerScheduler, comptime Parent: type, parent: *Parent) error{ OutOfMemory, Io }!*Cooperative {
         const Callbacks = struct {
             fn retain(raw: *anyopaque) void {
@@ -1648,8 +1724,9 @@ pub const Cooperative = opaque {
         scheduler_state.timer_heap.reservations -= 1;
         std.Io.Threaded.mutexUnlock(&scheduler_state.timer_mutex);
     }
-    /// Consumes only an unstarted reservation or fully joined work. Finished
-    /// storage may outlive the scheduler; it no longer owns a timer reservation.
+    /// Destroys a reservation that was never started, or work that has fully
+    /// finished. Finished work may outlive the scheduler, because it no longer
+    /// holds a timer reservation.
     pub fn deinit(self: *Cooperative) void {
         const owned = self.state();
         switch (owned.phase) {
@@ -1659,8 +1736,9 @@ pub const Cooperative = opaque {
         }
         owned.allocator.destroy(owned);
     }
-    /// Consumes an unstarted reservation without invoking parent callbacks.
-    /// Startup rollback calls this before releasing its published lifetime.
+    /// Releases the timer reservation of a reservation that was never started,
+    /// and marks it as finished, without calling the parent's callbacks. Startup rollback calls this before it releases
+    /// the reference that publication took.
     pub fn abandon(self: *Cooperative) void {
         const owned = self.state();
         std.Io.Threaded.mutexLockUncancelable(&owned.mutex);
@@ -1685,8 +1763,9 @@ pub const Cooperative = opaque {
         owned.phase = .queued;
         owned.worker.enqueue(&owned.queue);
     }
-    /// Coalesces notifications, including notification during a slice that is
-    /// about to park. Waking parked work removes its timer before rescheduling.
+    /// Wakes the work. Several notifications combine into one, including a
+    /// notification that arrives during a slice that is about to park. Waking
+    /// parked work removes its timer before the work is scheduled again.
     pub fn wake(self: *Cooperative) void {
         self.wakeInternal(false);
     }
@@ -1717,8 +1796,9 @@ pub const Cooperative = opaque {
                 owned.worker.enqueue(&owned.queue);
             },
         }
-        // Capture the release borrow before unlocking: execution can finish as
-        // soon as this lock opens, leaving only the detached timer's pin alive.
+        // Copy the parent and its release function before unlocking, because
+        // execution can finish as soon as the lock is released, and then only
+        // the detached timer's reference keeps the parent alive.
         const parent = owned.parent;
         const release = owned.release;
         std.Io.Threaded.mutexUnlock(&owned.mutex);
@@ -1779,9 +1859,10 @@ pub const Cooperative = opaque {
     }
 };
 
-/// Scope-owned resources derive allocation and bounded retirement from one
-/// scheduler root. Membership must end before that root is destroyed; closed
-/// resource values retain only independently owned issuer metadata.
+/// The allocator and release domain that resources owned by a task scope use.
+/// Both come from the scheduler. Each resource's task scope membership must
+/// end before the scheduler is destroyed. A closed resource value holds only
+/// issuer metadata that it owns separately.
 pub const ResourceCleanup = opaque {
     fn worker(self: *ResourceCleanup) *const WorkerScheduler {
         return @ptrCast(@alignCast(self));
@@ -1818,9 +1899,10 @@ pub const WorkerScheduler = enum(usize) {
         return @ptrCast(@constCast(self));
     }
 
-    /// The scheduler's monotonic clock. Every deadline capture, timer wake,
-    /// arbitration check, and `clock.now` sample reads through here, so one
-    /// authority decides what "now" means for the whole Session.
+    /// Returns the current time on the scheduler's monotonic clock. Every
+    /// deadline computation, timer wake, arbitration check, and `clock.now`
+    /// reading uses this function, so one source decides what "now" means for
+    /// the whole Session.
     pub fn now(self: *const WorkerScheduler) std.Io.Timestamp {
         return self.privateState().clock.now();
     }
@@ -1829,16 +1911,17 @@ pub const WorkerScheduler = enum(usize) {
         return self.privateState().clock.deadlineAfter(milliseconds);
     }
 
-    /// Whether a wait of this length could register now. The clock only moves
-    /// forward, so a duration refused here is refused at registration too; a
-    /// primitive uses this to fail with `'overflow` before parking.
+    /// Checks whether a wait of this length could be registered now, and
+    /// returns `Overflow` if it could not. The clock only moves forward, so a
+    /// duration that this check refuses would also be refused at registration.
+    /// A primitive uses this check to fail with `'overflow` before it parks.
     pub fn checkDeadline(self: *const WorkerScheduler, milliseconds: u63) error{Overflow}!void {
         _ = try self.deadlineAfter(milliseconds);
     }
 
-    /// Whole milliseconds elapsed on the scheduler clock since this
-    /// scheduler's origin. The origin is the Session's start, so the value is
-    /// never a portable timestamp.
+    /// Returns the whole milliseconds that have elapsed on the scheduler clock
+    /// since this scheduler's origin. The origin is the Session's start, so
+    /// the value is never a portable timestamp.
     pub fn monotonicMilliseconds(self: *const WorkerScheduler) i64 {
         const clock = &self.privateState().clock;
         const elapsed = clock.now().nanoseconds - clock.origin().nanoseconds;
@@ -1929,7 +2012,7 @@ pub const WorkerScheduler = enum(usize) {
     pub fn spawn(self: *const WorkerScheduler, parent: *TaskScope, request: SpawnRequest) SpawnTransferError!Value {
         try self.ensureStarted();
         const state_ = self.privateState();
-        const cell = try self.allocator().create(TaskCell);
+        const cell = try self.allocator().create(TaskRecord);
         errdefer self.allocator().destroy(cell);
         const identity = state_.next_identity.fetchAdd(1, .monotonic);
         const cell_mailbox = try mailbox.Mailbox.create(self.allocator(), identity);
@@ -1958,11 +2041,11 @@ pub const WorkerScheduler = enum(usize) {
                 request.parent_fiber.inherited,
                 &cell.cancelled,
                 .{ .task = .{ .scheduler = self, .scope = &cell.scope } },
-                // A task runs in its spawner's scope, which is always a root:
-                // the session's or a module's, either of which outlives every
-                // task in it. It may not define there.
+                // A task runs in its spawner's root, which is the session root
+                // or a module root. Either root outlives every task that runs
+                // in it. A task may not define words in that root.
                 switch (request.site) {
-                    .inherited => |scope| .{ .scope = scope },
+                    .inherited => |root| .{ .root = root },
                     .module => |root| .{ .module = root },
                 },
             ),
@@ -1970,17 +2053,18 @@ pub const WorkerScheduler = enum(usize) {
         const fiber = &execution.fiber;
         errdefer fiber.deinit();
         machine.initialize(fiber, request.quotation);
-        // Attach the moved resources to the child's scope while the scope is
-        // still private: nothing can reach it, so a failure here unwinds by
-        // dropping the new memberships and the originals never moved.
+        // Attach the moved resources to the child's task scope while that
+        // scope is still private. Nothing else can reach it, so a failure here
+        // unwinds by dropping the new memberships, and the original
+        // memberships never move.
         if (request.transfer) |transfer| try transfer.prepareScopeTransfer(&cell.scope, fiber);
         errdefer if (request.transfer) |transfer| transfer.abortScopeTransfer();
-        const header = try heap.createTask(TaskCell, self.allocator(), identity, cell);
+        const header = try heap.createTask(TaskRecord, self.allocator(), identity, cell);
         cell.header_state = .{ .published = header };
         cell.publication = .{ .active = execution };
-        // Past this point the spawn cannot fail, so the swap is safe to make
-        // permanent: the child's scope owns the resources, the spawning scope
-        // no longer does, and the child's stack starts on them.
+        // After this point the spawn cannot fail, so the transfer can be made
+        // permanent: the child's task scope owns the resources, the spawning
+        // task scope no longer does, and the child's stack starts with them.
         if (request.transfer) |transfer| transfer.commitScopeTransfer();
 
         std.Io.Threaded.mutexLockUncancelable(&state_.tree_mutex);
@@ -2015,16 +2099,22 @@ pub const WorkerScheduler = enum(usize) {
         return .{ .task = header };
     }
 
-    /// Consume all incoming member pins on either outcome. Allocate the fixed
-    /// batch before acquiring publication locks. Scope cancellation observes
-    /// either the complete publication or none of it. The guard locks its
-    /// owner-issued resources after the scope, validates the delivery, and
-    /// consumes every supplied membership in an infallible publish transition.
-    /// Guard methods must not allocate, release, detach memberships, or acquire
-    /// scope locks.
-    /// A rejected guard may detach a terminally undeliverable envelope in O(1);
-    /// its owner must retire that envelope after this call releases the locks.
-    /// The borrowed scope and guard remain alive for this synchronous, bounded call.
+    /// Publishes the `incoming` members into `scope` together with the
+    /// delivery that `guard` performs, as one atomic step, and returns whether
+    /// it published them. The function takes ownership of every incoming
+    /// member reference on every outcome. It allocates the fixed batch before
+    /// it takes the publication locks, so cancellation of the task scope sees
+    /// either the complete publication or none of it.
+    ///
+    /// The guard locks the resources that its owner issued, after the task
+    /// scope's lock. It then validates the delivery, and its `publish`, which
+    /// cannot fail, takes every supplied membership. Guard methods must not
+    /// allocate, release references, detach memberships, or take task scope
+    /// locks. A guard that rejects the delivery may detach an envelope that can
+    /// never be delivered, in constant time, and its owner must retire that
+    /// envelope after this call has released the locks. The caller keeps
+    /// `scope` and `guard` alive for this call, which is synchronous and
+    /// bounded.
     pub fn publishExternalBatch(
         self: *const WorkerScheduler,
         scope: *TaskScope,
@@ -2032,7 +2122,7 @@ pub const WorkerScheduler = enum(usize) {
         guard: anytype,
     ) ExternalAttachError!bool {
         var members = incoming;
-        defer for (&members) |*slot| if (slot.*) |*member| member.deinit();
+        defer for (&members) |*maybe_member| if (maybe_member.*) |*member| member.deinit();
         var nodes: [16]?*ExternalNode = @splat(null);
         var published = false;
         defer if (!published) {
@@ -2041,7 +2131,7 @@ pub const WorkerScheduler = enum(usize) {
                 self.allocator().destroy(node);
             };
         };
-        for (&members, &nodes) |*slot, *entry| if (slot.*) |*member| {
+        for (&members, &nodes) |*maybe_member, *entry| if (maybe_member.*) |*member| {
             const node = try self.allocator().create(ExternalNode);
             node.* = .{ .allocator = self.allocator(), .scope = scope, .member = member.take(), .linked = false };
             entry.* = node;
@@ -2088,8 +2178,9 @@ pub const WorkerScheduler = enum(usize) {
         }
         std.Io.Threaded.mutexUnlock(&scope.mutex);
         if (cursor_release) |cursor| cursor.release();
-        // Consume the list's reference. The membership-token reference is
-        // consumed by `ExternalNode.detachExternalMembership` after return.
+        // Release the list's reference. `ExternalNode.detachExternalMembership`
+        // releases the membership token's reference after this function
+        // returns.
         node.release();
     }
 
@@ -2112,9 +2203,10 @@ pub const WorkerScheduler = enum(usize) {
         };
     }
 
-    /// Drive a root whose caller installed its initial machine work. Session
-    /// observation uses this to auto-load a module without manufacturing a
-    /// public word call or importing that module into the session scope.
+    /// Runs a root unit whose caller has already installed its initial
+    /// machine work. The Session uses this to load a module automatically,
+    /// without creating a public word call and without importing the module
+    /// into the session root.
     pub fn runInitializedRoot(
         self: *const WorkerScheduler,
         fiber: *machine.Fiber,
@@ -2143,12 +2235,13 @@ pub const WorkerScheduler = enum(usize) {
                         };
                     return;
                 },
-                // An exhausted root continues without a host yield; another
-                // executor still gets its turn because admission is released
-                // and re-acquired in FIFO order. A cooperative root also
-                // serves one queued turn. Only a root that stopped for
-                // something outside itself offers the processor, and not
-                // while its own retirement turns are what it waits for.
+                // A root unit whose fuel ran out continues without a host
+                // yield. Another executor still gets to run, because admission
+                // is released and acquired again in FIFO order. A cooperative
+                // root unit also runs one queued entry. Only a root unit that
+                // stopped for something outside itself yields the processor,
+                // and it does not yield while it is itself working through
+                // retirement.
                 .exhausted => if (state_.config.isCooperative()) {
                     _ = self.runNextCooperative();
                 },
@@ -2165,10 +2258,11 @@ pub const WorkerScheduler = enum(usize) {
         }
     }
 
-    /// One retirement turn on the root. True when it spent its whole quantum
-    /// and left work: the root is then relieving the backlog itself, and
-    /// offering its thread would only delay that. Otherwise the queue is
-    /// empty or another executor holds the claim.
+    /// Runs one quantum of retirement on the root unit's thread. Returns true
+    /// when the quantum was spent and work remains; the root unit is then
+    /// working through the backlog itself, and yielding its thread would only
+    /// delay that. Returns false when the queue is empty or another executor
+    /// holds the claim.
     fn reclaimRootTurn(self: *const WorkerScheduler) bool {
         return self.releaseDomain().tryAdvance(ExecutorArbitration.retirement_quantum) == false;
     }
@@ -2190,11 +2284,12 @@ pub const WorkerScheduler = enum(usize) {
             fiber.installParkResume(.{ .scope_closed = status });
             return;
         }
-        // External readiness can be the first operation that needs a queue
-        // executor: unlike a task wait, it does not imply that `spawn` has
-        // already started the worker pool. Start it before publishing the
-        // WaitSet, or a root-only process wait could enqueue its wake with no
-        // thread capable of delivering it.
+        // A wait on external readiness can be the first operation that needs
+        // a queue executor, because, unlike a task wait, it does not imply that
+        // `spawn` has already started the worker pool. The pool is started
+        // before the WaitSet is published. Otherwise a root unit's process
+        // wait, with no tasks, could queue its wake with no thread able to
+        // deliver it.
         self.ensureStarted() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Io => {
@@ -2228,7 +2323,7 @@ pub const WorkerScheduler = enum(usize) {
         self: *const WorkerScheduler,
         task: Value,
     ) void {
-        const cell = taskCell(task).?;
+        const cell = taskRecord(task).?;
         std.debug.assert(cell.scheduler == self);
         const enqueue_cancellation = beginExternalCancellation(cell);
         self.releaseDomain().releaseValue(task);
@@ -2236,21 +2331,22 @@ pub const WorkerScheduler = enum(usize) {
         notifyCancellation(self);
     }
 
-    /// The mailbox of the task that owns `scope`; null for the root scope,
-    /// which no task owns and which therefore has no mailbox.
+    /// Returns the mailbox of the task that owns `scope`, or null for the root
+    /// task scope, which no task owns and which therefore has no mailbox.
     pub fn currentMailbox(_: *const WorkerScheduler, scope: *TaskScope) ?*mailbox.Mailbox {
         const cell = scope.owner orelse return null;
         return cell.mailbox;
     }
 
-    /// Mints an address for `task`'s mailbox.
+    /// Creates an address for `task`'s mailbox.
     pub fn taskAddress(self: *const WorkerScheduler, task: Value) error{OutOfMemory}!Value {
-        const cell = taskCell(task).?;
+        const cell = taskRecord(task).?;
         return cell.mailbox.createAddress(self.allocator());
     }
 
-    /// Requests cancellation of the task that owns `scope`, as cancelling its
-    /// handle would. False for the root scope, which no task owns.
+    /// Requests cancellation of the task that owns `scope`, in the same way as
+    /// cancelling its handle. Returns false for the root task scope, which no
+    /// task owns.
     pub fn cancelScopeOwner(self: *const WorkerScheduler, scope: *TaskScope) bool {
         const cell = scope.owner orelse return false;
         std.debug.assert(cell.scheduler == self);
@@ -2269,9 +2365,10 @@ pub const WorkerScheduler = enum(usize) {
 
     fn closeRootScope(self: *const WorkerScheduler, scope: *TaskScope) void {
         const state_ = self.privateState();
-        // Root-only filesystem work need not start the pool. Closure can be
-        // its first queued work, and cleanup must not allocate worker threads
-        // to make progress, particularly during initialization failure.
+        // Filesystem work that only the root unit performs does not need to
+        // start the pool. Closing the scope can be the first queued work, and
+        // cleanup must not create worker threads in order to make progress,
+        // especially when initialization has failed.
         std.Io.Threaded.mutexLockUncancelable(&state_.start_mutex);
         const host_executor = state_.config.isCooperative() or !state_.started;
         std.Io.Threaded.mutexUnlock(&state_.start_mutex);
@@ -2295,11 +2392,11 @@ pub const WorkerScheduler = enum(usize) {
         std.Io.Threaded.mutexUnlock(&scope.mutex);
     }
 
-    fn enqueueTask(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn enqueueTask(self: *const WorkerScheduler, cell: *TaskRecord) void {
         self.enqueue(&cell.queue);
     }
 
-    fn enqueueCancellation(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn enqueueCancellation(self: *const WorkerScheduler, cell: *TaskRecord) void {
         self.enqueue(&cell.cancellation_queue);
     }
 
@@ -2341,8 +2438,6 @@ pub const WorkerScheduler = enum(usize) {
         };
     }
 
-    /// Issue at most one grant per scheduler turn, before any newcomer can
-    /// acquire capacity. Waking transfers the reservation, not a hint to race.
     fn admissionPoolLocked(self: *const WorkerScheduler) core.AdmissionPool {
         const state_ = self.privateState();
         return .{
@@ -2353,6 +2448,10 @@ pub const WorkerScheduler = enum(usize) {
         };
     }
 
+    /// Grants a permit to the head of the admission queue, if one is free. Each
+    /// call issues at most one grant, and the grant happens before any new
+    /// evaluation can take capacity. Waking the granted evaluation hands it
+    /// the reserved permit; it does not have to compete for one.
     fn grantAdmissionLocked(self: *const WorkerScheduler) void {
         const state_ = self.privateState();
         if (!core.decideGrant(self.admissionPoolLocked())) return;
@@ -2378,8 +2477,9 @@ pub const WorkerScheduler = enum(usize) {
         switch (decision.queue) {
             .none => {},
             .leave => self.unlinkAdmissionLocked(node),
-            // A task newly arriving here is executing its queue entry. Only a
-            // later grant may enqueue it again; direct admission stays local.
+            // A task that arrives here is running its queue entry. Only a later
+            // grant may queue it again, and a direct admission stays on this
+            // thread.
             .join => {
                 node.state = .{ .waiting = .{ .previous = state_.admission_last } };
                 if (state_.admission_last) |last| last.state.waiting.next = node else state_.admission_first = node;
@@ -2393,8 +2493,9 @@ pub const WorkerScheduler = enum(usize) {
         }
         state_.admitted = decision.admitted;
         if (decision.run) return true;
-        // The root has no ready-queue entry and must also drive admission when
-        // it is the only executor, including before workers have started.
+        // The root unit has no ready-queue entry, so it must also perform
+        // grants when it is the only executor, including before the workers
+        // have started.
         if (node.owner == .root) self.grantAdmissionLocked();
         return node.state == .granted;
     }
@@ -2403,16 +2504,16 @@ pub const WorkerScheduler = enum(usize) {
         const state_ = self.privateState();
         std.Io.Threaded.mutexLockUncancelable(&state_.queue_mutex);
         defer std.Io.Threaded.mutexUnlock(&state_.queue_mutex);
-        // Cancellation bypasses ordinary admission, so an idle node holds
-        // nothing; a waiting node never runs a slice to release.
+        // Cancellation bypasses ordinary admission, so an idle node holds no
+        // permit, and a waiting node never runs a slice that it would release.
         const decision = core.decideRelease(self.admissionPoolLocked(), node.coreState()) catch
-            @panic("a waiting evaluation released a slot it never held");
+            @panic("a waiting evaluation released a permit it never held");
         node.state = .idle;
         state_.admitted = decision.admitted;
         self.grantAdmissionLocked();
     }
 
-    fn cancelAdmission(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn cancelAdmission(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const state_ = self.privateState();
         std.Io.Threaded.mutexLockUncancelable(&state_.queue_mutex);
         defer std.Io.Threaded.mutexUnlock(&state_.queue_mutex);
@@ -2499,7 +2600,7 @@ pub const WorkerScheduler = enum(usize) {
         }
     }
 
-    fn execute(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn execute(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const fiber = cell.evaluatingFiber();
         const result = machine.runSlice(fiber);
         self.releaseAdmission(&cell.admission);
@@ -2521,7 +2622,7 @@ pub const WorkerScheduler = enum(usize) {
         }
     }
 
-    fn parkTask(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn parkTask(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const fiber = cell.evaluatingFiber();
         const request = fiber.parkRequest().?;
         const wait = WaitSet.create(
@@ -2548,13 +2649,13 @@ pub const WorkerScheduler = enum(usize) {
         if (!wait.advanceSetup(&work)) self.enqueueTask(cell);
     }
 
-    fn advanceParkSetup(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn advanceParkSetup(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const wait = cell.waitset.?;
         var work = poll.WorkBudget.init(machine.kernel_poll_quantum);
         if (!wait.advanceSetup(&work)) self.enqueueTask(cell);
     }
 
-    fn finish(self: *const WorkerScheduler, cell: *TaskCell, completion: core.Completion) void {
+    fn finish(self: *const WorkerScheduler, cell: *TaskRecord, completion: core.Completion) void {
         std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
         const finishing = fiberDecision(cell.policy, .{ .body_finished = completion });
         cell.policy = finishing.next;
@@ -2573,7 +2674,7 @@ pub const WorkerScheduler = enum(usize) {
         self.beginTaskClose(cell);
     }
 
-    fn beginTaskClose(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn beginTaskClose(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const state_ = self.privateState();
         std.Io.Threaded.mutexLockUncancelable(&state_.tree_mutex);
         std.Io.Threaded.mutexLockUncancelable(&cell.scope.mutex);
@@ -2602,7 +2703,7 @@ pub const WorkerScheduler = enum(usize) {
         if (ready) self.publishFinished(cell);
     }
 
-    fn advanceTaskClose(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn advanceTaskClose(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const state_ = self.privateState();
         std.debug.assert(cell.cancellation == .task);
         const cursor = &cell.cancellation.task;
@@ -2625,7 +2726,7 @@ pub const WorkerScheduler = enum(usize) {
         if (closing_owner) |owner| self.publishFinished(owner.task);
     }
 
-    fn publishFinished(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn publishFinished(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const execution = switch (cell.publication) {
             .constructing => unreachable,
             .active => |execution| execution,
@@ -2647,8 +2748,9 @@ pub const WorkerScheduler = enum(usize) {
             .ready => |ready| ready,
             else => unreachable,
         };
-        // The mailbox closes with the fiber: a sender then sees `'closed`
-        // and a parked receiver wakes, before the result is published.
+        // The mailbox closes when the fiber finishes, before the result is
+        // published. After that, a send fails with `'closed`, and a parked
+        // receiver wakes.
         cell.mailbox.close(self.releaseDomain());
         execution.fiber.deinit();
         std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
@@ -2689,7 +2791,8 @@ pub const WorkerScheduler = enum(usize) {
             },
             .success_unstarted => {
                 // The unit's final stack becomes the outcome's list, so each
-                // value enters as data (`value.datum`); the fiber is finished.
+                // value is converted to data (`value.datum`). This is safe
+                // because the fiber has finished.
                 for (execution.fiber.stack.items) |*item| item.* = value.datum(item.*);
                 work.* = .{
                     .success_materializing = list.ValueMaterializer.init(
@@ -2721,7 +2824,7 @@ pub const WorkerScheduler = enum(usize) {
         };
     }
 
-    fn advancePublication(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn advancePublication(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const state_ = self.privateState();
         var delivered: usize = 0;
         while (delivered != task_waiter_quantum) : (delivered += 1) {
@@ -2764,7 +2867,7 @@ pub const WorkerScheduler = enum(usize) {
         self.releaseDomain().releaseHeader(header);
     }
 
-    fn runQueued(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn runQueued(self: *const WorkerScheduler, cell: *TaskRecord) void {
         std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
         const phase = cell.policy.phase();
         std.Io.Threaded.mutexUnlock(&cell.mutex);
@@ -2795,7 +2898,7 @@ pub const WorkerScheduler = enum(usize) {
         }
     }
 
-    fn runCancellation(self: *const WorkerScheduler, cell: *TaskCell) void {
+    fn runCancellation(self: *const WorkerScheduler, cell: *TaskRecord) void {
         const state_ = self.privateState();
         std.debug.assert(cell.cancellation == .external);
         const cursor = &cell.cancellation.external;
@@ -2826,8 +2929,9 @@ const SchedulerState = struct {
     worker: WorkerState,
 };
 
-/// Host-side scheduler lifecycle authority. Executing fibers receive only the
-/// `WorkerScheduler` facade, which cannot drain or destroy the host domain.
+/// The host's authority over the scheduler's lifecycle. Executing fibers
+/// receive only the `WorkerScheduler` facade, which can neither drain nor
+/// destroy the host's release domain.
 pub const Scheduler = enum(usize) {
     consumed = 0,
     _,
@@ -2870,8 +2974,9 @@ pub const Scheduler = enum(usize) {
         return &self.privateState().worker_facade;
     }
 
-    /// Installs the wake capability only after the scheduler has reached its
-    /// stable SessionCore address.
+    /// Installs the release domain's wake callback. The caller must call this
+    /// only after the scheduler has reached its final address in
+    /// `SessionCore`.
     pub fn attachRetirement(self: *Scheduler) void {
         const facade = self.workerMutable();
         facade.releaseDomain().attachWake(facade);
@@ -2895,20 +3000,20 @@ pub const Scheduler = enum(usize) {
         return self.worker().runInitializedRoot(fiber);
     }
 
-    /// A blocking mutation turn is a settlement barrier with stronger semantics
-    /// than a wakeup.
-    /// It waits behind an active worker retirement slice, then drains every
-    /// causally enqueued successor before returning to the host.
+    /// Drains the release domain and blocks until it is empty, which is a
+    /// stronger guarantee than a wake. The function waits for an active worker
+    /// retirement slice to finish, and then retires every object that was
+    /// queued as a consequence, before it returns to the host.
     pub fn settleRootRetirement(self: *Scheduler) void {
         self.privateState().host.drain();
     }
 
-    /// Move the manual clock forward by whole milliseconds and let the timer
-    /// thread reconsider its heap. Only the host root may call this: an
-    /// executing fiber cannot reach it, so evaluated code never decides what
-    /// time it is. Refused when the scheduler reads the host clock, and with
-    /// `Overflow` — the reading unchanged — when the sum would leave the
-    /// clock's range.
+    /// Moves the manual clock forward by whole milliseconds, and makes the
+    /// timer thread check its heap again. Only the host may call this. An
+    /// executing fiber cannot reach this function, so evaluated code never
+    /// decides what time it is. Returns `HostClock` when the scheduler reads
+    /// the host clock. Returns `Overflow`, and leaves the reading unchanged,
+    /// when the sum would leave the clock's range.
     pub fn advanceManualClock(
         self: *Scheduler,
         milliseconds: u64,
@@ -2918,16 +3023,18 @@ pub const Scheduler = enum(usize) {
             .host => return error.HostClock,
             .manual => |*clock| try clock.advance(milliseconds),
         }
-        // The timer thread re-reads the clock after every wake, so a store
-        // that lands before its `reset` is observed by the following peek and
-        // one that lands after is observed through this set. Setting an event
-        // nobody waits on is harmless: the loop resets it before each check.
+        // The timer thread reads the clock again after every wake. If this
+        // store happens before the thread's `reset`, the thread's next peek
+        // reads it. If the store happens after the `reset`, this `set` wakes
+        // the thread. Setting an event that nobody waits on is harmless,
+        // because the loop resets it before each check.
         execution.timer_wake.set(blockingIo());
     }
 
-    /// How many deadlines are registered. A manual clock has no other way to
-    /// learn that the wait it is about to wake has parked, and advancing it
-    /// before then would leave that wait asleep for good.
+    /// Returns the number of registered deadlines. A test that drives a manual
+    /// clock has no other way to learn that the wait it is about to wake has
+    /// parked, and advancing the clock before then would leave that wait
+    /// asleep forever.
     pub fn timerEntryCount(self: *Scheduler) usize {
         const execution = &self.privateState().worker;
         std.Io.Threaded.mutexLockUncancelable(&execution.timer_mutex);
@@ -2953,28 +3060,29 @@ fn requestKind(request: machine.ParkRequest) WaitKind {
     };
 }
 
-fn canonicalStart(cell: *TaskCell, capacity: usize) usize {
+fn canonicalStart(cell: *TaskRecord, capacity: usize) usize {
     std.debug.assert(capacity != 0 and std.math.isPowerOfTwo(capacity));
     var address = @intFromPtr(cell);
     const hash = std.hash.Wyhash.hash(0, std.mem.asBytes(&address));
     return (@as(usize, @truncate(hash)) & (capacity - 1)) + 1;
 }
 
-fn taskCell(task: Value) ?*TaskCell {
+fn taskRecord(task: Value) ?*TaskRecord {
     if (task != .task) return null;
     return @ptrCast(@alignCast(heap.taskStorage(task.task).payload));
 }
 
-/// Descendants visited per hold of the tree mutex. This bounds a critical
-/// section every worker contends for, not the fiber's turn: the visits are
-/// charged to the fiber's budget and the pass resumes after releasing the lock.
+/// The number of descendants that one hold of the tree mutex visits. This
+/// bounds a critical section that every worker contends for. It does not bound
+/// the fiber's turn: the visits are charged to the fiber's work budget, and the
+/// pass resumes after it releases the lock.
 const task_snapshot_quantum = 256;
 
 const TaskSnapshotPass = struct {
     tree_epoch: u64,
     position: union(enum) {
         start,
-        retained: *TaskCell,
+        retained: *TaskRecord,
     } = .start,
 
     fn releaseRetained(self: TaskSnapshotPass, releases: *heap.ReleaseDomain) void {
@@ -2989,9 +3097,11 @@ const TaskSnapshotPass = struct {
     }
 };
 
-/// Two-pass, generic-list snapshot of pending descendants. Only the cursor's
-/// next cell is retained between slices; collected task ownership moves
-/// directly into the exact-capacity result header.
+/// The driver that builds a generic list of the pending descendant tasks, in
+/// two passes: the first counts them, and the second collects them. Between
+/// slices, the cursor holds a reference only to the next task record. The
+/// references to collected tasks move directly into the result list, which
+/// has exact capacity.
 const TasksDriver = struct {
     scheduler: *const WorkerScheduler,
     scope: *TaskScope,
@@ -3089,7 +3199,7 @@ const TasksDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
 };
 
-fn nextDescendant(root: *const TaskScope, cell: *TaskCell) ?*TaskCell {
+fn nextDescendant(root: *const TaskScope, cell: *TaskRecord) ?*TaskRecord {
     if (cell.scope.first) |child| return child;
     var current = cell;
     while (true) {
@@ -3103,7 +3213,7 @@ fn nextDescendant(root: *const TaskScope, cell: *TaskCell) ?*TaskCell {
     }
 }
 
-fn linkRegistrationLocked(cell: *TaskCell, registration: *WaitRegistration) void {
+fn linkRegistrationLocked(cell: *TaskRecord, registration: *WaitRegistration) void {
     std.debug.assert(registration.phase == .linked);
     std.debug.assert(registration.previous == null and registration.next == null);
     if (cell.waiter_last) |last| {
@@ -3122,7 +3232,7 @@ fn unlinkRegistrationLocked(registration: *WaitRegistration) void {
     registration.next = null;
 }
 
-fn beginExternalCancellation(cell: *TaskCell) bool {
+fn beginExternalCancellation(cell: *TaskRecord) bool {
     const scheduler = cell.scheduler;
     const scheduler_state = scheduler.privateState();
     std.Io.Threaded.mutexLockUncancelable(&scheduler_state.tree_mutex);
@@ -3176,7 +3286,7 @@ fn clearExternalCancellationCursor(scope: *TaskScope) void {
     if (node) |pending| pending.release();
 }
 
-fn cancelOne(cell: *TaskCell) core.ScopeCommand {
+fn cancelOne(cell: *TaskRecord) core.ScopeCommand {
     _ = cell.cancelled.swap(true, .release);
     cell.scheduler.cancelAdmission(cell);
     std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
@@ -3204,7 +3314,7 @@ fn notifyCancellation(scheduler: *const WorkerScheduler) void {
     std.Io.Threaded.mutexUnlock(&scheduler_state.queue_mutex);
 }
 
-fn unlinkParent(cell: *TaskCell) ?*TaskCell {
+fn unlinkParent(cell: *TaskRecord) ?*TaskRecord {
     const membership = switch (cell.parent_membership) {
         .linked => |membership| membership,
         .detached => unreachable,
@@ -3256,7 +3366,7 @@ fn workerMain(scheduler: *const WorkerScheduler) void {
     }
 }
 
-fn dispatch(cell: *TaskCell) core.FiberCommand {
+fn dispatch(cell: *TaskRecord) core.FiberCommand {
     std.Io.Threaded.mutexLockUncancelable(&cell.mutex);
     const decision = fiberDecision(cell.policy, .dispatch);
     cell.policy = decision.next;
@@ -3337,7 +3447,7 @@ test "native: external publication batches preserve ownership on rejection and a
                 self.published = true;
             }
             fn detach(self: *@This()) void {
-                for (&self.tokens) |*slot| if (slot.*) |*token| token.detach();
+                for (&self.tokens) |*maybe_token| if (maybe_token.*) |*token| token.detach();
             }
         };
         fn incoming(members: *[3]Member) [16]?external.ScopeMember {
@@ -3575,7 +3685,7 @@ test "native: scope cancellation observes an entire external publication batch" 
             closer.join();
         }
         var incoming: [16]?external.ScopeMember = @splat(null);
-        for (&incoming, &publication.members) |*slot, *member| slot.* = external.scopeMember(Publication.Member, member);
+        for (&incoming, &publication.members) |*target, *member| target.* = external.scopeMember(Publication.Member, member);
         try std.testing.expect(try runtime.worker().publishExternalBatch(&scope, incoming, &publication));
     }
     try std.testing.expect(!publication.partial.load(.acquire));

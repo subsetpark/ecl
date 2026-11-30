@@ -5,7 +5,7 @@
 
 ### def any?
 (list (p: a -- bool) -- bool :
- "Return 1 when `q` returns 1 for at least one element of `list`; otherwise return 0.")
+ "Return 1 when `p` returns 1 for at least one element of `list`; otherwise return 0.")
 (each 0 (or) fold) `any? def
 
 ### def assert
@@ -186,7 +186,7 @@ def
 
 ### def set
 (... value name -- :
- "Bind `name` to `value` in the current scope. Accepts an optional annotation below `value` as
+ "Bind `name` to `value` in the current namespace. Accepts an optional annotation below `value` as
   metadata on the binding.")
 (swap wrap swap def) `set def
 
@@ -228,7 +228,7 @@ def
 (x clauses -- ... :
  "Given a flat list of `case q` clauses, apply the first `q` whose `case` matches `x`.
 
-  `clause` should be shaped:
+  `clauses` should be shaped:
 
      [case1 q1
       case2 q2
@@ -255,7 +255,7 @@ def
     clauses last append
     dup (len pop) for
 
-    # Search the even key slots. Find's length-on-miss result selects the
+    # Search the even key positions. Find's length-on-miss result selects the
     # final else quotation when no key matched.
     clauses dup len 2 div range 2 * at
     subject find

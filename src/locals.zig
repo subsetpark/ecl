@@ -1,4 +1,16 @@
-//! Reader-time lowering of locals declarations into ordinary point-free forms.
+//! Lowers a list's locals declaration, while the list is read, into ordinary
+//! forms that use no names. The output list starts with a word that moves the
+//! locals off the operand stack, replaces each read of a local with a word
+//! that pushes that local, and ends with a word that drops the locals.
+//!
+//! Each of the three words stores its count or index in its link with
+//! `env.local_operand_flag` set, so dispatch runs it without a lookup. Their
+//! names are reserved (`intern.isReservedWordBytes`), so in every root they
+//! can denote only their core primitives. Slots use the same lowering: the
+//! reader declares a list's slots as the names `.x` through its highest slot.
+//! No symbol has a slot's spelling, so a slot cannot capture a word that the
+//! body writes. Each produced form keeps the source span of the text it came
+//! from, so a diagnostic points at what the user wrote.
 
 const std = @import("std");
 const env = @import("env.zig");
@@ -31,8 +43,9 @@ pub const Lowered = struct {
 };
 pub const LowerProgress = poll.Progress(Lowered);
 
-/// Resumable locals validation and lowering. One call performs at most one
-/// token byte, hash-table probe, nested-list edge, or output operation.
+/// A cursor that validates a locals declaration and lowers the list body. One
+/// call to `advance` processes at most one token byte, one hash-table probe,
+/// one body form, or one output form.
 pub const LowerCursor = struct {
     allocator: std.mem.Allocator,
     releases: *heap.ReleaseDomain,
@@ -40,8 +53,9 @@ pub const LowerCursor = struct {
     body: []const SpannedValue,
     locals_span: Span,
     diag: *Diag,
-    /// Names written in a declaration are validated; slot spellings are the
-    /// reader's own and are interned as they are.
+    /// Whether to validate the names. Names written in a declaration are
+    /// validated. Slot spellings come from the reader itself, so they are
+    /// interned without validation.
     validate_names: bool,
     local_indices: []?usize,
     state: State,
@@ -225,9 +239,10 @@ pub const LowerCursor = struct {
             .top => {
                 if (body_state.index == self.body.len) return true;
                 switch (self.body[body_state.index].value) {
-                    // A quoted occurrence pushes its symbol: `` (|x| `x) ``
-                    // quotes `x` rather than reading the local.
-                    .symbol => |id| if (env.isQuoted(id.slot)) {
+                    // A quoted occurrence pushes its symbol. For example,
+                    // `` (|x| `x) `` pushes the symbol `x` instead of reading
+                    // the local.
+                    .symbol => |id| if (env.isQuoted(id.link)) {
                         self.local_indices[body_state.index] = null;
                         body_state.index += 1;
                     } else {
@@ -235,9 +250,10 @@ pub const LowerCursor = struct {
                             @fromBackingInt(@intCast(id.name)),
                         ) };
                     },
-                    // A local is an occurrence at the body's own level. A
-                    // nested list or dict is data whose symbols are the
-                    // symbols they spell: `(|x| [x])` lists the symbol `x`.
+                    // A local read is a word occurrence at the body's top
+                    // level. A nested list or dict is data, so its symbols
+                    // stay symbols. For example, `(|x| [x])` pushes a list
+                    // that contains the symbol `x`.
                     .int, .float, .char, .list, .dict, .task, .port, .address => {
                         self.local_indices[body_state.index] = null;
                         body_state.index += 1;
@@ -260,12 +276,14 @@ pub const LowerCursor = struct {
 
     fn advanceOutput(self: *LowerCursor, output: *Output) LowerProgress {
         if (output.body_index == self.body.len) {
-            // `drop-locals` is the body's last act rather than something
-            // threaded through it: the names never sat on the operand stack,
-            // so nothing between here and the declaration had to see past them.
+            // The word that drops the locals (`intern.locals_drop`) is the
+            // body's last form. It is not an operation threaded through the
+            // body. This works because the locals never stay on the operand
+            // stack, so no form between the declaration and this point has to
+            // reach past them.
             switch (output.epilogue_step) {
                 0 => {
-                    self.atom(output, .{ .symbol = .{ .name = output.words[2], .slot = env.localOperandSlot(@intCast(self.names.len)) } });
+                    self.atom(output, .{ .symbol = .{ .name = output.words[2], .link = env.localOperandLink(@intCast(self.names.len)) } });
                     output.epilogue_step = 1;
                     return .pending;
                 },
@@ -277,11 +295,12 @@ pub const LowerCursor = struct {
             return .{ .complete = .{ .forms = forms, .values = values } };
         }
         if (self.local_indices[output.body_index]) |index| {
-            self.atom(output, .{ .symbol = .{ .name = output.words[1], .slot = env.localOperandSlot(@intCast(index)) } });
+            self.atom(output, .{ .symbol = .{ .name = output.words[1], .link = env.localOperandLink(@intCast(index)) } });
             output.body_index += 1;
             return .pending;
         }
-        // Every form that is not a local read is emitted exactly as written.
+        // Every form that is not a read of a local is copied to the output
+        // unchanged.
         const form = self.body[output.body_index];
         heap.retainValue(form.value);
         append(output, form);
@@ -385,7 +404,7 @@ pub const LowerCursor = struct {
             .output => |*output| result: {
                 switch (output.prefix_step) {
                     0 => {
-                        self.atom(output, .{ .symbol = .{ .name = output.words[0], .slot = env.localOperandSlot(@intCast(self.names.len)) } });
+                        self.atom(output, .{ .symbol = .{ .name = output.words[0], .link = env.localOperandLink(@intCast(self.names.len)) } });
                         output.prefix_step = 1;
                         break :result .pending;
                     },

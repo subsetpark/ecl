@@ -1,8 +1,8 @@
 //! The internal builtin-backed `http` module over std.http.Client.
 //!
 //! Validation and refused-connection cases run everywhere. Server-backed cases
-//! spawn the loopback fixture and skip — never silently pass — if the build did
-//! not provide it.
+//! spawn the loopback fixture. If the build did not provide the fixture, those
+//! cases are reported as skipped; they never pass silently.
 const runtime_fixture = @import("runtime_fixture.zig");
 const std = @import("std");
 const http_fixture = @import("http_fixture_options");
@@ -29,8 +29,9 @@ test "http: custom TLS trust uses fixed verification time" {
     var fixture = try HttpsFixture.start();
     defer fixture.stop();
 
-    // The fixture certificate is not yet valid at this instant. A failure
-    // here proves Client used the supplied time rather than the wall clock.
+    // The fixture certificate is not yet valid at this instant. Therefore a
+    // failure here proves that Client used the supplied time rather than the
+    // wall clock.
     const source = try std.fmt.allocPrint(
         allocator,
         "{{method \"GET\" target \"https://127.0.0.1:{d}/bytes\"}} http.send",
@@ -47,11 +48,12 @@ const invalid_cert_time = std.Io.Timestamp.fromNanoseconds(
     @as(i96, 1_756_684_800) * std.time.ns_per_s,
 );
 
-/// Python-backed HTTPS fixture used by both the exact-byte and package
-/// synchronization cases. Its JSON announcement is data from the process,
-/// not an ambient resource, and the child is synchronously reaped by kill.
-/// If this test process dies first, the closed stdin pipe makes the fixture
-/// exit, so it never holds the inherited stderr open for the build runner.
+/// The Python HTTPS fixture that both the exact-byte cases and the package
+/// synchronization cases use. The fixture announces itself with a JSON line,
+/// which the test reads from the process rather than from an ambient resource.
+/// `kill` stops the child and reaps it synchronously. If this test process
+/// dies first, its stdin pipe closes, and the fixture exits. Therefore the
+/// fixture never keeps the inherited stderr open for the build runner.
 const HttpsFixture = struct {
     child: std.process.Child,
     port: u16,
@@ -168,8 +170,9 @@ const Fixture = struct {
     child: std.process.Child,
     port: u16,
 
-    /// The starting port is only a hint; the server walks upward until one
-    /// binds and prints the result, so concurrent runs do not collide.
+    /// The starting port is only a hint. The server tries each higher port
+    /// until one binds, and it prints the port it bound, so concurrent runs do
+    /// not collide.
     fn start(hint: u16) !Fixture {
         var hint_text: [8]u8 = undefined;
         const argument = try std.fmt.bufPrint(&hint_text, "{d}", .{hint});
@@ -230,7 +233,7 @@ test "http: get returns a response dict from the fixture server" {
         else => return err,
     };
     defer fixture.stop();
-    // The whole documented response contract in one shot: an int status, a
+    // The whole documented response contract in one case: an int status, a
     // dict of response headers, and the body as a string.
     try expectStack(
         fixture.port,
@@ -267,7 +270,7 @@ test "http: send carries headers and body" {
     };
     defer fixture.stop();
     // The fixture echoes one caller header and the request body, so a single
-    // assertion proves both crossed the wire.
+    // assertion proves that the server received both.
     try expectStack(
         fixture.port,
         "{{method \"POST\" target \"http://127.0.0.1:{d}/echo\" headers {{\"x-probe\" (\"probed\")}} " ++
@@ -296,9 +299,10 @@ test "http: request fields select method, redirects, repeated headers, and body 
             "http.send `status at",
         "307",
     );
-    // A bodiless request follows by default and returns the 3xx when
-    // `follow-redirects is 0; any other value is refused. This endpoint closes its connection, as every
-    // fixture redirect must for the client to replay on a fresh one.
+    // A request without a body follows redirects by default, and it returns
+    // the 3xx response when `follow-redirects` is 0. Any other value is
+    // refused. This endpoint closes its connection, as every fixture redirect
+    // must, so that the client replays the request on a new connection.
     try expectStack(
         fixture.port,
         "{{method \"GET\" target \"http://127.0.0.1:{0d}/redirect-see-other\"}} http.send `status at " ++
@@ -349,7 +353,8 @@ fn expectHostError(source: []const u8, expected: support.ErrorCase) !void {
 test "http: refused connection is an io error" {
     for ([_]support.ErrorCase{
         .{
-            // Port 1 is privileged and unbound, so refusal fails immediately.
+            // Port 1 is privileged and unbound, so the connection is refused
+            // immediately.
             .name = "a refused connection",
             .source = "{method \"GET\" target \"http://127.0.0.1:1/nope\"} http.send",
             .kind = "io",
@@ -525,8 +530,9 @@ test "http: preparation limits count UTF-8 bytes and repeated header occurrences
         .http_limits = .{ .target_bytes = 3, .outbound_bytes = 2, .header_fields = 2 },
     }), .cooperative, .evaluate);
     defer runtime.deinit();
-    // Invalid URLs at the byte limit reach transport and fail as io; a fourth
-    // UTF-8 byte is rejected by the counting pass before an exchange starts.
+    // Invalid URLs at the byte limit reach the transport and fail with kind
+    // io. A fourth UTF-8 byte is rejected by the counting pass before an
+    // exchange starts.
     try runHttp(&runtime, "({method \"GET\" target \"éa\"} http.send) @attempt `err at `kind at", "io");
     try runHttp(&runtime, "({method \"GET\" target \"éé\"} http.send) @attempt `err at `kind at", "overflow");
     try runHttp(&runtime, "({method \"POST\" target \"x\" body [1 2]} http.send) @attempt `err at `kind at", "io");
@@ -589,8 +595,9 @@ test "http: manual deadlines and task cancellation interrupt blocked response so
                 defer allocator.free(source);
                 var runner: HttpRunner = .{ .runtime = &runtime, .source = source, .expected = if (cancel) "cancelled" else "timeout" };
                 const thread = try std.Thread.spawn(.{}, HttpRunner.run, .{&runner});
-                // A wire-stage handshake proves cancellation reaches a real
-                // blocked socket, rather than cancelling before startup.
+                // A handshake at the network stage proves that cancellation
+                // reaches a real blocked socket, rather than cancelling the
+                // request before it starts.
                 var buffer: [64]u8 = undefined;
                 var reader = server.child.stdout.?.reader(std.testing.io, &buffer);
                 const stage = try reader.interface.takeDelimiterExclusive('\n');
@@ -650,8 +657,9 @@ test "http: Session shutdown joins a request blocked in response headers" {
     var buffer: [64]u8 = undefined;
     var reader = server.child.stdout.?.reader(std.testing.io, &buffer);
     try std.testing.expectEqualStrings("stage", try reader.interface.takeDelimiterExclusive('\n'));
-    // The Session's deferred destructor must cancel the socket and join its
-    // scope-owned controller before the fixture or allocator is destroyed.
+    // The Session's deferred destructor must cancel the socket and join the
+    // controller that the task scope owns, before the fixture or the
+    // allocator is destroyed.
 }
 
 test "http: cancellation interrupts a completely full response transport" {

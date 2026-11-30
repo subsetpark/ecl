@@ -1,5 +1,6 @@
-//! What a fiber asks of the scheduler when it parks, and what the scheduler
-//! delivers when the wait ends. Each request family has its own resume family.
+//! The request that a fiber gives the scheduler when it parks
+//! (`ParkRequest`), and the result that the scheduler delivers when the wait
+//! ends (`ParkResume`). Each kind of request has its own kind of result.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -12,20 +13,22 @@ pub const ParkRequest = union(enum) {
     task: Value,
     any: Value,
     deadline: struct { task: Value, milliseconds: u63 },
-    /// Park for a number of milliseconds with nothing to wait for but the
-    /// clock. Shares the deadline wait's timer registration and arbitration
-    /// and resumes through the `sleep` family, never a task result.
+    /// Parks for a number of milliseconds, waiting only for the clock. This
+    /// request uses the same timer registration and arbitration as a deadline
+    /// wait. It resumes with a `sleep` result, never with a task result.
     sleep: u63,
     close_scope: u8,
     external: external.ReadinessSource,
     external_until: struct { source: external.ReadinessSource, deadline: scheduler_api.Deadline },
-    /// Park on a task mailbox, for a message or for space to queue one. A
-    /// deadline resumes the driver exactly as readiness does, so a timed
-    /// receive hands back a value instead of raising.
+    /// Parks on a task mailbox until it holds a message, or until it has space
+    /// to queue one. When the deadline passes, the scheduler resumes the driver
+    /// in the same way as it does on readiness. Therefore a timed receive
+    /// returns a value instead of raising an error.
     mailbox: struct { source: external.ReadinessSource, deadline: ?scheduler_api.Deadline },
 
-    /// The one value graph owned by every parking request that carries one.
-    /// Scheduler setup, abandonment, and ordinary deinit all use this mapping.
+    /// Returns the value that the request owns, or null if it owns none. A
+    /// request owns at most one value. Scheduler setup, abandonment, and
+    /// `deinit` all use this function to find it.
     fn ownedValue(self: ParkRequest) ?Value {
         return switch (self) {
             .task, .any => |item| item,
@@ -84,7 +87,8 @@ pub const TaskWaitResume = union(enum) {
     timeout,
     cancelled,
     io,
-    /// The deadline lay beyond any instant the scheduler clock can report.
+    /// The deadline was later than any time that the scheduler clock can
+    /// represent.
     overflow,
     out_of_memory,
 
@@ -103,20 +107,23 @@ const SleepResume = enum { elapsed, cancelled, io, overflow, out_of_memory };
 /// How a wait on host readiness ended.
 const ExternalResume = union(enum) {
     timeout,
-    /// The source reported readiness or its own failure; the driver polls.
+    /// The source reported readiness or its own failure. The driver then polls
+    /// the source.
     wake: external.Wake,
     cancelled,
     io,
     out_of_memory,
 };
 
-/// How a wait on a task mailbox ended. Readiness and the deadline both
-/// resume the driver, which polls the mailbox and reads the clock itself.
+/// How a wait on a task mailbox ended. Both readiness and the deadline resume
+/// the driver with `ready`. The driver then polls the mailbox and reads the
+/// clock itself.
 const MailboxResume = enum { ready, cancelled, io, out_of_memory };
 
-/// One family per park request, so a sleep cannot deliver a task outcome, a
-/// task wait cannot report that it slept, and each family's failure wording
-/// describes what the fiber was actually doing.
+/// The result of a park. Each kind of park request has its own variant, so a
+/// sleep cannot deliver a task outcome and a task wait cannot report that it
+/// slept. Each variant's failure message also describes what the fiber was
+/// actually doing.
 pub const ParkResume = union(enum) {
     task_wait: TaskWaitResume,
     sleep: SleepResume,
@@ -131,7 +138,7 @@ pub const ParkResume = union(enum) {
         };
     }
 
-    /// The failure a request receives when no wait service could start.
+    /// Returns the result for `request` when no wait service could start.
     pub fn serviceUnavailable(request: ParkRequest) ParkResume {
         return switch (request) {
             .sleep => .{ .sleep = .io },
@@ -142,8 +149,8 @@ pub const ParkResume = union(enum) {
         };
     }
 
-    /// The failure a request receives when its fiber was cancelled before the
-    /// wait registered.
+    /// Returns the result for `request` when its fiber was cancelled before
+    /// the wait was registered.
     pub fn cancelledFor(request: ParkRequest) ParkResume {
         return switch (request) {
             .sleep => .{ .sleep = .cancelled },

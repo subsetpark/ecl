@@ -117,8 +117,8 @@ test "every primitive exposes meaningful reflective documentation" {
 }
 
 test "effect returns a binding's declared effect, or () when it declares none" {
-    // `bare` is defined first: a list left by an earlier `effect` would be
-    // taken as its optional annotation.
+    // `bare` is defined first, because a list left by an earlier `effect`
+    // would be taken as its optional annotation.
     try support.expectStack(
         "(1) `bare def " ++
             "(x -- y : \"Square.\") (dup *) `square def " ++
@@ -129,7 +129,7 @@ test "effect returns a binding's declared effect, or () when it declares none" {
     );
 }
 
-test "nested effects describe quotation slots, labelled or bare" {
+test "nested effects describe quotation elements, labelled or bare" {
     try support.expectStack(
         "(xs (a -- b) -- ys) (pop) `apply-one def " ++
             "(l (q: ... a -- ...) -- l) (pop) `rows def " ++
@@ -146,7 +146,8 @@ test "a before-row row makes named inputs a minimum and leaves the result depth 
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    // `... n` consumes n values beneath its count; any depth may remain.
+    // `... n` consumes n values beneath its count, and any number of values
+    // may remain below them.
     try expectOk(&runtime, "((... n -- list) (pack) `gather def " ++
         "(a ... b -- c) (pop pop pop) `squeeze def) `rows @defm " ++
         "1 2 3 2 rows.gather [2 3] match? swap 1 match? and " ++
@@ -154,7 +155,8 @@ test "a before-row row makes named inputs a minimum and leaves the result depth 
     var display = try runtime.stackDisplay();
     defer display.deinit();
     try std.testing.expectEqualStrings("1", display.bytes());
-    // A failed unit restores its entry stack, so each case drops the flag.
+    // A failed unit restores the stack it started with, so each case drops
+    // the flag.
     try expectErrorContains(&runtime, "pop rows.gather", "declared 1 input, but found 0");
     try expectErrorContains(&runtime, "pop 1 rows.squeeze", "declared 2 inputs, but found 1");
 }
@@ -175,13 +177,13 @@ test "an after-row row makes named outputs a minimum the boundary still checks" 
     try expectErrorContains(&runtime, "pop 1 tails.same", "declared (1 -- at least 2); seeded 1, observed 1");
 }
 
-test "a nested effect is one slot of a module word's checked arity" {
+test "a nested effect is one element of a module word's checked arity" {
     var runtime_inputs = try runtime_fixture.Fixture.init();
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    try expectOk(&runtime, "(((a -- b) x -- y) (pop) `keep-first def) `slots @defm " ++
-        "(1) 2 slots.keep-first (1) match?");
+    try expectOk(&runtime, "(((a -- b) x -- y) (pop) `keep-first def) `elements @defm " ++
+        "(1) 2 elements.keep-first (1) match?");
     var display = try runtime.stackDisplay();
     defer display.deinit();
     try std.testing.expectEqualStrings("1", display.bytes());
@@ -223,8 +225,8 @@ test "invocation effects: task completion precedes caller continuation" {
         "42",
     );
     try support.expectErrors(&.{
-        // A standard-library word has no boundary effect check: too few
-        // values are the builtin's own underflow.
+        // A standard-library word has no effect check at its invocation
+        // boundary, so too few values cause the builtin's own underflow.
         .{ .name = "entry underflow", .source = "task.await", .kind = "underflow", .word = "task.await" },
         .{ .name = "primitive failure", .source = "3 task.await", .kind = "type", .word = "task.await" },
         .{ .name = "driver failure", .source = "[3] task.await-any", .kind = "type", .word = "task.await-any" },
@@ -250,8 +252,8 @@ test "module annotations retain contracts documentation qualification and shadow
     defer display.deinit();
     try std.testing.expectEqualStrings("1 1 1 1", display.bytes());
     try expectErrorContains(&runtime, "`m.private doc", "kind undefined-word");
-    // A documentation-only module word is one of the four legal forms, and
-    // its documentation is what reflection reports.
+    // A module word with only documentation is one of the four legal forms,
+    // and reflection reports its documentation.
     try expectOk(&runtime, "((: \"Documentation only.\") (1) `f def) `docs @defm " ++
         "`docs.f doc \"Documentation only.\" match? pop");
     try expectErrorContains(&runtime, "((a -- b c : \"An intentionally false contract.\") (dup +) `f def) `lies @defm 1 lies.f", "kind contract");
@@ -286,7 +288,8 @@ test "multiline documentation is normalized and see prints annotation and canoni
         "`square see `answer see `multiline see");
     try std.testing.expectEqual(@as(i64, 1), runtime.stackItems()[0].int);
     // `see` writes documentation as prose: its paragraph and item breaks are
-    // real line breaks, not the `\n` the canonical string rendering spells.
+    // real line breaks, not the `\n` escapes that the canonical string
+    // rendering prints.
     try std.testing.expectEqualStrings(
         "(x -- y : \"Square a numeric value.\") (dup *)\n" ++
             "(: \"Only docs.\") (42)\n" ++
@@ -303,8 +306,9 @@ test "see retains source locals while execution uses their lowered body" {
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{ .output = &output.writer }), .default, .evaluate);
     defer runtime.deinit();
 
-    // Define and reflect in separate submissions: the binding, rather than the
-    // already-retired input turn, owns the shared source slice.
+    // Define and reflect in separate submissions, so that the definition, and
+    // not the input that has already been retired, must own the shared source
+    // slice.
     try expectOk(&runtime, "(n -- n : \"Increment.\") (|x| x 1 +) `inc def");
     try expectOk(&runtime, "`inc see");
     try std.testing.expectEqualStrings(
@@ -343,11 +347,11 @@ test "recognized malformed annotations are domain errors" {
         .{ .name = "combined extra doc", .source = "(a -- b : \"a\" \"b\") (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "top-level label", .source = "(q: -- b) (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "label not first", .source = "(a (x q: -- y) -- b) (1) `x def", .kind = "domain", .word = "def" },
-        .{ .name = "lone colon slot", .source = "(a (: x -- y) -- b) (1) `x def", .kind = "domain", .word = "def" },
+        .{ .name = "lone colon element", .source = "(a (: x -- y) -- b) (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "nested doc", .source = "(a (x -- y : \"d\") -- b) (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "nested without separator", .source = "(a (x y) -- b) (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "two nested after rows", .source = "(a (x -- ... y ...) -- b) (1) `x def", .kind = "domain", .word = "def" },
-        .{ .name = "nonword nested slot", .source = "(a (1 -- y) -- b) (1) `x def", .kind = "domain", .word = "def" },
+        .{ .name = "nonword nested element", .source = "(a (1 -- y) -- b) (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "two before rows", .source = "(... a ... -- b) (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "two after rows", .source = "(a -- ... b ...) (1) `x def", .kind = "domain", .word = "def" },
         .{ .name = "two nested before rows", .source = "(a (... x ... -- y) -- b) (1) `x def", .kind = "domain", .word = "def" },
@@ -368,15 +372,15 @@ test "nested and quoted markers remain body data" {
 test "reserved namespace names reject every binding surface but remain readable" {
     try support.expectErrors(&.{
         .{ .name = "definition", .source = "(1) `-- def", .kind = "domain", .word = "def" },
-        // set is prelude sugar, so the reserved-name check raises from the
-        // def it calls, with set as the trace parent.
+        // `set` is prelude sugar, so the reserved-name check raises from the
+        // `def` that it calls, with `set` as the trace parent.
         .{ .name = "value", .source = "1 `: set", .kind = "domain", .word = "def" },
         .{ .name = "local separator", .source = "1 (|--| --)", .kind = "parse" },
         .{ .name = "local colon", .source = "1 (|:| :)", .kind = "parse" },
         // @defm validates its name before the body runs.
         .{ .name = "@defm", .source = "() `-- @defm", .kind = "domain", .word = "@defm" },
-        // The exact name `core` is the core qualifier, so no registration
-        // may claim it; `core.utils` remains an ordinary module name.
+        // The exact name `core` is the core qualifier, so no registration may
+        // use it. `core.utils` remains an ordinary module name.
         .{ .name = "@defm core", .source = "() `core @defm", .kind = "domain", .word = "@defm" },
         .{ .name = "public export", .source = "((-- x) (1) `-- def) `m @defm", .kind = "domain", .word = "def" },
         .{ .name = "private value", .source = "(1 `: setp) `m @defm", .kind = "domain", .word = "defp" },
@@ -415,24 +419,23 @@ test "reflection over a long docstring is cancelled across turns" {
     try runtime_fixture.expectCancelledAcrossTurns(&reflection_runtime, "`long-doc see");
 }
 
-// ── Milestone 10 (one-definition-merge) ──────────────────────────────────────
-// The merge makes `v 'name set` observationally `v wrap 'name def`:
-// bindings have one kind, bare reference always applies a stored body, and
-// a "value" is a word whose body is the capture: `(v)`, or
-// `(`v)` for a word `v`. Since M11 made source annotations optional
-// everywhere, the sugar synthesizes no metadata at all and the equivalence is
-// exact.
+// ── `set` and `def` ─────────────────────────────────────────────────────────
+// A program cannot distinguish `v 'name set` from `v wrap 'name def`. There is
+// one kind of definition, a bare reference always applies a stored body, and
+// a "value" is a word whose body is the capture: `(v)`, or `(`v)` for a word
+// `v`. Source annotations are optional everywhere, so `set` adds no metadata
+// at all, and the equivalence is exact.
 
 test "definitions: set publishes a capture word with no synthesized metadata" {
-    // A constant is a word whose body is the capture, so referencing
-    // it applies that body and pushes exactly the captured value. The capture
-    // is inert for every kind of value: a quotation is pushed rather than run,
+    // A constant is a word whose body is the capture, so a reference to it
+    // applies that body and pushes exactly the captured value. The capture has
+    // no effect for any kind of value: a quotation is pushed rather than run,
     // and a bare word stays data rather than resolving.
     try support.expectStack("3 `x set x", "3");
     try support.expectStack("(dup *) `q set q", "(dup *)");
     try support.expectStack("(dup) first `w set w", "dup");
     try support.expectStack("{a 1} `d set d", "{a 1}");
-    // Rebinding replaces the whole snapshot, capture and all.
+    // Redefinition replaces the whole definition, including the capture.
     try support.expectStack("3 `x set 4 `x set x", "4");
 }
 
@@ -444,15 +447,16 @@ test "definitions: which reports a def while see prints the set capture body" {
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{ .output = &output.writer }), .default, .evaluate);
     defer runtime.deinit();
     // Reflection reports what is stored: `see` prints only the stored capture
-    // body, because the sugar supplies no metadata.
+    // body, because `set` supplies no metadata.
     try expectOk(&runtime, "3 `x set `x see");
     try std.testing.expectEqualStrings("[3]\n", output.written());
 }
 
 test "definitions: set distinguishes binding annotations from captured data" {
-    // The guarantee is now mechanical rather than a mode test: the sugar
-    // wraps its value before def sees it, so a captured marker list is
-    // always nested one level down, and nested markers are inert.
+    // `set` wraps its value before `def` receives it, so a captured marker
+    // list is always nested one level down, and nested markers have no
+    // effect. The guarantee therefore follows from the structure of `set`,
+    // and does not depend on a mode check.
     try support.expectStack("(-- :) `markers set markers", "(-- :)");
     try support.expectStack("(: \"doc\") `ann set ann", "(: \"doc\")");
     try support.expectStack("(a -- b) `eff set eff", "(a -- b)");
@@ -465,16 +469,17 @@ test "definitions: set distinguishes binding annotations from captured data" {
             "annotated-data `annotated-data doc",
         "(: \"Captured data.\") \"Binding documentation.\"",
     );
-    // The captured annotation remains ordinary data and never becomes the
-    // binding's own documentation or effect.
+    // The captured annotation remains ordinary data, and it never becomes the
+    // definition's own documentation or effect.
     try support.expectErrors(&.{
         .{ .name = "captured doc is not documentation", .source = "(: \"doc\") `ann set `ann doc", .kind = "domain", .word = "doc" },
     });
 }
 
 test "definitions: top-level setp fails through defp's module-root check" {
-    // Privacy is still checked dynamically against the unit's current scope;
-    // the sugar just relocates the raiser to the primitive it calls.
+    // Privacy is still checked dynamically against the execution site. The
+    // only difference is that the error is raised by the primitive that
+    // `setp` calls.
     try support.expectErrors(&.{
         .{
             .name = "top-level setp",
@@ -489,33 +494,37 @@ test "definitions: top-level setp fails through defp's module-root check" {
 }
 
 test "definitions: def inside a word body writes the caller's scope" {
-    // The invariant licensing prelude placement of set/setp: a word whose
-    // body calls def publishes into the *unit's current scope*, never the
-    // executing frame's resolution environment (core is frozen after prelude
-    // installation).
+    // This invariant is what allows `set` and `setp` to be defined in the
+    // prelude: a word whose body calls `def` publishes into the *execution
+    // site* that it inherits from its caller, never into the root that the
+    // running word resolves in (core is sealed after the prelude is
+    // installed).
 
-    // At top level the definition lands in the session environment and
+    // At top level, the definition is stored in the session root, and it
     // outlives the helper that made it.
     try support.expectStack(
         "( -- ) ((-- n) (1) `made-here def) `maker def maker made-here",
         "1",
     );
 
-    // Inside a module body it lands in the module root — which is exactly
-    // how the core words set and setp publish module constants, including
-    // the privacy distinction. Module bodies resolve against the module's
-    // own chain, so only core words (not session helpers) can be used here.
+    // Inside a module body, the definition is stored in the module root. This
+    // is exactly how the core words `set` and `setp` publish module constants,
+    // including the difference between public and private. Module bodies
+    // resolve in the module's root and then in core, so only core words (not
+    // session helpers) can be used here.
     try support.expectStack("(7 `x set 8 `h setp (-- n) (h) `peek def) `m @defm m.x m.peek", "7 8");
     try support.expectErrors(&.{
         .{ .name = "private stays private", .source = "(8 `h setp) `m @defm m.h", .kind = "undefined-word", .word = "m.h" },
     });
 
-    // The same word called inside an application lands in the same root.
+    // The same word, called inside an application, stores the definition in
+    // the same root.
     try support.expectStack(
         "( -- ) ((-- n) (1) `scoped def) `h def [1] (pop h) for scoped",
         "1",
     );
-    // Inside a task it is refused: a task does not own its spawner's root.
+    // Inside a task the definition is refused, because a task does not own the
+    // root of the code that spawned it.
     try support.expectErrors(&.{
         .{
             .name = "inside a task",
@@ -527,17 +536,17 @@ test "definitions: def inside a word body writes the caller's scope" {
 }
 
 test "definitions: body is not a word and one binding kind needs no extraction" {
-    // Nothing lifts a published body out of the home it resolves against, so
-    // a label can never be re-sited and a private cannot be reached by
-    // dissecting a public.
+    // No word takes a published body out of the root that it resolves in.
+    // Therefore a body's words can never be resolved in another root, and a
+    // private word cannot be reached by taking apart a public one.
     try support.expectErrors(&.{
         .{ .name = "set-bound", .source = "3 `x set `x body", .kind = "undefined-word", .word = "body" },
         .{ .name = "def-bound", .source = "(1) `f def `f body", .kind = "undefined-word", .word = "body" },
         .{ .name = "builtin", .source = "`def body", .kind = "undefined-word", .word = "body" },
     });
-    // The invariant `body` used to observe is unchanged and still observable.
-    // `see` renders only the stored body, so a constant is visibly a word whose
-    // body is the literal capture, and a definition visibly is not.
+    // A program can still check what is stored. `see` renders only the stored
+    // body, so the output shows that a constant is a word whose body is the
+    // literal capture, and that a definition is not.
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
     var runtime_inputs = try runtime_fixture.Fixture.init();
@@ -576,19 +585,21 @@ test "unit constructors start on an empty stack or their element" {
 
 test "quotes: one quoted occurrence that pushes its symbol" {
     try support.expectStacks(&.{
-        // As data a quote is its symbol: one element, equal to the bare one.
+        // As data, a quote is its symbol: one element, equal to the bare
+        // symbol.
         .{ .name = "shape", .source = "(`a) len [`a `b] len", .expected = "1 2" },
         .{ .name = "equality", .source = "[`a `b] [a b] match? (`a) first (a) first match?", .expected = "1 1" },
         .{ .name = "push", .source = "`a type (`a) apply (a) first match?", .expected = "symbol 1" },
         // The quote prints as itself and reads back as the same occurrence.
         .{ .name = "printing", .source = "(`a b `'c d') str", .expected = "\"(`a b `'c d')\"" },
         .{ .name = "round trip", .source = "(`a b) str parse first first wrap apply", .expected = "a" },
-        // The mark travels with the occurrence; `execute` runs the word.
+        // The quote flag stays with the occurrence when it is extracted, and
+        // `execute` runs the word.
         .{ .name = "extracted occurrence", .source = "(`a) first wrap apply 1 2 (`swap) first execute", .expected = "a 2 1" },
         // A quote in a locals body is the symbol, not the local.
         .{ .name = "locals", .source = "5 (|x| `x x) apply", .expected = "x 5" },
         .{ .name = "module body", .source = "((|a| `a) `w def) `quoting @defm 5 quoting.w", .expected = "a" },
-        // A quoted operation pushes its symbol; no idiom takes it as the word,
+        // A quoted operation pushes its symbol. No idiom treats it as the word,
         // and the collected symbols are data in the result.
         .{ .name = "no idiom", .source = "[1 2] (pop `+) each", .expected = "(`+ `+)" },
         // A dict entry is data either way, so the quote changes nothing.
@@ -622,35 +633,38 @@ test "strings: plain text and escapes read the same however long the run" {
 }
 
 test "reuse: a result never overwrites a value still observed" {
-    // Results take over an operand's buffer only when the call holds every
-    // reference to it and the kernel's loop permits it at every position the
-    // list occupies. Each case keeps or shares the operand; expected values
-    // are master's, before reuse was generalized.
+    // A result reuses an operand's buffer only when the call holds every
+    // reference to the operand, and the kernel's loop allows reuse at every
+    // position the list occupies. Each case keeps or shares the operand. The
+    // expected values were taken from a build made before buffer reuse was
+    // generalized.
     try support.expectStacks(&.{
         .{ .name = "same list twice, also bound", .source = "[1 2 3] `x set x x + x", .expected = "[2 4 6] [1 2 3]" },
         .{ .name = "same list twice, also on the stack", .source = "5 range dup dup + +", .expected = "[0 3 6 9 12]" },
         .{ .name = "right operand kept", .source = "5 range dup 3 + swap", .expected = "[3 4 5 6 7] [0 1 2 3 4]" },
-        // A gather over its own indices would read sources it already
-        // stored over; the reversed list makes every read cross a store.
+        // A gather over its own indices would read sources that it had already
+        // overwritten. The reversed list makes every read cross a store.
         .{ .name = "gather from its own indices", .source = "3 range reverse dup at", .expected = "[0 1 2]" },
         .{ .name = "put into kept list", .source = "5 range dup 2 99 put swap", .expected = "[0 1 99 3 4] [0 1 2 3 4]" },
-        // One list as collection, indices, and replacement: a scatter over
-        // itself would read replacements it already stored over.
+        // One list serves as the collection, the indices, and the
+        // replacement. A scatter over itself would read replacements that it
+        // had already overwritten.
         .{ .name = "vector put from itself", .source = "5 range reverse dup dup put", .expected = "[0 1 2 3 4]" },
         .{ .name = "drop of kept list", .source = "10 range dup 3 drop swap", .expected = "[3 4 5 6 7 8 9] [0 1 2 3 4 5 6 7 8 9]" },
         .{ .name = "cat with itself", .source = "5 range dup cat", .expected = "[0 1 2 3 4 0 1 2 3 4]" },
         .{ .name = "scan of kept list", .source = "10 range dup 0 (+) scan swap", .expected = "[0 1 3 6 10 15 21 28 36 45] [0 1 2 3 4 5 6 7 8 9]" },
         .{ .name = "row fold of kept list", .source = "12 range dup [3 4] reshape sum swap len", .expected = "[12 15 18 21] 12" },
         .{ .name = "del of kept list", .source = "5 range dup 2 del swap", .expected = "[0 1 3 4] [0 1 2 3 4]" },
-        // Owned outright, the same operations still compute correctly.
+        // When the call owns the operand outright, the same operations still
+        // compute correctly.
         .{ .name = "owned drop", .source = "1000 range 500 drop sum", .expected = "374750" },
         .{ .name = "owned cat", .source = "1000 range dup 500 drop cat len", .expected = "1500" },
         .{ .name = "owned put", .source = "5 range 2 99 put", .expected = "[0 1 99 3 4]" },
     });
 }
 
-// Resolution. A quotation's words carry the root they were written in, and
-// each resolves there when it is reached.
+// Resolution. Each word in a quotation is linked to the root it was written
+// in, and it resolves there when it is reached.
 
 test "binding: top-level source defines then uses, and a definition body may refer to a later definition" {
     try support.expectStacks(&.{
@@ -743,8 +757,8 @@ test "binding: words resolve in the root they were written in" {
             .source = "((|q| q apply) `invoke def) `w @defm (5) `five def (five) w.invoke",
             .expected = "5",
         },
-        // Equal quotations from different roots bind differently, and reuse
-        // never conflates them.
+        // Equal quotations from different roots resolve differently, and work
+        // reused across applications never confuses them.
         .{
             .name = "equal data",
             .source = "((7) `k defp ((k)) `q def) `m @defm (1) `k def " ++
@@ -819,8 +833,9 @@ test "binding: a module's definitions are published together when it is sealed" 
     });
 }
 
-/// A chain of `depth` modules, each re-exporting the previous one's `x`, from
-/// `a0` up to `a<depth>`, followed by a call through the last.
+/// Returns the source for a chain of `depth` modules, from `a0` up to
+/// `a<depth>`, each re-exporting the previous one's `x`, followed by a call
+/// through the last module.
 fn aliasChain(comptime depth: usize) []const u8 {
     @setEvalBranchQuota(100_000);
     comptime var source: []const u8 = "((7) `x def) `a0 @defm ";

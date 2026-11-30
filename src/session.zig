@@ -1,4 +1,6 @@
-//! Persistent calculator session with transactional stack units.
+//! The Session: the persistent runtime that one host runs units in. The
+//! Session keeps one operand stack across root units, and a root unit that
+//! fails leaves that stack as it was before the unit ran.
 const runtime_fixture = @import("tests/runtime_fixture.zig");
 const std = @import("std");
 const value = @import("value.zig");
@@ -29,14 +31,18 @@ pub const Filesystem = filesystem_port;
 const bundled_net = @import("bundled-net");
 const http_service = @import("http_service.zig");
 pub const Value = value.Value;
-/// Session construction distinguishes invalid runtime configuration from
-/// allocation failure: a misnamed root, a relative or missing directory, or an
-/// unsupported target is a configuration error the caller must see.
+/// The errors of Session construction. Construction distinguishes invalid
+/// host configuration from allocation failure. For example, a filesystem
+/// root with an invalid name, a relative or missing directory, or an
+/// unsupported target is a configuration error (`InvalidHostConfig`), which
+/// the caller must report.
 pub const InitError = error{ OutOfMemory, InvalidHostConfig };
 
-/// Why Session construction rejected its host configuration. The caller owns
-/// the storage; after `InvalidHostConfig` it holds one bounded reason identifying
-/// the rejected input, so the caller can report it without re-deriving it.
+/// The reason that Session construction rejected its host configuration.
+/// The caller owns the storage. After construction fails with
+/// `InvalidHostConfig`, the storage holds one reason of bounded length that
+/// identifies the rejected input, so the caller can report it without
+/// working the reason out again.
 pub const InitDiagnostic = struct {
     buffer: [512]u8 = @splat(0),
     len: usize = 0,
@@ -47,7 +53,8 @@ pub const InitDiagnostic = struct {
 
     fn fail(self: *InitDiagnostic, comptime format: []const u8, args: anytype) error{InvalidHostConfig} {
         var writer: std.Io.Writer = .fixed(&self.buffer);
-        // Truncation keeps the leading reason, which identifies the rejected input.
+        // If the text is truncated, the start of the reason is kept, because
+        // the start identifies the rejected input.
         writer.print(format, args) catch {};
         self.len = console_api.completeUtf8Len(self.buffer[0..writer.end]);
         return error.InvalidHostConfig;
@@ -61,7 +68,8 @@ pub const UnitOutcome = union(enum) {
 pub const Config = union(enum) {
     default,
     cooperative,
-    /// Cooperative, with the order among ready work chosen by the seed.
+    /// Cooperative scheduling, in which the seed chooses the order of the
+    /// fibers that are ready to run.
     cooperative_explored: u64,
     worker_pool: usize,
 
@@ -81,41 +89,46 @@ pub const CommandMode = enum {
 
 pub const default_worker_count: usize = session_options.default_worker_count;
 
-/// Deterministic HTTPS verification inputs. `ca_file` is borrowed on input;
-/// the Session copies it and owns the copy for the lifetime of every Fiber.
-/// It is absolute or relative to the process working directory.
+/// Fixed inputs for HTTPS certificate verification, so that verification is
+/// deterministic. `ca_file` is borrowed. The Session copies it and owns the
+/// copy for the lifetime of every Fiber. The path is absolute, or relative to
+/// the process working directory.
 pub const TlsTrustOverride = struct {
     ca_file: []const u8,
     now: std.Io.Timestamp,
 };
 
-/// Internal wall-clock inputs for ordinary execution and deterministic tests.
+/// The source of wall-clock time: the host clock for ordinary execution, or a
+/// fixed value for deterministic tests.
 pub const WallClockPolicy = union(enum) {
-    /// Read the process realtime clock through runtime I/O.
+    /// Reads the process's realtime clock through runtime I/O.
     host,
-    /// Every read returns this Unix millisecond timestamp.
+    /// Every read returns this Unix timestamp in milliseconds.
     fixed: i64,
-    /// Every read returns this Unix millisecond base plus the monotonic
-    /// milliseconds elapsed since Session construction.
+    /// Every read returns this Unix timestamp in milliseconds, plus the
+    /// monotonic milliseconds that have elapsed since Session construction.
     anchored: i64,
 };
 
-/// Clock configuration for one Session. TLS verification time and host I/O
-/// are separate inputs and confer nothing here.
+/// The clock configuration of one Session. The time used for TLS
+/// verification and the host I/O are separate inputs, and this configuration
+/// does not affect them.
 pub const ClockPolicy = struct {
-    /// `host` reads the process's awake clock; `manual` starts at zero and
-    /// moves only through `Session.advanceManualClock`.
+    /// `host` reads the process's awake clock. `manual` starts at zero and
+    /// changes only through `Session.advanceManualClock`.
     monotonic: scheduler_api.ClockSource = .host,
     wall: WallClockPolicy = .host,
 };
 
-/// The host services a Session inherits from its process. Grouping them
-/// nominally keeps adding one — an environment snapshot, a standard-input
-/// mode — from turning `init` into a positional checklist whose arguments
-/// only differ by type.
+/// The host services that a Session inherits from its process. They are
+/// grouped in one struct with named fields, so that adding a service, such as
+/// an environment snapshot or a standard-input mode, does not add another
+/// positional argument to `init` that differs from its neighbours only by
+/// type.
 pub const RuntimeInputs = struct {
-    /// Capacity for trusted native-defined resources; validated at creation
-    /// of the Session, independently of filesystem, process, and network limits.
+    /// The capacity for resources that trusted native modules define. The
+    /// Session validates it at creation, separately from the filesystem,
+    /// process, and network limits.
     native_port_limits: native_port.Limits = .{},
     native_instances: []const native_module.Configuration = &.{},
     io: std.Io,
@@ -123,21 +136,24 @@ pub const RuntimeInputs = struct {
     diagnostics: *std.Io.Writer,
     tls_trust: ?TlsTrustOverride = null,
     ecl_path: ?[]const u8 = null,
-    /// The project root modules are searched from. Null finds it from
-    /// `initial_cwd`: the nearest ancestor holding `ecl.pkg`, or that
-    /// directory itself.
+    /// The project root that module search starts from. If it is null, the
+    /// Session uses the nearest ancestor of `initial_cwd` that contains
+    /// `ecl.pkg`, or else `initial_cwd` itself.
     module_root: ?[]const u8 = null,
-    /// Borrowed name/value pairs; the Session owns its own copy.
+    /// The environment variables, as borrowed name and value pairs. The
+    /// Session stores its own copy.
     environ: []const machine.Environ.Entry,
-    /// Whether the process has already claimed stdin as the program source.
+    /// Whether the process has already used stdin as the program source.
     standard_input: machine.StandardInput.Availability = .data,
-    /// Absolute startup directory for process execution and module search.
+    /// The absolute startup directory, which process execution and module
+    /// search use.
     initial_cwd: []const u8,
     process_limits: bundled_proc.Limits = .{},
     filesystem: filesystem_port.Config = .{},
     net_limits: bundled_net.Limits = .{},
     http_limits: http_service.Limits = .{},
-    /// Real clocks by default; deterministic overrides are internal test inputs.
+    /// The clocks. The default is the real clocks. The deterministic
+    /// alternatives are inputs for internal tests.
     clock: ClockPolicy = .{},
 };
 
@@ -147,8 +163,9 @@ const CompletionBacking = struct {
     bytes: []u8,
 };
 
-/// Owned rendered completion candidates. Candidate slices borrow from this
-/// result and remain valid independently of the Session until `deinit`.
+/// An owned set of rendered completion candidates. The candidate slices
+/// point into this set. They remain valid until `deinit`, even after the
+/// Session is destroyed.
 pub const CompletionSet = enum(usize) {
     consumed = 0,
     empty = 1,
@@ -183,8 +200,9 @@ const RenderedTextBacking = struct {
     bytes: []u8,
 };
 
-/// Opaque owned rendering. Bytes remain valid independently of the Session
-/// until `deinit`, while the allocator and reclamation root stay private.
+/// An owned, opaque rendering of text. The bytes remain valid until
+/// `deinit`, even after the Session is destroyed. The allocator and the
+/// release domain stay private.
 pub const RenderedText = enum(usize) {
     consumed = 0,
     empty = 1,
@@ -258,8 +276,9 @@ const SessionCore = struct {
     stack: std.ArrayList(Value) = .empty,
     archive_owner: spans.SpanArchiveOwner,
     archive: spans.SpanArchive,
-    /// What every root unit's fiber inherits, built once. The Session owns the
-    /// copied strings and the argument list it borrows.
+    /// The context that every root unit's fiber inherits, built once. The
+    /// Session owns the copied strings and the argument list that the context
+    /// refers to.
     inherited: machine.InheritedContext,
     module_search: *module_search.Search,
     local_preload: LocalPreloadState = .idle,
@@ -285,8 +304,9 @@ comptime {
 }
 const OpaqueSessionCore = opaque {};
 
-/// Nothing cancels a root unit: the host runs each one to its end, and a task
-/// is cancelled through its own handle.
+/// The cancellation flag of every root unit, which is never set. The host
+/// runs each root unit to its end, and a task is cancelled through its own
+/// handle.
 const root_never_cancelled: std.atomic.Value(bool) = .init(false);
 const LocalPreloadState = union(enum) {
     idle,
@@ -301,20 +321,23 @@ pub const LocalPreloadProgress = union(enum) {
     err: Value,
 };
 
-/// Movable opaque handle for heap-stable runtime state. Mutable environment
-/// and registry authority stays behind this handle so every publication turn
-/// is coupled to retirement settlement.
 const is_test = @import("builtin").is_test;
 
-/// What a test-only operation is outside a test build: a value with no call
-/// syntax, so any use fails to compile.
+/// The type of a test-only operation outside a test build. It is a value
+/// that cannot be called, so any use of the operation fails to compile.
 const TestOnlyOperation = struct {};
 
-/// The operation itself in a test build; `TestOnlyOperation` in any other.
+/// Returns `function` in a test build, and a `TestOnlyOperation` in any other
+/// build.
 fn testOnly(comptime function: anytype) if (is_test) @TypeOf(function) else TestOnlyOperation {
     return if (is_test) function else .{};
 }
 
+/// A movable, opaque handle to the runtime state, which is stored on the heap
+/// and never moves. The authority to change the environment and the registry
+/// stays behind this handle. Therefore every host call that can publish,
+/// such as `runUnit`, also settles the retirement it caused: it drains the
+/// release domain before it returns to the host.
 pub const Session = enum(usize) {
     consumed = 0,
     _,
@@ -324,8 +347,10 @@ pub const Session = enum(usize) {
         const erased: *OpaqueSessionCore = @ptrFromInt(@backingInt(self.*));
         return @ptrCast(@alignCast(erased));
     }
-    /// Inputs outlive teardown; borrowed configuration strings and environment
-    /// entries are copied before construction succeeds. Failure retains inputs.
+    /// Creates a Session. The inputs may be freed after `init` returns,
+    /// because `init` copies the borrowed configuration strings and the
+    /// environment entries before it succeeds. On failure, the caller keeps
+    /// ownership of the inputs.
     pub fn init(
         allocator: std.mem.Allocator,
         arguments: []const []const u8,
@@ -337,9 +362,9 @@ pub const Session = enum(usize) {
         return initDiagnosed(allocator, arguments, host, config, mode, &diagnostic);
     }
 
-    /// `init`, also reporting why host configuration was rejected. The
-    /// diagnostic is written only when construction fails with
-    /// `InvalidHostConfig`.
+    /// Creates a Session, as `init` does, and also reports why the host
+    /// configuration was rejected. The function writes `diagnostic` only when
+    /// construction fails with `InvalidHostConfig`.
     pub fn initDiagnosed(
         allocator: std.mem.Allocator,
         arguments: []const []const u8,
@@ -398,9 +423,10 @@ pub const Session = enum(usize) {
             error.InvalidConfiguration => diagnostic.fail("native module configuration is invalid", .{}),
         };
         errdefer native_owner.closeCalls().settle().deinit();
-        // A Session builds exactly one archive on its own reclamation root, so
-        // the provenance owner is always free here; treating the refusal as an
-        // allocation failure keeps the public Session error set unchanged.
+        // A Session builds exactly one archive on its own host owner, so the
+        // provenance owner is always free here. A refusal is therefore
+        // reported as an allocation failure, which keeps the public Session
+        // error set unchanged.
         var archive_owner = spans.SpanArchiveOwner.init(host_owner) catch |err| switch (err) {
             error.OutOfMemory, error.CodeProvenanceTaken => return error.OutOfMemory,
         };
@@ -475,9 +501,9 @@ pub const Session = enum(usize) {
             .http_owner = http_owner,
             .archive_owner = archive_owner,
             .archive = archive,
-            // SAFETY: the devices and the inherited context borrow fields of
-            // this core, so they are initialized on the lines after the core
-            // is; nothing reads either field before that.
+            // SAFETY: the devices and the inherited context hold pointers to
+            // fields of this core, so they are initialized on the lines after
+            // the core is. Nothing reads either field before that.
             .inherited = undefined,
             .module_search = owned_search,
             .environ = snapshot,
@@ -518,6 +544,31 @@ pub const Session = enum(usize) {
         test_authority = null;
         return @fromBackingInt(@intCast(@intFromPtr(core)));
     }
+    /// Destroys the Session. Teardown destroys every object before it
+    /// destroys the owner that issued the object.
+    ///
+    /// 1. What the Session holds: tasks, ports, cursors, pins, and module
+    ///    images hold references that are released through the release
+    ///    domain. Some of them also hold pins on native instances, or
+    ///    descriptors that the filesystem owner opened.
+    /// 2. Who runs: only the host thread runs `deinit`. The scheduler's
+    ///    workers stop during step 2 below, and after that no other thread
+    ///    creates or releases a lifetime.
+    /// 3. Why no lifetime outlives its issuer:
+    ///    1. `closeCalls` stops new native calls.
+    ///    2. Scheduler shutdown cancels and joins every task in the root task
+    ///       scope, which closes every port that the scope owns, and then it
+    ///       drains the release domain.
+    ///    3. The stack, the arguments, the standard streams, the HTTP owner,
+    ///       the registry, and the source archive are released, and the
+    ///       domain is drained before the Env is destroyed.
+    ///    4. The Env is destroyed, and the domain is drained again while the
+    ///       native owner that issued the released pins is still alive.
+    ///    5. The native owner is settled, the domain is drained, and the
+    ///       native owner is destroyed.
+    ///    6. The filesystem owner is destroyed after every filesystem
+    ///       resource, admitted driver, and queued retirement has finished.
+    ///    7. The host owner, which holds the allocator, is destroyed last.
     pub fn deinit(self: *Session) void {
         const core = self.coreState();
         const allocator = core.allocator();
@@ -534,14 +585,17 @@ pub const Session = enum(usize) {
         if (core.test_authority) |*authority| authority.deinit();
         core.registry.deinit();
         core.archive_owner.deinit();
-        // Registry teardown retires images as deferred work. Drain it before
-        // the Env goes, so no deferred image release outlives what the Env
-        // owns.
+        // Registry teardown retires images as deferred work. The release
+        // domain is drained before the Env is destroyed, so that no deferred
+        // image release runs after what the Env owns is freed.
         host.drain();
         core.environment.deinit();
-        // Environment and registry retirement own native image pins. Drain
-        // them while the issuing Owner is still alive, then let that host-only
-        // authority tear down descriptors/images and drain their ECL values.
+        // The retirement of the environment and the registry holds pins on
+        // native module instances. The release domain is drained while the
+        // native owner that issued the pins is still alive. Then the native
+        // owner, which only the host can use, destroys its descriptors and
+        // closes its shared libraries, and the last drain releases their ECL
+        // values.
         host.drain();
         core.allocator().free(services.startup_cwd);
         core.module_search.deinit();
@@ -549,8 +603,9 @@ pub const Session = enum(usize) {
         const settled_native_owner = closing_native_owner.settle();
         host.drain();
         settled_native_owner.deinit();
-        // Root authority outlives every resource, admitted driver, and queued
-        // retirement, including reservations inherited by escaped descendants.
+        // The filesystem owner is destroyed after every resource, every
+        // admitted driver, and every queued retirement, including the
+        // reservations that escaped descendant tasks inherited.
         core.filesystem_owner.deinit();
         core.allocator().destroy(core.filesystem_owner);
         allocator.destroy(core.host_owner);
@@ -578,12 +633,17 @@ pub const Session = enum(usize) {
         return .ok;
     }
 
-    /// The one unit whose restored entry stack a program observes: a root
-    /// unit on the persistent Session stack. `begin` checkpoints that stack and
-    /// moves it into a root fiber; `finish` hands the fiber's stack back to the
-    /// Session, first restoring the checkpoint unless the unit committed. Every
-    /// way out of a root unit passes through `finish`, so no failure path can
-    /// forget the restore.
+    /// A root unit that runs on the Session's persistent stack. A root unit is
+    /// the only kind of unit whose restored stack a program can read
+    /// afterward.
+    ///
+    /// 1. `begin` saves a checkpoint of the Session stack and moves the stack
+    ///    into a root fiber.
+    /// 2. `finish` restores the checkpoint, unless the unit committed, and
+    ///    then moves the fiber's stack back to the Session.
+    ///
+    /// Every way out of a root unit passes through `finish`, so no failure
+    /// path can skip the restore.
     const RootTransaction = struct {
         core: *SessionCore,
         checkpoint: heap.OwnedValueBuffer,
@@ -620,7 +680,7 @@ pub const Session = enum(usize) {
             core.inherited,
             &root_never_cancelled,
             .{ .root = .{ .scheduler = core.scheduler.worker(), .scope = &core.root_tasks } },
-            .{ .scope = core.environment.sessionScopeId() },
+            .{ .root = core.environment.sessionRootId() },
         );
         return fiber;
     }
@@ -634,9 +694,10 @@ pub const Session = enum(usize) {
         fiber.deinit();
     }
 
-    /// Resolve one already validated module name through the ordinary loader
-    /// without invoking an export. Errors stay reified so the CLI can report
-    /// the same language diagnostic an ordinary qualified lookup would.
+    /// Loads the module `name` through the ordinary loader, without calling
+    /// any of its words. The caller must already have validated `name`. A
+    /// failure is returned as an error value, so that the CLI can report the
+    /// same diagnostic that an ordinary qualified lookup would report.
     fn loadModule(
         self: *Session,
         name: intern.ModuleName,
@@ -657,8 +718,8 @@ pub const Session = enum(usize) {
             try list.fromValuesGeneric(core.allocator(), &.{}),
         );
         defer root.deinit();
-        // Loading publishes registrations and leaves the Session stack as it
-        // was, so this unit never commits.
+        // Loading publishes registrations and must leave the Session stack as
+        // it was, so this unit never commits.
         var transaction = try RootTransaction.begin(core);
         defer transaction.finish();
         const fiber = &transaction.fiber;
@@ -678,10 +739,11 @@ pub const Session = enum(usize) {
         return .ok;
     }
 
-    /// Advance loading the project root's source files by at most one file
-    /// observation and one ordinary source load, scanning the search path
-    /// first if no lookup has. Cursor authority remains inside SessionCore,
-    /// so a host cannot retain a catalog borrow past Session teardown.
+    /// Advances the loading of the project root's source files. Each call
+    /// inspects at most one file and loads at most one source file. If no
+    /// lookup has scanned the search path yet, the first call scans it. The
+    /// cursor stays inside SessionCore, so a host cannot keep a borrowed
+    /// pointer into the catalog after the Session is destroyed.
     pub fn advanceLocalPreload(self: *Session) error{OutOfMemory}!LocalPreloadProgress {
         const core = self.coreState();
         if (core.local_preload == .idle) {
@@ -718,9 +780,10 @@ pub const Session = enum(usize) {
         };
     }
 
-    /// Completion intentionally suppresses loader failures, but it still uses
-    /// the same public module-load path so there is one ownership contract for
-    /// the produced error value.
+    /// Loads a module for completion, and returns whether the module is
+    /// available. Completion deliberately ignores loader failures. However,
+    /// it uses the same module-load path as other callers, so that the error
+    /// value has one ownership contract.
     fn loadModuleForObservation(
         self: *Session,
         namespace: []const u8,
@@ -749,9 +812,10 @@ pub const Session = enum(usize) {
         const allocator = self.coreState().allocator();
         return .fromOwned(allocator, try printer.toOwnedString(allocator, item));
     }
-    /// Runs one blocking observation turn without exposing environment,
-    /// registry, or reclamation authority. The rendered result owns no lease
-    /// and can therefore outlive this Session.
+    /// Returns the completion candidates for `prefix`. It runs one blocking
+    /// turn without giving the caller access to the environment, the
+    /// registry, or the release domain. The result holds no lease, so it can
+    /// outlive this Session.
     pub fn completionCandidates(
         self: *Session,
         prefix: []const u8,
@@ -769,9 +833,10 @@ pub const Session = enum(usize) {
         if (dot) |separator| {
             const namespace_bytes = prefix[0..separator];
             const word_prefix = prefix[separator + 1 ..];
-            // Observation has already resolved the cold module through the
-            // ordinary loader, so completion sees one authoritative published
-            // generation regardless of transport or prior execution.
+            // `loadModuleForObservation` has already loaded the module
+            // through the ordinary loader. Therefore completion reads the
+            // module's current generation, however the module was supplied and
+            // whatever ran before.
             if (lookupInterned(namespace_bytes)) |namespace_id| {
                 if (intern.moduleName(namespace_id) catch null) |module_name| {
                     var acquisition = core.registry.acquireCursor(module_name);
@@ -805,15 +870,17 @@ pub const Session = enum(usize) {
             .item => |name| if (std.mem.startsWith(u8, intern.get(name), prefix))
                 try found.append(name),
         };
-        // An embedded module resolves on first mention, so it is a real
-        // completion before anything has loaded it. The registry knows only
-        // the ones already published, which made the stdlib appear to exist
-        // only after you had already typed its name in full once.
+        // An embedded module is loaded the first time a program refers to
+        // it, so its name is a valid completion before anything has loaded
+        // it. The registry contains only the modules already published.
+        // Therefore the embedded names are added here; otherwise a
+        // standard-library module would appear in completion only after the
+        // user had typed its full name once.
         const embedded = stdlib.names();
         var embedded_ids: [embedded.len]?u32 = @splat(null);
-        for (embedded, &embedded_ids) |name, *slot| {
+        for (embedded, &embedded_ids) |name, *maybe_id| {
             if (!std.mem.startsWith(u8, name, prefix)) continue;
-            slot.* = intern.intern(name) catch null;
+            maybe_id.* = intern.intern(name) catch null;
         }
         var namespaces = core.registry.namespaceCursor();
         defer namespaces.deinit();
@@ -822,31 +889,35 @@ pub const Session = enum(usize) {
             .complete => break,
             .item => |name| {
                 const id = name;
-                // A registered stdlib name is offered once, by the registry.
-                for (&embedded_ids) |*slot| {
-                    if (slot.* == id) slot.* = null;
+                // A standard-library name that is already registered is
+                // listed once, from the registry.
+                for (&embedded_ids) |*maybe_id| {
+                    if (maybe_id.* == id) maybe_id.* = null;
                 }
                 if (std.mem.startsWith(u8, intern.get(id), prefix)) try found.append(id);
             },
         };
-        for (embedded_ids) |slot| if (slot) |id| try found.append(id);
+        for (embedded_ids) |maybe_id| if (maybe_id) |id| try found.append(id);
         return materializeCompletion(core.allocator(), &found, null);
     }
-    /// Capabilities the REPL editor is given. It never receives the Session,
-    /// the console, a writer, or a byte slice it could turn into a control
-    /// sequence; the operations it can perform are the ones on these types.
+    /// Returns the terminal capability for the REPL editor. The editor never
+    /// receives the Session, the console, a writer, or a byte slice that it
+    /// could turn into a control sequence. It can perform only the
+    /// operations on `EditorTerminal` and `CompletionObserve`.
     ///
-    /// Both are rooted in the heap-stable core rather than in this handle,
-    /// which is explicitly movable. A capability that captured the handle's
-    /// address would dangle the moment the Session value was moved.
+    /// Both capabilities hold the address of the core, which is stored on the
+    /// heap and never moves, instead of the address of this handle, which
+    /// can move. A capability that held the handle's address would become
+    /// invalid as soon as the Session value was moved.
     pub fn editorTerminal(self: *const Session) EditorTerminal {
         return @fromBackingInt(@intCast(@backingInt(self.*)));
     }
     pub fn completionObserve(self: *const Session) CompletionObserve {
         return @fromBackingInt(@intCast(@backingInt(self.*)));
     }
-    /// Releases a value returned by this Session into its reclamation domain.
-    /// The value must not be used afterward; traversal remains scheduler-owned.
+    /// Releases a value that this Session returned, into the Session's
+    /// release domain. The caller must not use the value afterward. The
+    /// scheduler performs any traversal that the release needs.
     pub fn release(self: *Session, item: Value) void {
         self.coreState().releaseDomain().releaseValue(item);
     }
@@ -889,12 +960,13 @@ pub const Session = enum(usize) {
     fn schedulerTimerEntryCountForTest(self: *Session) usize {
         return self.coreState().scheduler.timerEntryCount();
     }
-    /// Advance a `manual` monotonic clock by whole milliseconds. Pending
-    /// sleeps and deadlines whose instant is reached become ready through the
-    /// ordinary timer path. The call returns once the clock has moved, not
-    /// once those wakes deliver; observe delivery through `task.await`. Refused for
-    /// a host clock, and with `Overflow` — the clock unchanged — when the sum
-    /// would leave the clock's range.
+    /// Advances a `manual` monotonic clock by whole milliseconds. Pending
+    /// sleeps and deadlines whose time has been reached become ready through
+    /// the ordinary timer path. The call returns after the clock has changed,
+    /// not after the woken tasks run, so a test checks for delivery with
+    /// `task.await`. Returns `HostClock` if the clock is a host clock.
+    /// Returns `Overflow`, and leaves the clock unchanged, if the sum would
+    /// be outside the clock's range.
     fn advanceManualClockForTest(
         self: *Session,
         milliseconds: u64,
@@ -902,9 +974,10 @@ pub const Session = enum(usize) {
         return self.coreState().scheduler.advanceManualClock(milliseconds);
     }
 
-    // Test-only controls and observations: each exists in a test build and is a
-    // compile error anywhere else, so the application cannot inject values into
-    // or steer a running Session from outside.
+    // Test-only controls and inspection functions. Each one exists in a test
+    // build and is a compile error in any other build, so the application
+    // cannot inject values into a running Session or control it from
+    // outside.
     pub const renderValue = testOnly(renderValueForTest);
     pub const stackItems = testOnly(stackItemsForTest);
     pub const pushBorrowed = testOnly(pushBorrowedForTest);
@@ -914,31 +987,35 @@ pub const Session = enum(usize) {
     pub const advanceManualClock = testOnly(advanceManualClockForTest);
 };
 
-/// Observation surface present only in a separately compiled counter artifact.
-/// Ordinary runtime and test modules receive an empty namespace, leaving
-/// Session representation inspection unavailable.
+/// Functions that read execution counters. They exist only in a separately
+/// compiled build that counts these metrics. The ordinary runtime and test
+/// builds receive an empty namespace, so they cannot inspect the Session's
+/// representation.
 pub const RootExecutionObservation = if (machine.root_execution_metrics_enabled) struct {
     pub fn last(runtime: *const Session) machine.RootExecutionMetrics {
         return runtime.coreState().last_root_execution_metrics;
     }
 } else struct {};
 
-/// Terminal authority for the line editor: prompts, named effects, candidate
-/// lists, and — only where the row can actually be measured — single-row
-/// redraw. There is no operation that emits program output or accepts
-/// caller-supplied control bytes, so their absence is a fact about the type
-/// rather than a rule someone has to remember.
+/// The line editor's access to the terminal: prompts, terminal actions such
+/// as a bell, candidate lists, and, only where the row width can be measured,
+/// redrawing a single row. The type has no operation that writes program
+/// output or that accepts control bytes from the caller. Therefore the type
+/// enforces that restriction, and no one has to remember it as a rule.
 ///
-/// The payload is the heap-stable core, which is what makes the capability
-/// outlive moves of the Session handle that minted it.
+/// The value is the address of the core, which is stored on the heap and
+/// never moves. For this reason the capability remains valid after the
+/// Session handle that created it is moved.
 pub const EditorTerminal = enum(usize) {
     _,
 
     fn owner(self: EditorTerminal) Session {
         return @fromBackingInt(@intCast(@backingInt(self)));
     }
-    /// Single-row editing needs a measured row. Null means the caller must use
-    /// the canonical reader; no width is ever invented on its behalf.
+    /// Returns the row capability, or null if the row width cannot be
+    /// measured. Single-row editing needs a measured row width. If this
+    /// returns null, the caller must use the canonical reader, because no
+    /// width is ever assumed for it.
     pub fn row(self: EditorTerminal) ?RowTerminal {
         return switch (console_api.geometry()) {
             .known => |columns| .{ .terminal = self, .columns = columns },
@@ -962,7 +1039,8 @@ pub const EditorTerminal = enum(usize) {
     }
 };
 
-/// Row drawing, reachable only from a measured row width.
+/// The capability to redraw a row. Code can obtain it only from a measured
+/// row width.
 pub const RowTerminal = struct {
     terminal: EditorTerminal,
     columns: console_api.Columns,
@@ -977,8 +1055,9 @@ pub const RowTerminal = struct {
     }
 };
 
-/// Name observation for completion. It can render matching names and nothing
-/// else: no environment, registry, intern, or reclamation authority.
+/// The capability to list names for completion. It can render matching names
+/// and nothing else. It gives no access to the environment, the registry,
+/// the intern table, or the release domain.
 pub const CompletionObserve = enum(usize) {
     _,
 
@@ -1127,7 +1206,8 @@ fn argumentsValue(
     return list.fromValuesGeneric(allocator, items);
 }
 
-/// The text of the symbol a failure dictionary holds under `name`.
+/// Returns the text of the symbol that a failure dictionary stores under
+/// `name`.
 fn dictSymbol(
     allocator: std.mem.Allocator,
     dictionary: Value,
@@ -1148,7 +1228,8 @@ test "invocation effects: completion owns immediate deferred nested and failing 
             terminal: completion.Completion = .{},
             first: bool = true,
 
-            /// Polls while its operation runs; its cleanup must finish under cancellation.
+            /// The driver checks for cancellation itself while its operation
+            /// runs, because its cleanup must finish even after cancellation.
             pub const cancellation: machine.DriverCancellation = .own;
 
             pub fn advance(fiber: *machine.Fiber, self: *@This()) machine.MachineError!machine.WorkProgress {
@@ -1157,10 +1238,10 @@ test "invocation effects: completion owns immediate deferred nested and failing 
             pub fn advanceOperation(self: *@This(), fiber: *machine.Fiber) machine.MachineError!completion.Progress {
                 if (self.first) {
                     self.first = false;
-                    _ = fiber.workBudget().take(fiber.remainingKernelFuel() -| 8);
+                    _ = fiber.workBudget().take(fiber.remainingKernelBudget() -| 8);
                     return .yielded;
                 }
-                if (fiber.remainingKernelFuel() < machine.kernel_poll_quantum / 2)
+                if (fiber.remainingKernelBudget() < machine.kernel_poll_quantum / 2)
                     return fiber.fail(.user, "host yield retained its worker turn");
                 return .{ .output = .{ .int = 11 } };
             }
@@ -1256,11 +1337,11 @@ test "invocation effects: completion owns immediate deferred nested and failing 
             try fiber.startDriver(Driver{ .mode = .exhausted_chain, .remaining = 0 });
         }
         fn freshTurn(fiber: *machine.Fiber) machine.MachineError!void {
-            if (fiber.remainingKernelFuel() < 128) return fiber.fail(.user, "successor ran without a fresh allowance");
+            if (fiber.remainingKernelBudget() < 128) return fiber.fail(.user, "successor ran without a fresh allowance");
             try fiber.pushOwned(.{ .int = 1 });
         }
         fn shortTurn(fiber: *machine.Fiber) machine.MachineError!void {
-            _ = fiber.workBudget().take(fiber.remainingKernelFuel() -| 100);
+            _ = fiber.workBudget().take(fiber.remainingKernelBudget() -| 100);
         }
         fn nested(fiber: *machine.Fiber) machine.MachineError!void {
             var body = try fiber.popQuotation();
@@ -1280,10 +1361,11 @@ test "invocation effects: completion owns immediate deferred nested and failing 
         .diagnostics = &output.writer,
     }), .cooperative, .evaluate);
     defer runtime.deinit();
-    // Publish through the production candidate/registration boundary. Only
-    // setup uses the owning registry; assertions observe public Session output.
+    // The module is published through the same candidate and registration
+    // path as in production. Only the setup uses the registry directly. The
+    // assertions check only the public Session output.
     const registry = &runtime.coreState().registry;
-    var candidate = try modules.Registry.BuiltinCandidateCursor.init(registry, try runtime.coreState().environment.moduleScope(try intern.internModuleName("probe")), .ordinary, .{ .doc = "Scheduler probe words.", .words = &.{
+    var candidate = try modules.Registry.BuiltinCandidateCursor.init(registry, try runtime.coreState().environment.moduleRoot(try intern.internModuleName("probe")), .ordinary, .{ .doc = "Scheduler probe words.", .words = &.{
         .{ .name = "immediate", .primitive = Probe.immediate, .effect = "-- n", .doc = "Return one number." },
         .{ .name = "host-yield", .primitive = Probe.hostYield, .effect = "-- n", .doc = "Yield without parking before returning a number." },
         .{ .name = "empty", .primitive = Probe.empty, .effect = "-- n", .doc = "Violate the output contract immediately." },
@@ -1375,7 +1457,7 @@ test "port writes share the remaining turn allowance with boxed byte encoding" {
             }
         };
         pub fn write(self: *@This(), fiber: *machine.Fiber, _: WritePermit, bytes: []const u8) machine.MachineError!@import("port_transfer.zig").WriteProgress {
-            if (bytes.len == 0 or bytes.len > fiber.remainingKernelFuel())
+            if (bytes.len == 0 or bytes.len > fiber.remainingKernelBudget())
                 return fiber.fail(.user, "write exceeds remaining allowance");
             self.counts.calls += 1;
             self.counts.written += bytes.len;

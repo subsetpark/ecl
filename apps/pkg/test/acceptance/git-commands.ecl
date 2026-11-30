@@ -77,7 +77,7 @@
  `reproduce-old defp
 
  ### defp moved
- (-- : "Honor the old lock until an explicit update, and preserve state on unavailable commits.")
+ (-- : "Keep the old lock until an explicit update, and preserve state on unavailable commits.")
  (`cwd "ecl.lock" fs.read-text
   ["sync" "--offline"] command
   `cwd "ecl.lock" fs.read-text equal

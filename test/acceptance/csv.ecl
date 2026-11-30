@@ -1,7 +1,7 @@
-# DoD-26: RFC 4180 parsing and canonical emission over a corpus holding CRLF
-# and LF records, empty fields, a header-looking first row,
-# leading-zero text, a semicolon, an embedded comma, an embedded newline, and
-# an escaped quote.
+# RFC 4180 parsing and canonical emission over a corpus that holds CRLF and LF
+# records, empty fields, a first row that looks like a header, leading-zero
+# text, a semicolon, an embedded comma, an embedded newline, and an escaped
+# quote.
 `cwd "test/acceptance/csv-corpus.csv" fs.read-text `corpus set
 
 # Every record is a row of text fields; nothing is converted.
@@ -22,7 +22,7 @@ rows csv.emit csv.parse rows match? io.pp
 "" csv.parse len io.pp
 "" csv.parse csv.emit len io.pp
 
-# Malformed quoting is `parse; invalid rows are `type or `shape.
+# Malformed quoting raises `parse, and invalid rows raise `type or `shape.
 ("\"unclosed" csv.parse) @attempt `err at `kind at io.pp
 ("a\"b" csv.parse) @attempt `err at `kind at io.pp
 (5 csv.parse) @attempt `err at `kind at io.pp
@@ -30,7 +30,7 @@ rows csv.emit csv.parse rows match? io.pp
 (5 wrap csv.emit) @attempt `err at `kind at io.pp
 ([] wrap csv.emit) @attempt `err at `kind at io.pp
 
-# Ragged records are `shape; a blank record is one empty field.
+# Ragged records raise `shape, and a blank record is one empty field.
 ("a,b\nc" csv.parse) @attempt `err at `kind at io.pp
 ("a,b\n\n" csv.parse) @attempt `err at `kind at io.pp
 "a\n\n" csv.parse io.pp

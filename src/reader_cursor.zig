@@ -1,6 +1,7 @@
-//! Scheduler-owned reader continuation. Every source, token, container, and
-//! materialization transition is explicit so no native parser stack survives
-//! a scheduler slice.
+//! The reader, implemented as a cursor that the scheduler advances in bounded
+//! steps. Each transition over the source, a token, a container, or the
+//! construction of a value is an explicit state in the cursor. As a result,
+//! no state of the reader lives on the native call stack between two steps.
 const std = @import("std");
 const value = @import("value.zig");
 const env = @import("env.zig");
@@ -48,7 +49,7 @@ const Token = struct {
 const SourceProgress = union(enum) { pending, complete, incomplete: reader.Incomplete };
 const TokenizeProgress = SourceProgress;
 const Mode = enum { validate, main, comment, atom, atom_delimited, string, character, character_unicode, complete };
-/// The most ASCII bytes one validation transition passes.
+/// The maximum number of ASCII bytes that one validation transition accepts.
 const ascii_run = 64;
 
 const Tokenizer = struct {
@@ -106,9 +107,10 @@ const Tokenizer = struct {
         );
         self.mode = .main;
     }
-    /// Runs transitions until one finishes the source or the budget is spent.
-    /// Each transition costs one unit, so a step stays bounded while the
-    /// layers above pay their dispatch once per budget, not once per byte.
+    /// Runs transitions until one of them finishes the source or the work
+    /// budget is exhausted. Each transition costs one unit of the budget. As
+    /// a result, one call does bounded work, and the callers above dispatch
+    /// once per budget instead of once per byte.
     fn advance(self: *Tokenizer, diag: *reader.Diag, work: *poll.WorkBudget) (error{ OutOfMemory, Parse })!TokenizeProgress {
         while (work.spend()) {
             const progress = try self.step(diag);
@@ -117,8 +119,8 @@ const Tokenizer = struct {
         return .pending;
     }
 
-    /// One transition: a codepoint validated, a character consumed, or a
-    /// token finished.
+    /// Performs one transition: it validates a codepoint, consumes a
+    /// character, or finishes a token.
     fn step(self: *Tokenizer, diag: *reader.Diag) (error{ OutOfMemory, Parse })!TokenizeProgress {
         switch (self.mode) {
             .validate => {
@@ -126,9 +128,9 @@ const Tokenizer = struct {
                     self.mode = self.resume_mode;
                     return .pending;
                 }
-                // ASCII needs no decoding, so one transition passes a run of
-                // it, at most `ascii_run` bytes; anything else is checked one
-                // sequence at a time.
+                // ASCII needs no decoding, so one transition accepts a run of
+                // ASCII bytes, at most `ascii_run` of them. Every other byte
+                // sequence is checked one UTF-8 sequence at a time.
                 if (self.source[self.validate_index] < 0x80) {
                     const end = @min(self.source.len, self.validate_index + ascii_run);
                     while (self.validate_index != end and self.source[self.validate_index] < 0x80)
@@ -223,8 +225,9 @@ const Tokenizer = struct {
                 if (next == null or lexer.isTokenBoundary(next.?) or next.? == ';' or next.? == '|') {
                     try self.finishAtom();
                 } else if (next.? == '\'') {
-                    // A delimited segment opens only where a segment starts:
-                    // at the token's start (after a quote) or after a dot.
+                    // A delimited segment may open only where a segment
+                    // starts: at the token's start (after a backtick) or
+                    // after a dot.
                     const here = self.cursor.byteIndex();
                     if (here != self.token_start and self.source[here - 1] != '.') {
                         diag.set(self.cursor.span(), "`'` may only open a symbol segment");
@@ -235,10 +238,10 @@ const Tokenizer = struct {
                 } else _ = self.bump();
                 return .pending;
             },
-            // Inside `'...'` every character but the closing quote is part of
-            // the segment; the symbol grammar then rejects what cannot be
-            // spelled. The token keeps its delimiters, and the atom builder
-            // strips them from the spelling.
+            // Inside `'...'`, every character except the closing quote belongs
+            // to the segment. Afterwards, the symbol grammar rejects any
+            // segment that is not a valid spelling. The token keeps its
+            // delimiters, and the atom builder removes them from the spelling.
             .atom_delimited => {
                 const next = self.cursor.peek() orelse {
                     diag.set(self.token_span, "unterminated `'` symbol segment");
@@ -288,7 +291,7 @@ const Tokenizer = struct {
                 return .pending;
             },
             .string => {
-                // A run of plain text moves in one step, a bounded block of it.
+                // One step consumes a bounded run of plain string text.
                 if (!self.string_escaped and self.cursor.skipStringRun(64) != 0) return .pending;
                 const next = self.cursor.peek() orelse return .{ .incomplete = .{
                     .message = if (self.string_escaped)
@@ -324,19 +327,23 @@ const Tokenizer = struct {
 
 /// The lexical state of a cursor at the end of a source prefix.
 pub const LexicalContext = union(enum) {
-    /// Inside string, character-literal, or comment text, or after source the
-    /// tokenizer rejects. Nothing may be spliced in here.
+    /// The position is inside a string, a character literal, or a comment, or
+    /// it follows source that the tokenizer rejects. A caller must not insert
+    /// text at this position.
     inert,
-    /// In code, with an atom in progress starting at this byte offset.
+    /// The position is in code, inside an unfinished atom that starts at this
+    /// byte offset.
     atom: usize,
-    /// In code at a token boundary, so there is no partial name.
+    /// The position is in code at a token boundary, so no partial name
+    /// precedes it.
     boundary,
 };
 
-/// The tokenizer's state after some prefix of a submission. Private, because a
-/// checkpoint is only meaningful beside the bytes that produced it; the pair
-/// is exposed as `PendingSubmission` so the two cannot be supplied separately or
-/// forged from a literal.
+/// The tokenizer's state after some prefix of a submission. The type is
+/// private because a checkpoint is meaningful only together with the bytes
+/// that produced it. The module exposes the pair only as `PendingSubmission`,
+/// so a caller cannot supply the two separately or construct a checkpoint from
+/// a literal.
 const LexicalCheckpoint = union(enum) {
     lexing: struct { mode: Mode, string_escaped: bool, character_first: bool },
     /// The submission already contains source the reader rejects.
@@ -367,9 +374,10 @@ fn snapshot(tokenizer: *const Tokenizer) LexicalCheckpoint {
     } };
 }
 
-/// Extend a checkpoint over more of the same submission. Callers append a
-/// physical line and advance once, so the cost across a whole submission is
-/// linear in its length rather than quadratic in the number of lines.
+/// Returns the checkpoint after `source`, which continues the same submission
+/// from `checkpoint`. Callers append one physical line and call this once for
+/// it. As a result, the total cost over a whole submission is linear in its
+/// length, instead of quadratic in the number of lines.
 fn advanceLexical(checkpoint: LexicalCheckpoint, source: []const u8) LexicalCheckpoint {
     var diag: reader.Diag = .{};
     var tokenizer = resumed(checkpoint, source) orelse return .rejected;
@@ -380,9 +388,10 @@ fn advanceLexical(checkpoint: LexicalCheckpoint, source: []const u8) LexicalChec
     return snapshot(&tokenizer);
 }
 
-/// Where a cursor at the end of `source` sits, given the submission's checkpoint.
-/// The tokenizer finishes an in-progress atom when it runs out of input, so
-/// the walk stops on the step before that and reads the live mode instead.
+/// Returns the lexical context at the end of `source`, which continues the
+/// submission from `checkpoint`. The tokenizer finishes an unfinished atom when
+/// it runs out of input. Therefore this loop stops one step before that
+/// happens, and it reads the tokenizer's current mode instead.
 fn lexicalContext(checkpoint: LexicalCheckpoint, source: []const u8) LexicalContext {
     var diag: reader.Diag = .{};
     var tokenizer = resumed(checkpoint, source) orelse return .inert;
@@ -404,10 +413,11 @@ const PendingSubmissionBacking = struct {
     checkpoint: LexicalCheckpoint = .initial,
 };
 
-/// The source accumulated for the submission being typed, together with the
-/// tokenizer state at its end. The two are one opaque value because a state
-/// paired with the wrong bytes is exactly the defect this replaces, and
-/// because only the reader can produce a state that describes them.
+/// The source accumulated for the submission that the user is typing,
+/// together with the tokenizer state at its end. The two form one opaque value
+/// for two reasons. First, a state paired with the wrong bytes gives wrong
+/// results, and an opaque pair prevents that pairing. Second, only the reader
+/// can produce a state that describes the bytes.
 pub const PendingSubmission = enum(usize) {
     _,
 
@@ -432,10 +442,12 @@ pub const PendingSubmission = enum(usize) {
     pub fn isEmpty(self: PendingSubmission) bool {
         return self.state().text.len() == 0;
     }
-    /// Append a physical line and its newline, then extend the state over
-    /// exactly those bytes. The storage owns and reserves before it writes, so
-    /// `line` may be a slice of this submission's own source and a failure
-    /// leaves the state describing exactly the bytes the submission still holds.
+    /// Appends a physical line and a newline, and then extends the tokenizer
+    /// state over exactly those bytes. The text buffer copies the new bytes
+    /// into storage that it owns, and reserves capacity before it writes.
+    /// Therefore `line` may be a slice of this submission's
+    /// own source, and after a failure the state still describes exactly the
+    /// bytes that the submission holds.
     pub fn appendLine(self: PendingSubmission, line: []const u8) error{OutOfMemory}!void {
         const owned = self.state();
         const start = owned.text.len();
@@ -447,9 +459,10 @@ pub const PendingSubmission = enum(usize) {
         owned.text.remove(0, owned.text.len());
         owned.checkpoint = .initial;
     }
-    /// Where a cursor at the end of `line_prefix` sits, continuing from this
-    /// submission. Only the new bytes are scanned, so asking costs the line rather
-    /// than everything typed before it.
+    /// Returns the lexical context at the end of `line_prefix`, which
+    /// continues this submission. The function scans only `line_prefix`, so
+    /// its cost depends on the length of the line and not on everything typed
+    /// before it.
     pub fn contextAfter(self: PendingSubmission, line_prefix: []const u8) LexicalContext {
         return lexicalContext(self.state().checkpoint, line_prefix);
     }
@@ -459,12 +472,12 @@ const ScalarProgress = poll.Progress(Value);
 const AtomBuilder = struct {
     token: Token,
     allocator: std.mem.Allocator,
-    /// The token spells a segment as `'...'`, so it is a symbol whatever its
-    /// characters look like, and its spelling is the token without the
+    /// Whether the token writes a segment as `'...'`. Such a token is a symbol
+    /// regardless of its characters, and its spelling is the token without the
     /// delimiters.
     delimited: bool,
-    /// The scope the symbols this atom yields were written in — the reading
-    /// fiber's.
+    /// The linker for the root that this atom was written in, which is the
+    /// reading fiber's root. It links the symbols that the atom produces.
     symbol_linker: ?env.SymbolLinker,
     classifier: ?lexer.ClassifyCursor = null,
     classification: ?lexer.Classification = null,
@@ -472,15 +485,19 @@ const AtomBuilder = struct {
     spelling: ?[]u8 = null,
     inserter: ?intern.InternInsertionCursor = null,
     marker_index: usize = 0,
-    /// Runtime capabilities print an unreadable marker, and this is the one
-    /// place source recognizes them so every capability rejects identically.
-    /// `<module>` is one exact spelling; `<task:N>` needs its digits scanned,
-    /// which is why recognition is a cursor step rather than a comparison.
+    /// The kind of runtime display marker that the token may be. Tasks, ports,
+    /// and addresses print as markers such as `<task:N>` that the reader
+    /// refuses. This is the only place where the reader recognizes them, so
+    /// every such marker fails with the same kind of error. Recognition must
+    /// scan the digits of `N`, so it is a cursor step and not a single
+    /// comparison.
     marker: enum { none, task_digits, port_digits, address_digits },
-    /// The atom is a quote's symbol: its occurrence pushes the symbol when run.
+    /// Whether the atom is the symbol of a backtick quote. When it runs, its
+    /// word occurrence pushes the symbol.
     quoted: bool = false,
-    /// The atom is a slot, which reads as an occurrence of its own spelling
-    /// for its list's lowering to replace; no symbol is spelled that way.
+    /// Whether the atom is a slot. The reader reads a slot as a word occurrence
+    /// of its own spelling, and the lowering of its list later replaces that
+    /// occurrence. No symbol has a slot's spelling.
     slot: bool = false,
 
     fn initQuoted(token: Token, allocator: std.mem.Allocator, symbol_linker: ?env.SymbolLinker) AtomBuilder {
@@ -573,13 +590,13 @@ const AtomBuilder = struct {
         };
         return switch (try self.inserter.?.advance()) {
             .pending => .pending,
-            // The fiber that read this text is the scope the symbol was
-            // written in, whichever position it ends up occupying.
+            // The symbol was written in the root of the fiber that reads this
+            // text, regardless of the position that the symbol ends up in.
             .complete => |id| result: {
                 const link = if (self.symbol_linker) |linker| try linker.link(id) else 0;
                 break :result .{ .complete = .{ .symbol = .{
                     .name = id,
-                    .slot = if (self.quoted) link | value.quote_flag else link,
+                    .link = if (self.quoted) link | value.quote_flag else link,
                 } } };
             },
         };
@@ -624,8 +641,9 @@ const AtomBuilder = struct {
     }
 };
 
-/// A string literal's codepoints. The string keeps one source position, its
-/// own, in its enclosing list; its characters are data and record none.
+/// The builder for a string literal's codepoints. The enclosing list records
+/// one source position for the whole string. The string's characters are data,
+/// so they record no source positions.
 const StringBuilder = struct {
     allocator: std.mem.Allocator,
     token: Token,
@@ -641,7 +659,8 @@ const StringBuilder = struct {
         },
     };
     const Parsing = struct {
-        /// Over the token's body, positioned in source coordinates.
+        /// A lexer cursor over the token's body, with source line and column
+        /// coordinates.
         cursor: lexer.Cursor,
         codepoints: CodepointList,
         unicode: Unicode = .ordinary,
@@ -651,8 +670,9 @@ const StringBuilder = struct {
         }
     };
     const State = union(enum) {
-        /// Checking whether the body is plain ASCII with no escapes, the
-        /// common case, which copies straight into a one-byte string.
+        /// The builder is checking whether the body is plain ASCII with no
+        /// escapes. In that common case, the body is copied directly into a
+        /// string with one byte per character.
         ascii_scan: struct { index: usize = 0 },
         ascii_fill: struct { index: usize = 0, builder: heap.AnyListBuilder },
         parsing: Parsing,
@@ -708,8 +728,8 @@ const StringBuilder = struct {
             .codepoints = .init(self.allocator),
         } };
     }
-    /// The length of the run at the front of `bytes` that a string literal
-    /// stores as written: ASCII other than the escape character.
+    /// Returns the length of the prefix of `bytes` that a string literal
+    /// stores unchanged: ASCII bytes other than the escape character.
     fn plainPrefix(bytes: []const u8) usize {
         const lanes = 16;
         const Lane = @Vector(lanes, u8);
@@ -802,7 +822,8 @@ const StringBuilder = struct {
         try append(parsing, codepoint);
         return .pending;
     }
-    /// Gathering codepoints takes further budget units, one a codepoint.
+    /// Advances the builder by one transition. Gathering codepoints charges
+    /// further units to `work`, one unit per codepoint.
     fn advance(
         self: *StringBuilder,
         releases: *heap.ReleaseDomain,
@@ -810,9 +831,10 @@ const StringBuilder = struct {
         work: *poll.WorkBudget,
     ) (error{ OutOfMemory, Parse })!ScalarProgress {
         return switch (self.state) {
-            // Both the scan and the copy take one budget unit a byte, a block
-            // at a time, as the codepoint route takes one a codepoint. Each
-            // call has paid for one unit already, so it always moves.
+            // The scan and the copy each charge one budget unit per byte, in
+            // blocks, just as the codepoint path charges one unit per
+            // codepoint. The caller has already paid one unit for this call,
+            // so each call makes progress.
             .ascii_scan => |*scan| result: {
                 const body = self.token.bytes;
                 const end = scan.index + work.chunk(body.len - scan.index);
@@ -823,8 +845,9 @@ const StringBuilder = struct {
                 }
                 scan.index = end;
                 if (end != body.len) break :result .pending;
-                // Built before the state changes, so a failed allocation leaves
-                // the scan state rather than a fill state with no builder.
+                // The builder is created before the state changes. Therefore a
+                // failed allocation leaves the scan state in place instead of a
+                // fill state with no builder.
                 const builder = try heap.AnyListBuilder.initCode(
                     self.allocator,
                     .leaf_char1,
@@ -1001,7 +1024,8 @@ const Context = struct {
     body: FormList,
     names: NameList,
     locals: LocalsState,
-    /// The highest slot position written at this list's own level, 0 for none.
+    /// The highest slot position written at this list's top level, or 0 when
+    /// the list has no slots.
     slots: u2 = 0,
 
     fn init(allocator: std.mem.Allocator, kind: ContainerKind, start: Span, source_start: usize) Context {
@@ -1028,9 +1052,10 @@ const Context = struct {
     }
 };
 
-/// What every stage of one read shares, built once by the cursor that owns
-/// the read. The span table is not among them: its owner holds it by value
-/// and lends a pointer only once its own address is final.
+/// The state that every stage of one read shares. The cursor that owns the
+/// read builds it once. The span table is not part of it, because the span
+/// table's owner holds the table by value and passes out a pointer only after
+/// the owner's own address no longer changes.
 const Reading = struct {
     allocator: std.mem.Allocator,
     releases: *heap.ReleaseDomain,
@@ -1046,8 +1071,8 @@ const CollectionBuilder = struct {
     spans: *reader.SpanTable,
     state: State = .start,
 
-    /// Where a list's elements come from: the context's body, which keeps
-    /// owning them, or a locals lowering, which owns its output.
+    /// The source of a list's elements: either the context's body, which
+    /// continues to own them, or a locals lowering, which owns its output.
     const ElementSource = union(enum) {
         body: FormList.Iterator,
         lowered: struct { output: locals.Lowered, index: usize = 0 },
@@ -1185,7 +1210,8 @@ const CollectionBuilder = struct {
         self.context.retire(releases);
     }
 
-    /// Allocates a list's values and spans and starts gathering them.
+    /// Allocates the arrays for a list's values and spans, and then starts
+    /// gathering the elements into them.
     fn gatherElements(self: *CollectionBuilder, source: ElementSource, count: usize) error{OutOfMemory}!void {
         const values = try self.reading.allocator.alloc(Value, count);
         errdefer self.reading.allocator.free(values);
@@ -1193,8 +1219,9 @@ const CollectionBuilder = struct {
         self.state = .{ .gather_elements = .{ .source = source, .values = values, .spans = spans } };
     }
 
-    /// Each call is one paid transition; gathering elements, names, or pairs
-    /// takes further units from `work`, one an element.
+    /// Performs one transition, which the caller has already paid for.
+    /// Gathering elements, names, or pairs charges further units to `work`,
+    /// one unit per element.
     fn advance(self: *CollectionBuilder, work: *poll.WorkBudget) (error{ OutOfMemory, Parse })!CollectionProgress {
         return switch (self.state) {
             .start => result: {
@@ -1207,8 +1234,9 @@ const CollectionBuilder = struct {
                         locals.Name,
                         if (slots != 0) slots else self.context.names.count,
                     );
-                    // Slots bind every position up to the highest one written,
-                    // so `(.y)` binds two values and reads the top one.
+                    // Slots bind every position up to the highest one written.
+                    // For example, `(.y)` binds two values and pushes the top
+                    // one.
                     if (slots != 0) for (names, lexer.slot_spellings[0..slots]) |*name, spelling| {
                         name.* = .{ .bytes = spelling, .span = self.context.start };
                     };
@@ -1268,9 +1296,10 @@ const CollectionBuilder = struct {
                 },
             },
             .scan_lowered_spans => |*scan| result: {
-                // Skips non-list forms a unit each, the first on this paid
-                // transition; a failed allocation below leaves the scan state
-                // owning the output.
+                // Skips forms that are not lists, at one unit each. The first
+                // skip uses the unit already paid for this transition. If the
+                // allocation below fails, the scan state still owns the
+                // output.
                 const forms = scan.output.forms;
                 var paid = true;
                 while (scan.index != forms.len and forms[scan.index].value != .list) {
@@ -1508,8 +1537,9 @@ const ParserCursor = struct {
             .scalar => |*scalar| scalar,
             else => unreachable,
         };
-        // The builder runs until its scalar is done or the budget is spent, a
-        // unit a transition after the one this step was paid for.
+        // The builder runs until its scalar is complete or the budget is
+        // exhausted. The first transition uses the unit already paid for this
+        // step, and each later transition costs one more unit.
         const progress: ScalarProgress = while (true) {
             const next: ScalarProgress = switch (scalar.*) {
                 .atom => |*builder| try builder.advance(self.reading.diag),
@@ -1597,8 +1627,8 @@ const ParserCursor = struct {
         context.source_end = token.source_end;
         self.context_depth -= 1;
         self.state = .{ .collection = .init(self.reading, context, self.spans) };
-        // SAFETY: CollectionBuilder owns every allocation formerly held by
-        // `context`; the moved-from local is never observed again.
+        // SAFETY: the CollectionBuilder now owns every allocation that
+        // `context` held, and no code reads the moved-from local again.
         context = undefined;
     }
     fn processToken(self: *ParserCursor, token: Token) (error{ OutOfMemory, Parse })!void {
@@ -1618,8 +1648,9 @@ const ParserCursor = struct {
             return self.beginSlot(token, position);
         try self.beginScalar(token);
     }
-    /// A slot raises its list's slot count; see Forms. Its occurrence reads
-    /// like a symbol until the list's lowering replaces it.
+    /// Starts reading a slot. A slot raises its list's slot count, as the
+    /// Forms section of the specification describes. The reader reads the
+    /// slot like a symbol until the list's lowering replaces it.
     fn beginSlot(self: *ParserCursor, token: Token, position: u2) error{Parse}!void {
         const context = self.contexts.topPtr() orelse return self.failSlot(token, "is legal only in a list");
         switch (context.locals) {
@@ -1635,10 +1666,12 @@ const ParserCursor = struct {
         self.reading.diag.setFmt(token.span, "slot `{s}` " ++ message, .{token.bytes});
         return error.Parse;
     }
-    /// `` `x `` reads as one occurrence of the symbol `x` marked quoted: run,
-    /// it pushes the symbol, the value `(x) core.first` pushes; see Lexical
-    /// syntax. It links as a bare `x` would, so the symbol it pushes resolves
-    /// where it was written.
+    /// Starts reading a backtick quote. The reader reads `` `x `` as one word
+    /// occurrence of the symbol `x` with the quote flag set. When that
+    /// occurrence runs, it pushes the symbol, which is the same value that
+    /// `(x) core.first` pushes (see Lexical syntax in the specification). The
+    /// occurrence is linked as a bare `x` would be, so the symbol it pushes
+    /// resolves in the root where it was written.
     fn beginQuote(self: *ParserCursor, token: Token) error{Parse}!void {
         if (token.bytes.len == 0) {
             self.reading.diag.set(token.span, "quote is missing its symbol");
@@ -1668,8 +1701,8 @@ const ParserCursor = struct {
         self.state = .complete;
         return .complete;
     }
-    /// Runs transitions until the parse ends or the budget is spent, one unit
-    /// each.
+    /// Runs transitions until the parse ends or the budget is exhausted. Each
+    /// transition costs one unit.
     fn advance(self: *ParserCursor, work: *poll.WorkBudget) (error{ OutOfMemory, Parse })!ParseProgress {
         while (work.spend()) {
             const progress = try self.step(work);
@@ -1678,13 +1711,13 @@ const ParserCursor = struct {
         return .pending;
     }
 
-    /// One transition, already charged; bulk work inside it draws further
-    /// units from `work`.
+    /// Performs one transition, which the caller has already charged. Bulk
+    /// work inside the transition charges further units to `work`.
     fn step(self: *ParserCursor, work: *poll.WorkBudget) (error{ OutOfMemory, Parse })!ParseProgress {
         return switch (self.state) {
             .scalar => self.advanceScalar(work),
-            // Like a scalar, a container runs until it is built or the budget
-            // is spent.
+            // As with a scalar, a container's builder runs until the
+            // container is built or the budget is exhausted.
             .collection => |*collection| switch (while (true) {
                 const next = try collection.advance(work);
                 if (next != .pending or !work.spend()) break next;
@@ -1709,8 +1742,9 @@ const ParserCursor = struct {
 
 pub const ReadProgress = poll.Progress(reader.ReadResult);
 
-/// Owns the complete read pipeline. Advancing it once performs one bounded
-/// lexical, parse, lowering, provenance, or final-copy operation.
+/// The cursor that owns a whole read: tokenizing, parsing, locals lowering,
+/// provenance, and the final copy of the result. Each call to `advance`
+/// performs a bounded amount of that work.
 pub const ReadCursor = struct {
     reading: Reading,
     source_name: []const u8,
@@ -1770,8 +1804,9 @@ pub const ReadCursor = struct {
             return true;
         }
     };
-    /// The parsed program's owned copies, allocated together when the parse
-    /// ends and filled in budget-sized chunks.
+    /// The owned copies of the parsed program. They are allocated together
+    /// when the parse ends, and then filled in chunks sized by the work
+    /// budget.
     const CompleteBuild = struct {
         parser: ParserOwner,
         forms: heap.OwnedValueBuffer,
@@ -1935,8 +1970,8 @@ pub const ReadCursor = struct {
             .retired => unreachable,
         };
     }
-    /// Tokenizing, parsing, and copying the result draw from `work`, one unit
-    /// per transition, form, or byte.
+    /// Advances the read. Tokenizing, parsing, and copying the result charge
+    /// `work` one unit per transition, per form, or per byte.
     pub fn advance(self: *ReadCursor, work: *poll.WorkBudget) (error{ OutOfMemory, Parse })!ReadProgress {
         return switch (self.state) {
             .tokenize => |*tokenizer| switch (try tokenizer: {
@@ -1962,8 +1997,9 @@ pub const ReadCursor = struct {
                     break :result .{ .complete = .{ .incomplete = value_incomplete } };
                 },
                 .complete => result: {
-                    // Every owned copy is allocated in this one transition, so
-                    // a failure leaves the cursor parsed and nothing to free.
+                    // Every owned copy is allocated in this one transition.
+                    // Therefore, if an allocation fails, the cursor stays in the
+                    // parsed state and holds nothing new to free.
                     const output = &parser.cursor.output.?;
                     var forms = try heap.OwnedValueBuffer.init(self.reading.releases, output.count);
                     errdefer forms.deinit();
@@ -1985,8 +2021,9 @@ pub const ReadCursor = struct {
                 },
             },
             .build => |*build| result: {
-                // Forms one unit each, then the name and source bytes a unit a
-                // byte, as much of each as the budget pays for.
+                // Copies the forms at one unit each, and then the name and
+                // source bytes at one unit per byte, as far as the budget
+                // allows.
                 while (build.form_index != build.top.len) {
                     if (!work.spend()) break :result .pending;
                     const form = build.iterator.next().?;
@@ -2041,8 +2078,9 @@ pub const ReadCursor = struct {
     }
 };
 
-/// Copies as much of the rest of `origin` into `destination` as `work` pays
-/// for, a unit a byte; true once every byte is copied.
+/// Copies as much of the rest of `origin` into `destination` as `work`
+/// allows, at one unit per byte. Returns true when every byte has been
+/// copied.
 fn copyBytes(destination: []u8, origin: []const u8, index: *usize, work: *poll.WorkBudget) bool {
     const granted = work.take(destination.len - index.*);
     @memcpy(destination[index.*..][0..granted], origin[index.*..][0..granted]);

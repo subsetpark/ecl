@@ -1,7 +1,9 @@
-//! Exact, C-shaped wire contract shared by ecl and the `ecl-native` SDK.
+//! The binary interface between ecl and the `ecl-native` SDK. It uses C
+//! layout, and both sides must match it exactly.
 //!
-//! This pre-release contract does not negotiate record tails or capability
-//! versions. Every sized record and array stride must match this definition.
+//! The interface has not been released, so it does not negotiate extra fields
+//! at the end of a record or versions of a capability. Every record that
+//! carries its size, and every array stride, must match this definition.
 
 const builtin = @import("builtin");
 
@@ -11,11 +13,17 @@ pub const abi_version: u32 = 26;
 pub const max_error_message_bytes: u32 = 4096;
 pub const max_guest_scalar_bytes: u32 = 4096;
 pub const max_builder_slots: u32 = 1024;
+/// The largest continuation record that a native callback may keep across
+/// yields. A continuation record contains only scalar state, tagged scalar
+/// unions, and fixed buffers (the SDK rejects anything else at compile time).
+/// The ceiling is large enough for bulk decoding to keep its state without
+/// the extension holding any allocation authority.
 pub const max_continuation_state_bytes: u32 = 8192;
 pub const max_continuation_alignment: u32 = 64;
-/// How deep a nested input read may address. The bound is what keeps one
-/// `read_path` call constant-cost — and, for recursive formats, keeps a
-/// pathological document a bounded error instead of unbounded host work.
+/// The maximum number of steps in a `read_path` path. Because of this bound,
+/// one `read_path` call has bounded cost. For a recursive format, the bound
+/// also means that a deeply nested document produces an error after bounded
+/// work, instead of unbounded work in the host.
 pub const max_read_path_depth: u32 = 64;
 
 pub const CapabilityId = enum(u32) {
@@ -101,8 +109,6 @@ pub const max_port_state_bytes = 1 << 20;
 pub const max_port_lanes = 16;
 pub const PortCancellation = enum(u32) { close_resource, acknowledge, _ };
 
-/// Controller streams block only their private host controller. Zero bytes
-/// denotes request EOF or cancellation; failure is reported separately.
 pub const MessageBuildAction = enum(u32) { scalar = 0, copy_input = 1, copy_received = 2, list = 3, dictionary = 4, send = 7, result = 8, clear = 9, reply_endpoint = 10, child = 11, advance = 12, error_data = 13, bytes = 14, symbol_start = 15, symbol_chunk = 16, symbol_end = 17, prepare_failure = 18, _ };
 pub const ChildDependency = enum(u32) { independent, dependent, inherited, _ };
 pub const MessageBuildRequest = extern struct {
@@ -116,6 +122,10 @@ pub const MessageBuildRequest = extern struct {
     owner: EndpointOwner = .exchange,
     kind_identity: ?*const anyopaque = null,
 };
+/// The status of a read or write on a controller stream. A stream operation
+/// blocks only the host controller thread that is private to its resource. A
+/// read that returns zero bytes denotes end of file or cancellation of the
+/// request; a failure is reported through a separate status.
 pub const ControllerStatus = enum(u32) { ok, eof, cancelled, failed, out_of_memory, invalid, _ };
 pub const ControllerRead = extern struct { status: ControllerStatus, count: u32 = 0 };
 pub const ResourceLeaseLifetime = enum(u32) { initialization, resource, _ };
@@ -230,8 +240,9 @@ pub const BindingKind = enum(u32) { call, factory, operation, endpoint, _ };
 pub const EndpointTransport = enum(u32) { bytes, messages, _ };
 pub const EndpointDirection = enum(u32) { input, output, _ };
 pub const EndpointOwner = enum(u32) { resource, exchange, _ };
-/// Registration metadata contains private controller selectors, never ECL
-/// values. The host validates and seals it into module-instance capabilities.
+/// Registration metadata for one operation. It contains private controller
+/// selectors and never contains ECL values. The host validates the metadata
+/// and turns it into capabilities that belong to the module instance.
 pub const OperationBinding = extern struct {
     size: u32 = @sizeOf(OperationBinding),
     resource: u32,
@@ -351,10 +362,11 @@ pub const DictAtFn = *const fn (
     value_output: *ValueView,
 ) callconv(.c) HostStatus;
 /// Reads one value nested inside a declared aggregate input. `path` holds one
-/// step per level from the input's root: a list level is indexed directly,
-/// while a dict level addresses entry `n`'s key as `2 * n` and its value as
-/// `2 * n + 1`. An empty path addresses the input itself. Cost is bounded by
-/// `max_read_path_depth`, and the budget is charged per step walked.
+/// step for each level below the input: a step into a list is the element's
+/// index, and a step into a dict addresses entry `n`'s key as `2 * n` and its
+/// value as `2 * n + 1`. An empty path addresses the input itself. The path is
+/// at most `max_read_path_depth` steps long, and the work budget is charged
+/// once for each step taken.
 pub const ReadPathFn = *const fn (
     call_context: *anyopaque,
     input_index: u32,
@@ -362,8 +374,9 @@ pub const ReadPathFn = *const fn (
     path_len: u32,
     output: *ValueView,
 ) callconv(.c) HostStatus;
-/// Retains the value addressed by the same bounded path as `read_path` in
-/// the current invocation's candidate table. No backend authority is granted.
+/// Stores a reference to the value that `path` addresses in the current
+/// call's candidate table. The path has the same form and bound as in
+/// `read_path`. The candidate grants no authority over any backend.
 pub const ForwardPathFn = *const fn (
     call_context: *anyopaque,
     input_index: u32,
@@ -394,8 +407,9 @@ pub const ConsumeFn = *const fn (
 ) callconv(.c) HostStatus;
 pub const RequestYieldFn = *const fn (call_context: *anyopaque) callconv(.c) HostStatus;
 pub const ScratchAction = enum(u32) { observe, resize, _ };
-/// Observes or resizes the call's scratch bytes. A resize keeps the common
-/// prefix; a refused resize reports `out_of_memory` and changes nothing.
+/// Returns or resizes the call's scratch bytes. A resize keeps the bytes that
+/// the old and new lengths have in common. If the host cannot resize, it
+/// returns `out_of_memory` and changes nothing.
 pub const ContinuationScratchFn = *const fn (
     call_context: *anyopaque,
     action: ScratchAction,
@@ -404,7 +418,7 @@ pub const ContinuationScratchFn = *const fn (
     output_len: *u64,
 ) callconv(.c) HostStatus;
 
-/// Bulk operations copy at most this many scalar units per invocation.
+/// The maximum number of scalar units that one bulk operation copies.
 pub const max_bulk_units: u32 = 256;
 pub const BulkKind = enum(u32) { integers, floats, char1, char2, char4, values, _ };
 pub const BulkAction = enum(u32) { append, append_candidate, finish, append_text_span, _ };
@@ -558,8 +572,9 @@ comptime {
         @offsetOf(Descriptor, "invoke") != 80)
         @compileError("native ABI Descriptor offsets changed");
 
-    // The SDK does not import machine.zig. Keeping this list closed and
-    // name-stable lets the runtime assert the inverse mapping exhaustively.
+    // The SDK does not import machine.zig, so it cannot share the runtime's
+    // error kinds directly. This list is fixed, and its names do not change,
+    // so the runtime can check its mapping back from wire kinds exhaustively.
     const expected_error_names = [_][]const u8{
         "type", "shape", "conform", "overflow", "domain", "parse", "io", "user", "contract",
     };

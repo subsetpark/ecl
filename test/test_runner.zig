@@ -20,15 +20,16 @@ pub const std_options: std.Options = .{ .logFn = log };
 /// Seconds a crash may spend reporting before the process is killed.
 const crash_report_seconds = 30;
 
-/// Panics and faults report through Zig's default handlers under a watchdog.
+/// The panic handler. Panics and faults are reported through Zig's default
+/// handlers, under a watchdog.
 ///
 /// The default handlers print a header, then unwind and symbolize the stack
 /// while other threads keep running. That report can block indefinitely (a
 /// lock held by the crashed thread, a parked sibling that is "also
-/// panicking", or an unwind through corrupted frames), and this runner runs
-/// in `zig build`'s simple mode, where `--test-timeout` does not apply. A
-/// crash must fail the run, not idle until CI's wall-clock limit, so the
-/// handlers arm a real-time alarm whose default action terminates the
+/// panicking", or an unwind through corrupted frames). This runner runs in
+/// `zig build`'s simple mode, where `--test-timeout` does not apply. A crash
+/// must fail the run rather than wait until CI's wall-clock limit. Therefore
+/// the handlers arm a real-time alarm, whose default action terminates the
 /// process if the report does not finish.
 pub const panic = std.debug.FullPanic(panicWithWatchdog);
 
@@ -44,9 +45,10 @@ fn panicWithWatchdog(msg: []const u8, first_trace_addr: ?usize) noreturn {
     std.debug.defaultPanic(msg, first_trace_addr orelse @returnAddress());
 }
 
-/// Async-signal-safe: restores SIGALRM's terminating default, unblocks it on
-/// the crashing thread, and schedules it. Only the first arm takes effect, so
-/// a recursive panic cannot postpone the deadline.
+/// Restores SIGALRM's default action, which terminates the process, unblocks
+/// SIGALRM on the crashing thread, and schedules it. The function is
+/// async-signal-safe. Only the first call takes effect, so a recursive panic
+/// cannot postpone the deadline.
 fn armCrashWatchdog() void {
     const posix = std.posix;
     if (comptime !(builtin.os.tag == .linux or builtin.link_libc)) return;
@@ -77,8 +79,8 @@ fn armCrashWatchdog() void {
 
 var logged_errors: usize = 0;
 
-/// Count error logs, which fail the running test as they do under Zig's
-/// runner, and print messages at or above `std.testing.log_level`.
+/// Counts error logs, which fail the running test as they do under Zig's
+/// runner, and prints messages at or above `std.testing.log_level`.
 fn log(
     comptime level: std.log.Level,
     comptime scope: @EnumLiteral(),

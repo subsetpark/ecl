@@ -1,4 +1,6 @@
-//! Per-session module registry with typed names and atomic generation publication.
+//! The module registry of one Session. It publishes snapshots, each of
+//! which maps module names to images and holds the session's directory, and
+//! it registers each new generation of a module atomically.
 const std = @import("std");
 const module_search = @import("module_search.zig");
 const builtin = @import("builtin");
@@ -12,9 +14,9 @@ const snapshot_api = @import("snapshot.zig");
 const list = @import("list.zig");
 const kernel_storage = @import("kernel_storage.zig");
 
-/// Immutable metadata for one first-class module test. The executable body is
-/// deliberately absent from this public projection: discovery may expose
-/// annotations, but only the protected invocation path can recover the
+/// The immutable metadata of one test declared in a module. The test's body
+/// is deliberately not part of this public type: test discovery may show the
+/// annotations, but only the protected path that runs a test can obtain the
 /// quotation.
 pub const ModuleTestMetadata = struct {
     name: intern.BindingName,
@@ -52,9 +54,10 @@ const TestCatalog = struct {
         branch: *Branch,
     };
 
-    /// A fixed-depth crit-bit index over nominal 32-bit binding IDs. Branch
-    /// masks strictly decrease on every path, so declaration and lookup each
-    /// take at most 32 resumable steps without resizing or rehashing storage.
+    /// A node of a crit-bit index over 32-bit binding name ids. The branch
+    /// masks strictly decrease along every path, so a declaration and a
+    /// lookup each take at most 32 resumable steps, and the storage is never
+    /// resized or rehashed.
     const Branch = struct {
         mask: u32,
         children: [2]?Link,
@@ -268,8 +271,9 @@ const TestCatalog = struct {
     };
 };
 
-/// Bounded declaration work returned only for the candidate image currently
-/// owned by a module construction boundary.
+/// The bounded work of declaring one test. Only the candidate image that a
+/// module construction boundary currently owns returns this cursor with a
+/// catalog; otherwise the declaration is discarded.
 pub const TestDeclarationCursor = struct {
     state: union(enum) {
         discard,
@@ -296,29 +300,35 @@ pub const TestDeclarationCursor = struct {
     }
 };
 
-/// One module: the directory its definitions live in, and the scope of the
-/// name it was built for with the provenance it registers under. The name is
-/// fixed before the body runs. While the constructing body runs, definitions
-/// and imports are staged; sealing turns the staged names into an immutable
-/// directory. An image owns one reference to each of its definitions. The
-/// directories that map it and its construction own the image; a replaced
-/// image retires with the last directory that maps it.
+/// One module image: the directory that holds the module's definitions, the
+/// root of the module's name, and the registrant that the image is
+/// registered under.
+///
+/// The name is fixed before the construction body runs. While the body
+/// runs, definitions and imports are staged. Sealing then turns the staged
+/// names into an immutable directory. An image owns one reference to each of
+/// its definitions. The snapshots that map the image, and its construction,
+/// own the image. A replaced image is retired together with the last
+/// snapshot that maps it.
 const ModuleImage = struct {
     allocator: std.mem.Allocator,
     releases: *heap.ReleaseDomain,
-    /// Names introduced by the construction body, not yet visible to anyone.
+    /// The names that the construction body introduced. No other code can
+    /// see them yet.
     staging: poll.ChunkStack(StagedName),
     staged_count: usize = 0,
-    /// The directory, built from the staged names as the image is sealed;
-    /// null until then.
+    /// The directory, which is built from the staged names when the image
+    /// is sealed. It is null until then.
     names: ?env.NameMap = null,
-    /// What code of this generation runs as. The scope is the one of the
-    /// module's name, which the `Env` owns and every generation shares.
-    home: ModuleRoot,
+    /// The module root that code of this generation runs as. It is the root
+    /// of the module's name, which the `Env` owns and every generation
+    /// shares.
+    root: ModuleRoot,
     tests: TestCatalog,
-    /// The module's documentation as written, one reference owned by the
-    /// image. A generation carries its own: reload replaces the text with the
-    /// code, and nothing carries it from one generation to the next.
+    /// The module's documentation as written. The image owns one reference
+    /// to it. Each generation has its own documentation: a reload replaces
+    /// the text together with the code, and nothing copies it from one
+    /// generation to the next.
     doc: ?*env.DocumentationString = null,
     refs: std.atomic.Value(u32) = .init(1),
     retirement: heap.ReleaseDomain.Retirement = .{},
@@ -333,14 +343,14 @@ const ModuleImage = struct {
         allocator: std.mem.Allocator,
         releases: *heap.ReleaseDomain,
         module: env.ModuleIdentity,
-        provenance: RegistrationProvenance,
+        registrant: Registrant,
     ) error{OutOfMemory}!*ModuleImage {
         const result = try allocator.create(ModuleImage);
         result.* = .{
             .allocator = allocator,
             .releases = releases,
             .staging = .init(allocator),
-            .home = .{ .scope = module.id, .module = module.name, .provenance = provenance },
+            .root = .{ .id = module.id, .module = module.name, .registrant = registrant },
             .tests = .init(allocator),
         };
         return result;
@@ -369,7 +379,7 @@ const ModuleImage = struct {
     }
 
     fn moduleName(self: *const ModuleImage) intern.ModuleName {
-        return self.home.name();
+        return self.root.name();
     }
 
     pub fn advanceRetirement(
@@ -386,8 +396,8 @@ const ModuleImage = struct {
             },
             .staging => {
                 if (self.staging.pop()) |staged| {
-                    // Constant work: a definition nothing else holds
-                    // retires as its own owner.
+                    // This is constant work: a definition that nothing else
+                    // holds is queued for its own retirement.
                     staged.entry.release(releases);
                     return false;
                 }
@@ -412,20 +422,25 @@ const ModuleImage = struct {
     }
 };
 
-/// One name a construction body introduced, owned by its image until sealing.
+/// One name that a construction body introduced. The image owns it until the
+/// image is sealed.
 const StagedName = struct {
     name: intern.BindingName,
     entry: env.Entry,
 };
 
-/// What a unit may register, one word: anything, for an embedded library
-/// load; only its declarations, for a found file's load; and any name not
-/// reserved for the standard library, for other code. A fiber holds the
-/// value of the unit it is running, and an image records the one it was
-/// registered under.
+/// The set of module names that a unit may register, stored in one word:
 ///
-/// A found file is its address, which is never zero or one.
-pub const RegistrationProvenance = enum(u64) {
+/// - `standard_library`: any name, for the load of an embedded library.
+/// - a found file: only the modules that the file declares, for the load of
+///   that file.
+/// - `ordinary`: any name that is not reserved for the standard library,
+///   for all other code.
+///
+/// A fiber holds the registrant of the unit it is running, and an image
+/// records the registrant it was registered under. A found file is stored
+/// as its address, which is never zero or one.
+pub const Registrant = enum(u64) {
     ordinary = 0,
     standard_library = 1,
     _,
@@ -436,11 +451,11 @@ pub const RegistrationProvenance = enum(u64) {
         source: *const module_search.Source,
     };
 
-    pub fn source(found: *const module_search.Source) RegistrationProvenance {
+    pub fn source(found: *const module_search.Source) Registrant {
         return @fromBackingInt(@intFromPtr(found));
     }
 
-    pub fn kind(self: RegistrationProvenance) Kind {
+    pub fn kind(self: Registrant) Kind {
         return switch (self) {
             .ordinary => .ordinary,
             .standard_library => .standard_library,
@@ -448,8 +463,9 @@ pub const RegistrationProvenance = enum(u64) {
         };
     }
 
-    /// The found file this provenance is, if it is one.
-    pub fn foundSource(self: RegistrationProvenance) ?*const module_search.Source {
+    /// Returns the found file that this registrant is, or null if it is not
+    /// a found file.
+    pub fn foundSource(self: Registrant) ?*const module_search.Source {
         return switch (self.kind()) {
             .source => |found| found,
             .ordinary, .standard_library => null,
@@ -457,7 +473,8 @@ pub const RegistrationProvenance = enum(u64) {
     }
 };
 
-/// Whether an entry is part of its module's public face.
+/// Whether an entry is public, so that code outside its module can use
+/// it.
 pub fn entryIsPublic(entry: env.Entry) bool {
     return switch (entry) {
         .definition => |definition| definition.visibility == .public,
@@ -480,16 +497,17 @@ pub const ModulePublicNameCursor = struct {
     }
 };
 
-/// One immutable snapshot of the registry: its module names and
-/// for the Session's public registry the top-level name directory. A binding
-/// captures one snapshot and resolves every name against it across scheduler
-/// turns, so it never mixes publication states. A directory owns one
-/// reference to every image and counted definition it maps; a retired
-/// directory releases them as bounded work before it frees itself.
-/// One registry snapshot. Each map is persistent: an edit shares every node
-/// it does not change with the snapshot it was made from, so a successor
-/// costs the depth of the edited map, not its size.
-const Directory = struct {
+/// One immutable snapshot of the registry: the map from module names to
+/// images, and the session's directory of top-level names. A resolution
+/// holds one snapshot and resolves every name in it across scheduler turns,
+/// so it never mixes two published states. A snapshot owns one reference to
+/// every image and every reference-counted definition that it maps. A
+/// retired snapshot releases them as bounded work before it frees itself.
+///
+/// Each map is persistent: an edit shares every node that it does not
+/// change with the snapshot it was made from. Therefore a new snapshot costs
+/// work proportional to the depth of the edited map, not to its size.
+const Snapshot = struct {
     const ModuleMap = poll.PersistentMap(intern.ModuleName, *ModuleImage, struct {
         pub fn retain(image: *ModuleImage) void {
             image.retain();
@@ -510,16 +528,16 @@ const Directory = struct {
 
     modules: ModuleMap = .{},
     names: NameMap = .{},
-    previous: ?*Directory = null,
+    previous: ?*Snapshot = null,
     retirement: heap.ReleaseDomain.Retirement = .{},
 
-    /// Releases one reference to each map's root, whose nodes retire as
-    /// their own owners once no snapshot shares them, then hands the next
-    /// older directory to the release domain. Constant work.
+    /// Releases one reference to the top node of each map, and then passes
+    /// the next older snapshot to the release domain. Each node is retired
+    /// on its own once no snapshot shares it. The work is constant.
     pub fn advanceRetirement(
         releases: *heap.ReleaseDomain,
         allocator: std.mem.Allocator,
-        self: *Directory,
+        self: *Snapshot,
     ) bool {
         const previous = self.previous;
         self.modules.release(releases);
@@ -529,42 +547,45 @@ const Directory = struct {
         return true;
     }
 
-    /// Session teardown walks the chain synchronously: execution has already
-    /// stopped, and the host drains every retirement this starts.
-    fn destroyChain(first: ?*Directory, allocator: std.mem.Allocator, releases: *heap.ReleaseDomain) void {
+    /// Destroys the chain of snapshots synchronously during Session
+    /// teardown. This is safe because execution has already stopped, and the
+    /// host drains every retirement that this function starts.
+    fn destroyChain(first: ?*Snapshot, allocator: std.mem.Allocator, releases: *heap.ReleaseDomain) void {
         var cursor = first;
-        while (cursor) |directory| {
-            cursor = directory.previous;
-            directory.modules.release(releases);
-            directory.names.release(releases);
-            allocator.destroy(directory);
+        while (cursor) |snapshot| {
+            cursor = snapshot.previous;
+            snapshot.modules.release(releases);
+            snapshot.names.release(releases);
+            allocator.destroy(snapshot);
         }
     }
 };
-const DirectoryPublisher = snapshot_api.Publisher(Directory);
+const SnapshotPublisher = snapshot_api.Publisher(Snapshot);
 
-/// One running turn as a reader of the registry's directories. It holds no
-/// snapshot: while it lives, no directory superseded since it began, and so
-/// no image or definition one owns, is reclaimed.
+/// A turn lease: the registration of one running turn as a reader of the
+/// registry's snapshots. It holds no snapshot. While it exists, no snapshot
+/// superseded since it began is reclaimed, and therefore no image or
+/// definition that such a snapshot owns is reclaimed either.
 pub const TurnLease = struct {
     registry: *Registry,
-    reader: DirectoryPublisher.Reader,
+    reader: SnapshotPublisher.Reader,
 
     pub fn deinit(self: TurnLease) void {
-        if (self.registry.privateState().directories.leave(self.reader)) self.registry.retireSuperseded();
+        if (self.registry.privateState().snapshots.leave(self.reader)) self.registry.retireSuperseded();
     }
 };
 
-/// The session's top-level names in one snapshot, one per step.
-pub const SessionNameCursor = Directory.NameMap.RawEntryCursor;
+/// A cursor over the session's top-level names in one snapshot, one name per
+/// step.
+pub const SessionNameCursor = Snapshot.NameMap.RawEntryCursor;
 
-/// One captured registry snapshot: what a resolution reads session names and
-/// module names from, and what a registry cursor holds while it reads a
-/// directory. Holding it keeps the snapshot, and so every image and
-/// definition the snapshot maps, from being reclaimed.
+/// A held registry snapshot. A resolution reads session names and module
+/// names from a view, and a registry cursor holds a view while it reads a
+/// directory. While the view is held, the snapshot is not reclaimed, and
+/// neither is any image or definition that the snapshot maps.
 pub const View = struct {
     registry: *const Registry,
-    lease: DirectoryPublisher.Lease,
+    lease: SnapshotPublisher.Lease,
 
     pub fn deinit(self: *View) void {
         const registry = @constCast(self.registry);
@@ -572,52 +593,57 @@ pub const View = struct {
         self.* = undefined;
     }
 
-    /// The snapshot held: null before the registry's first publication.
-    fn directory(self: *const View) ?*const Directory {
+    /// Returns the held snapshot, or null before the registry's first
+    /// publication.
+    fn snapshot(self: *const View) ?*const Snapshot {
         return self.lease.snapshot;
     }
 
-    /// One session top-level name in this snapshot, borrowed while the view
-    /// is held. Constant work.
+    /// Returns the entry for one top-level session name in this snapshot.
+    /// The entry is borrowed while the view is held. The work is constant.
     pub fn sessionFind(self: *const View, name: intern.BindingName) ?env.Entry {
-        const current = self.directory() orelse return null;
+        const current = self.snapshot() orelse return null;
         return current.names.find(name);
     }
 
-    /// The registration a module name selects in this snapshot, read in
-    /// bounded steps while the view is held.
+    /// Returns a cursor that finds, in bounded steps, the generation that a
+    /// module name selects in this snapshot. The view must stay held while
+    /// the cursor is used.
     pub fn moduleCursor(self: *const View, name: intern.ModuleName) ModuleCursor {
-        return .{ .state = if (self.directory()) |current|
+        return .{ .state = if (self.snapshot()) |current|
             .{ .module = current.modules.rawLookup(name) }
         else
             .absent };
     }
 
-    /// The registration a module name selects in this snapshot. Constant
-    /// work.
+    /// Returns the generation that a module name selects in this snapshot,
+    /// or null. The work is constant.
     pub fn moduleFind(self: *const View, name: intern.ModuleName) ?Generation {
-        const current = self.directory() orelse return null;
+        const current = self.snapshot() orelse return null;
         return .of(current.modules.find(name) orelse return null);
     }
 
-    /// The session's top-level names in this snapshot.
+    /// Returns a cursor over the session's top-level names in this snapshot,
+    /// or null before the first publication.
     pub fn sessionEntries(self: *const View) ?SessionNameCursor {
-        const current = self.directory() orelse return null;
+        const current = self.snapshot() orelse return null;
         return current.names.rawEntries();
     }
 };
 
 const TestAuthorityState = struct {
-    // Keep the opaque registry value itself. The caller's movable enum wrapper
-    // has no stable address.
-    // Session construction moves that wrapper into its core after minting this
-    // seal; the backing identity remains stable.
+    // The state stores the opaque registry value itself, because the
+    // caller's movable enum handle has no stable address. Session
+    // construction moves that handle into its core after it creates this
+    // authority, but the registry state that the handle refers to does not
+    // move.
     registry: Registry,
 };
 
-/// Session-owned capability seal for the closed test execution domain. A
-/// normal Session never allocates one. The two projections are nominally
-/// distinct so metadata observation cannot be upgraded into execution.
+/// The Session-owned authority for test discovery and test execution. A
+/// Session that does not run tests never allocates one. Its two access types
+/// are distinct types, so that the authority to read test metadata cannot be
+/// turned into the authority to run tests.
 pub const TestAuthority = enum(usize) {
     consumed = 0,
     _,
@@ -668,18 +694,18 @@ pub const TestExecutionAccess = opaque {
 
 pub const ModuleRoot = env.ModuleRoot;
 
-/// The module a definition belongs to, or null for a core or session
-/// definition.
+/// Returns the module root that a definition belongs to, or null for a core
+/// or session definition.
 pub inline fn definitionModule(definition: *const env.Definition) ?ModuleRoot {
     return switch (definition.root) {
         .core, .session => null,
-        .module => |module| module.home,
+        .module => |module| module.root,
     };
 }
 
-/// One published registration of a module, borrowed: valid while the view
-/// it was found in is held, and within the turn that found it. The raw image
-/// is never exposed.
+/// One registered generation of a module, borrowed. It is valid while the
+/// view it was found in is held, and within the turn that found it. The raw
+/// image is never exposed.
 pub const Generation = enum(usize) {
     _,
 
@@ -692,23 +718,25 @@ pub const Generation = enum(usize) {
     pub fn name(self: Generation) intern.ModuleName {
         return self.image().moduleName();
     }
-    pub fn provenance(self: Generation) RegistrationProvenance {
-        return self.image().home.provenance;
+    pub fn registrant(self: Generation) Registrant {
+        return self.image().root.registrant;
     }
-    /// The generation's documentation as written.
+    /// Returns the generation's documentation as written.
     pub fn documentation(self: Generation) ?*env.DocumentationString {
         return self.image().doc;
     }
-    /// One name in this generation's directory, private ones included.
-    /// Visibility is the caller's to check: an export lookup refuses private
-    /// entries, and a word written in the module may use them.
+    /// Returns a cursor that looks up one name in this generation's
+    /// directory, including private names. The caller must check
+    /// visibility: an export lookup refuses private entries, and a word
+    /// written in the module may use them.
     pub fn lookupCursor(self: Generation, binding: intern.BindingName) env.NameMap.RawLookupCursor {
         return self.image().names.?.rawLookup(binding);
     }
     pub fn publicNameCursor(self: Generation) ModulePublicNameCursor {
         return .{ .entries = self.entries() };
     }
-    /// Every name of the generation's directory, private ones included.
+    /// Returns a cursor over every name in the generation's directory,
+    /// including private names.
     pub fn entries(self: Generation) env.NameMap.RawEntryCursor {
         return self.image().names.?.rawEntries();
     }
@@ -726,12 +754,13 @@ pub const Generation = enum(usize) {
     }
 };
 
-/// The registration a module name selects in one view, read in bounded steps.
-/// It borrows the view it was made from, which its holder keeps.
+/// A cursor that finds, in bounded steps, the generation that a module name
+/// selects in one view. It borrows the view it was made from, and its holder
+/// must keep that view.
 pub const ModuleCursor = struct {
     state: union(enum) {
         absent,
-        module: Directory.ModuleMap.RawLookupCursor,
+        module: Snapshot.ModuleMap.RawLookupCursor,
         complete,
     },
 
@@ -755,8 +784,8 @@ pub const ModuleCursor = struct {
     }
 };
 
-/// Unique ownership of an image that no registration holds yet. Every exit
-/// either seals it into a `SealedImage` or releases it.
+/// The unique owner of an image that is not registered yet. Every path out
+/// of construction either seals it into a `SealedImage` or releases it.
 pub const OwnedImage = enum(usize) {
     consumed = 0,
     _,
@@ -768,53 +797,58 @@ pub const OwnedImage = enum(usize) {
         std.debug.assert(self.* != .consumed);
         return @ptrFromInt(@backingInt(self.*));
     }
-    /// What the construction body, and code of the module once registered,
-    /// runs as.
+    /// Returns the module root that the construction body runs as, and that
+    /// the module's code runs as after registration.
     pub fn root(self: *const OwnedImage) ModuleRoot {
-        return self.borrow().home;
+        return self.borrow().root;
     }
     pub fn moduleName(self: *const OwnedImage) intern.ModuleName {
         return self.borrow().moduleName();
     }
-    pub fn provenance(self: *const OwnedImage) RegistrationProvenance {
-        return self.borrow().home.provenance;
+    pub fn registrant(self: *const OwnedImage) Registrant {
+        return self.borrow().root.registrant;
     }
-    /// Records the module's documentation, retaining it; the caller keeps its
-    /// own reference. Each construction documents its image at most once,
-    /// before publication.
+    /// Records the module's documentation and takes a reference to it. The
+    /// caller keeps its own reference. Each construction documents its image
+    /// at most once, before publication. A source construction takes the
+    /// documentation from the body's annotation, a native candidate from its
+    /// validated descriptor, and a builtin candidate from its manifest entry.
+    /// Because the documentation belongs to the image, a new generation never
+    /// inherits the documentation of the generation it replaces.
     pub fn document(self: *const OwnedImage, doc: *env.DocumentationString) void {
         const image = self.borrow();
         std.debug.assert(image.doc == null);
         heap.incRef(env.documentationHeader(doc));
         image.doc = doc;
     }
-    /// Stages one definition. The publication's values are retained by the
-    /// staged definition; the caller keeps its own.
+    /// Stages one definition. The staged definition takes its own
+    /// references to the values in `publication`, and the caller keeps its
+    /// references.
     pub fn stageDefinition(
         self: *const OwnedImage,
         name: intern.BindingName,
-        publication: env.ModulePublication,
+        publication: env.ModuleDefinitionBody,
     ) error{OutOfMemory}!void {
         const image = self.borrow();
-        const home: env.DefinitionRoot = .{ .module = .{ .home = image.home, .name = name } };
+        const definition_root: env.DefinitionRoot = .{ .module = .{ .root = image.root, .name = name } };
         const created: env.Entry = .{ .definition = switch (publication) {
             .word => |word| try env.Definition.createSource(image.allocator, env.quotationHeader(word.body), .{
                 .visibility = word.visibility,
                 .effect = word.effect,
                 .doc = word.doc,
                 .source = word.source,
-                .root = home,
+                .root = definition_root,
                 .attribution = word.attribution,
             }),
             .native => |native| try env.Definition.create(image.allocator, .{ .native = native.callable }, .{
                 .effect = native.effect,
                 .doc = native.doc,
-                .root = home,
+                .root = definition_root,
             }),
             .builtin => |primitive| try env.Definition.create(image.allocator, .{ .builtin = primitive.primitive }, .{
                 .effect = primitive.effect,
                 .doc = primitive.doc,
-                .root = home,
+                .root = definition_root,
             }),
         } };
         image.stage(name, created) catch |err| {
@@ -826,13 +860,15 @@ pub const OwnedImage = enum(usize) {
     pub fn stageAlias(self: *const OwnedImage, name: intern.BindingName, alias: env.Alias) error{OutOfMemory}!void {
         return self.borrow().stage(name, .{ .alias = alias });
     }
-    /// Turns the staged names into the image's directory. Each name may be
-    /// introduced once: a duplicate fails construction.
+    /// Returns a cursor that turns the staged names into the image's
+    /// directory. Each name may be introduced only once, and a duplicate makes
+    /// construction fail.
     pub fn groupCursor(self: *const OwnedImage) GroupCursor {
         return .{ .image = self.borrow() };
     }
-    /// The directory's entries, for advisory checks before sealing. Valid
-    /// once the group cursor has completed.
+    /// Returns a cursor over the directory's entries, for checks that only
+    /// produce warnings before sealing. It is valid only after the group
+    /// cursor has completed.
     pub fn entries(self: *const OwnedImage) env.NameMap.RawEntryCursor {
         return self.borrow().names.?.rawEntries();
     }
@@ -850,8 +886,9 @@ pub const OwnedImage = enum(usize) {
             doc,
         ) } };
     }
-    /// Seals a host-built module in one call: a builtin- or native-backed
-    /// module, whose size is fixed by a compiled-in or validated descriptor.
+    /// Seals a module that the host built, in one call. Such a module
+    /// consists of builtin primitives or native callables, and its size is
+    /// fixed by a compiled-in table or a validated descriptor.
     pub fn sealLiteralGroup(self: *OwnedImage) GroupCursor.Error!SealedImage {
         var group = self.groupCursor();
         defer group.deinit();
@@ -861,9 +898,9 @@ pub const OwnedImage = enum(usize) {
         };
         return self.seal();
     }
-    /// Ends construction once the staged names are the directory. Consuming
-    /// this capability is the one transition after which nothing can mutate
-    /// the image, so it can be registered or handed to a program.
+    /// Ends construction after the staged names have become the directory.
+    /// After this call consumes the `OwnedImage`, nothing can change the
+    /// image, so it can be registered or given to a program.
     pub fn seal(self: *OwnedImage) SealedImage {
         const image = self.borrow();
         std.debug.assert(image.names != null and image.staging.isEmpty());
@@ -878,29 +915,32 @@ pub const OwnedImage = enum(usize) {
     }
     pub fn deinit(self: *OwnedImage) void {
         if (self.* == .consumed) return;
-        // Rollback drops the construction owner's reference.
+        // Abandoning construction releases the construction's reference.
         self.borrow().release();
         self.* = .consumed;
     }
 };
 
 /// Builds an image's directory from its staged names in bounded steps, one
-/// name per step, refusing a name staged twice. The partial directory belongs
-/// to the image from the first step, so abandoning the cursor leaves nothing
-/// for it to release but the entry it holds.
+/// name per step, and refuses a name that was staged twice. The partial
+/// directory belongs to the image from the first step. Therefore, if the
+/// cursor is abandoned, the only thing it must release is the entry it
+/// holds.
 pub const GroupCursor = struct {
     image: *ModuleImage,
     init: ?env.NameMap.InitCursor = null,
     put: ?env.NameMap.PutCursor = null,
     lookup: ?struct { staged: StagedName, cursor: env.NameMap.RawLookupCursor } = null,
-    /// The name a failed construction introduced twice.
+    /// The name that was introduced twice, after the cursor fails with
+    /// `Duplicate`.
     duplicate: ?intern.BindingName = null,
 
     pub const Error = error{ OutOfMemory, Duplicate };
 
     pub fn deinit(self: *GroupCursor) void {
         if (self.init) |*cursor| cursor.deinit();
-        // A pending insertion holds its entry until it lands in the directory.
+        // A pending insertion holds its entry until the entry is stored in
+        // the directory.
         if (self.put) |pending| pending.value.release(self.image.releases);
         if (self.lookup) |pending| pending.staged.entry.release(self.image.releases);
         self.* = undefined;
@@ -950,9 +990,9 @@ pub const GroupCursor = struct {
     }
 };
 
-/// Unique ownership of a finished image. It has no mutation surface at all:
-/// the only things left to do with an image are move it into a registration
-/// cursor or release it.
+/// The unique owner of a sealed image. It has no operations that change the
+/// image. The only things left to do with the image are to move it into a
+/// registration cursor or to release it.
 pub const SealedImage = enum(usize) {
     consumed = 0,
     _,
@@ -964,7 +1004,8 @@ pub const SealedImage = enum(usize) {
         std.debug.assert(self.* != .consumed);
         return @ptrFromInt(@backingInt(self.*));
     }
-    /// The sealed directory's entries, for advisory checks before registration.
+    /// Returns a cursor over the sealed directory's entries, for checks that
+    /// only produce warnings before registration.
     pub fn entries(self: *const SealedImage) env.NameMap.RawEntryCursor {
         return self.borrow().names.?.rawEntries();
     }
@@ -986,15 +1027,17 @@ pub const SealedImage = enum(usize) {
 
 pub const CommitError = error{
     OutOfMemory,
-    /// The exact name `core` is the core qualifier, never a registration.
+    /// The name is exactly `core`, which is the core qualifier and can never
+    /// be registered.
     ReservedName,
 };
 
 /// Identifies who holds a loading lease. A second request from the same
-/// owner is a genuine cycle; one from a different owner is ordinary
-/// contention, which must wait rather than fail. Storing the owner *as* the
-/// lease slot makes the two states one atomic read: there is no window where
-/// a node is held by nobody in particular.
+/// owner is a real cycle. A request from a different owner is ordinary
+/// contention, which must wait instead of failing. The lease node stores the
+/// owner itself in its `owner` field, so one atomic load tells the two cases
+/// apart, and there is no moment when a node is held without a known
+/// owner.
 pub const LoadingOwner = enum(usize) {
     _,
 
@@ -1021,13 +1064,14 @@ const LoadingKey = union(enum) {
     }
 };
 
-/// What a request for a loading lease produced.
+/// The result of a request for a loading lease.
 pub const LoadingOutcome = union(enum) {
     /// The caller owns the load and must release the lease.
     granted: LoadingLease,
     /// This owner already holds a lease on the name.
     cycle,
-    /// Another owner holds it; the caller must wait and re-resolve.
+    /// Another owner holds the lease. The caller must wait and then resolve
+    /// the name again.
     contended,
 };
 
@@ -1038,9 +1082,9 @@ const LoadingNode = struct {
 };
 
 /// The authority to record a found file as loaded. Only
-/// `LoadingLease.artifactCommit` mints one, and only from a live lease keyed
-/// to that file, so no file is recorded loaded whose declarations nobody
-/// verified.
+/// `LoadingLease.artifactCommit` creates one, and only from a live lease for
+/// that file. Therefore no file is recorded as loaded unless its
+/// declarations were verified.
 pub const ArtifactCommit = enum(u32) {
     _,
 
@@ -1059,10 +1103,11 @@ pub const LoadingLease = enum(usize) {
     fn init(loading: *LoadingNode) LoadingLease {
         return @fromBackingInt(@intCast(@intFromPtr(loading)));
     }
-    /// Trade a live file lease for the authority to record the file loaded.
-    /// The lease is not released here: the record must be visible before the
-    /// lease frees, or a contender would find the file unloaded and load it
-    /// again. `deinit` follows on the same step.
+    /// Returns the authority to record the file of this live lease as
+    /// loaded. The lease is not released here, because the record must be
+    /// visible before the lease is freed. Otherwise a fiber waiting for the
+    /// lease would find the file not loaded, and load it again. The caller
+    /// calls `deinit` in the same step.
     pub fn artifactCommit(self: *LoadingLease) ArtifactCommit {
         return switch (self.node().key) {
             .artifact => |artifact| .init(artifact),
@@ -1079,8 +1124,8 @@ pub const LoadingLease = enum(usize) {
         self.* = .finished;
         return result;
     }
-    /// Frees the name for the next loader. Nothing for a lease already
-    /// finished or moved from.
+    /// Frees the name for the next loader. Does nothing for a lease that is
+    /// already finished or that was moved.
     pub fn deinit(self: *LoadingLease) void {
         if (self.* == .finished) return;
         self.node().owner.store(free_loading_owner, .release);
@@ -1090,17 +1135,19 @@ pub const LoadingLease = enum(usize) {
 const RegistryState = struct {
     host: *const heap.HostCleanup,
     writer: std.Io.Mutex = .init,
-    directories: DirectoryPublisher,
-    /// The word cells that answer from this registry's directories. Every
-    /// store into one is made with `writer` held.
+    snapshots: SnapshotPublisher,
+    /// The cells, which cache what words resolve to in this registry's
+    /// snapshots. Every store into a cell is made while `writer` is held.
     cells: env.CellPublisher,
-    /// How many registrations are between emptying the cells a registration
-    /// can change and committing. While any is, no resolution fills a cell.
-    /// Read and written with `writer` held.
+    /// The number of registrations that have started to empty the cells
+    /// they can change and have not yet committed. While this is nonzero, no
+    /// resolution fills a cell. It is read and written only while `writer` is
+    /// held.
     fills_closed: u32 = 0,
     loading: std.atomic.Value(?*LoadingNode) = .init(null),
     /// The Session's publication counter. Every edit to the registry
-    /// advances it; it holds no snapshot and only keys reuse.
+    /// advances it. It holds no snapshot, and it is used only as a key that
+    /// tells a fiber when a value it remembered may be reused.
     publications: std.atomic.Value(u64) = .init(1),
 };
 
@@ -1113,39 +1160,50 @@ pub const Registry = enum(usize) {
         return @ptrFromInt(@backingInt(self.*));
     }
 
-    /// A Session's registry, which owns the Session's publication counter
-    /// and is the one writer of its `Env`'s word cells.
+    /// Creates a Session's registry. The registry owns the Session's
+    /// publication counter, and it is the only writer of the cells of the
+    /// Session's `Env`.
     pub fn init(host: *const heap.HostCleanup, cells: env.CellPublisher) error{OutOfMemory}!Registry {
         const backing = try host.allocator().create(RegistryState);
-        backing.* = .{ .host = host, .directories = .init(null), .cells = cells };
+        backing.* = .{ .host = host, .snapshots = .init(null), .cells = cells };
         return @fromBackingInt(@intCast(@intFromPtr(backing)));
     }
 
-    /// The Session's publication identity now, for keying what fibers
-    /// remember. It advances before a publication's first store a reader can
-    /// see and again after its last, both under the writer lock. So what a
-    /// reader records under a value read while no publication was in
-    /// progress is outdated before the next one shows, and a reader that
-    /// sees a definition a publication made readable reads a later value
-    /// than any read before that definition existed.
+    /// Returns the current value of the publication counter. Fibers use it
+    /// as the key of values that they remember.
+    ///
+    /// Writers: a publication advances the counter twice, under the writer
+    /// lock: once before its first store that a reader can load, and again
+    /// after its last such store.
+    ///
+    /// Why the key is safe: suppose that a reader loads the counter while no
+    /// publication is in progress, and records a value under it. The next
+    /// publication advances the counter before any of its stores become
+    /// visible, so the recorded value is already outdated when the new state
+    /// appears. Also, a reader that loads a definition that a publication
+    /// made visible then loads a larger counter value than any reader loaded
+    /// before that definition existed.
     pub fn currentPublication(self: *const Registry) u64 {
         return self.privateState().publications.load(.acquire);
     }
 
-    /// Whether a publication has made some of its stores and not yet all of
-    /// them. The counter is odd between publications and even inside one.
-    /// What a reader takes from a cell while this holds may sit beside a
-    /// cell the same publication has yet to store, so the two say nothing
-    /// together, and nothing read then may be remembered under the
-    /// counter's value: that value does not change again until the
+    /// Whether a publication has made some of its stores but not yet all of
+    /// them. The counter is odd between publications and even during one.
+    /// While this returns true, a value that a reader loads from one cell may
+    /// be newer than another cell that the same publication has not stored
+    /// yet, so the two values are not consistent with each other. Therefore
+    /// nothing read during this time may be remembered under the counter's
+    /// value, because that value does not change again until the
     /// publication's last store.
     pub fn publishing(self: *const Registry) bool {
         return self.privateState().publications.load(.acquire) & 1 == 0;
     }
 
-    /// Mint the capability seal owned by a test-mode Session. Its backing
-    /// carries the registry rather than accepting one alongside the access
-    /// token, so cross-Session authority substitution is unrepresentable.
+    /// Creates the test authority that a test-mode Session owns. The
+    /// authority's state stores the registry, instead of taking a registry
+    /// as a separate argument next to the access token. Therefore code
+    /// cannot combine one Session's authority with another Session's
+    /// registry.
     pub fn createTestAuthority(self: *Registry) error{OutOfMemory}!TestAuthority {
         const state = try self.allocator().create(TestAuthorityState);
         state.* = .{ .registry = self.* };
@@ -1163,9 +1221,9 @@ pub const Registry = enum(usize) {
     pub fn deinit(self: *Registry) void {
         const backing = self.privateState();
         const owner_allocator = backing.host.allocator();
-        std.debug.assert(backing.directories.quiescent());
-        Directory.destroyChain(backing.directories.takeDraining(), self.allocator(), self.releaseDomain());
-        Directory.destroyChain(backing.directories.currentOwned(), self.allocator(), self.releaseDomain());
+        std.debug.assert(backing.snapshots.quiescent());
+        Snapshot.destroyChain(backing.snapshots.takeDraining(), self.allocator(), self.releaseDomain());
+        Snapshot.destroyChain(backing.snapshots.currentOwned(), self.allocator(), self.releaseDomain());
         var loading = backing.loading.load(.acquire);
         while (loading) |node| {
             loading = node.next;
@@ -1185,12 +1243,13 @@ pub const Registry = enum(usize) {
     }
 
     pub const NamespaceProgress = poll.StreamProgress(u32);
-    /// Snapshot-owning enumeration of module names. The directory
-    /// representation remains private and the lease survives until the cursor
-    /// is explicitly released, including when iteration is abandoned early.
+    /// A cursor over the module names in one snapshot, which it holds. The
+    /// snapshot's representation stays private, and the cursor holds its
+    /// lease until it is explicitly released, even if iteration is abandoned
+    /// early.
     pub const NamespaceCursor = struct {
         view: View,
-        modules: ?Directory.ModuleMap.RawEntryCursor = null,
+        modules: ?Snapshot.ModuleMap.RawEntryCursor = null,
 
         pub fn deinit(self: *NamespaceCursor) void {
             self.view.deinit();
@@ -1214,7 +1273,7 @@ pub const Registry = enum(usize) {
         const captured = self.view();
         return .{
             .view = captured,
-            .modules = if (captured.directory()) |current| current.modules.rawEntries() else null,
+            .modules = if (captured.snapshot()) |current| current.modules.rawEntries() else null,
         };
     }
 
@@ -1224,11 +1283,12 @@ pub const Registry = enum(usize) {
     };
     pub const TestDiscoveryProgress = poll.StreamProgress(DiscoveredTest);
 
-    /// Discovery over one directory snapshot, visiting each module once. The
-    /// view the cursor owns keeps every generation whose catalog it reads.
+    /// Test discovery over one snapshot, which visits each module once. The
+    /// view that the cursor owns keeps alive every generation whose test
+    /// catalog it reads.
     pub const TestDiscoveryCursor = struct {
         view: View,
-        modules: ?Directory.ModuleMap.RawEntryCursor,
+        modules: ?Snapshot.ModuleMap.RawEntryCursor,
         current_module: ?intern.ModuleName = null,
         names: ?TestCatalog.NameCursor = null,
         complete: bool = false,
@@ -1237,7 +1297,7 @@ pub const Registry = enum(usize) {
             const captured = registry.view();
             return .{
                 .view = captured,
-                .modules = if (captured.directory()) |current| current.modules.rawEntries() else null,
+                .modules = if (captured.snapshot()) |current| current.modules.rawEntries() else null,
             };
         }
 
@@ -1280,8 +1340,8 @@ pub const Registry = enum(usize) {
         }
     };
 
-    /// A test found in the current registration: the module it runs as
-    /// and its body, borrowed from the lookup's view.
+    /// A test found in a module's current generation: the module root that it
+    /// runs as, and its body, borrowed from the lookup's view.
     pub const TestInvocation = struct {
         root: ModuleRoot,
         body: *env.Quotation,
@@ -1300,7 +1360,7 @@ pub const Registry = enum(usize) {
 
         const State = union(enum) {
             absent,
-            module: Directory.ModuleMap.RawLookupCursor,
+            module: Snapshot.ModuleMap.RawLookupCursor,
             catalog: struct {
                 generation: Generation,
                 cursor: TestCatalog.LookupCursor,
@@ -1318,7 +1378,7 @@ pub const Registry = enum(usize) {
                 .view = captured,
                 .module_name = module_name,
                 .test_name = test_name,
-                .state = if (captured.directory()) |current|
+                .state = if (captured.snapshot()) |current|
                     .{ .module = current.modules.rawLookup(module_name) }
                 else
                     .absent,
@@ -1353,7 +1413,7 @@ pub const Registry = enum(usize) {
                 .catalog => |*catalog| switch (catalog.cursor.advance()) {
                     .pending => .pending,
                     .complete => |body| result: {
-                        const root = catalog.generation.image().home;
+                        const root = catalog.generation.image().root;
                         self.state = .complete;
                         break :result .{ .complete = if (body) |quotation|
                             .{ .root = root, .body = quotation }
@@ -1366,75 +1426,82 @@ pub const Registry = enum(usize) {
         }
     };
 
-    /// Records that the word of cell `id` resolved to `definition` in
-    /// `resolved`, unless that is no longer what it resolves to: a later
-    /// directory is current, or a registration is emptying cells. A refusal
-    /// is no failure; the word resolves by lookup until a fill lands.
-    /// Constant work under the writer lock.
+    /// Stores in cell `id` that its word resolved to `definition` in the
+    /// snapshot of `resolved`. The store is skipped if that may no longer be
+    /// true: when a later snapshot is current, or when a registration is
+    /// emptying cells. A skipped store is not a failure, because the word is
+    /// resolved by lookup until a later fill succeeds. The work is constant,
+    /// under the writer lock.
     pub fn fillCell(self: *Registry, resolved: *const View, id: env.CellId, definition: *env.Definition) void {
         const backing = self.privateState();
         self.lockBlocking();
         defer self.unlock();
-        if (backing.fills_closed == 0 and backing.directories.isCurrent(resolved.directory()))
+        if (backing.fills_closed == 0 and backing.snapshots.isCurrent(resolved.snapshot()))
             backing.cells.fill(id, definition);
     }
 
-    /// The reader a turn is, for the turn's length.
+    /// Registers a turn as a reader for the length of the turn, and returns
+    /// its turn lease.
     pub fn enterTurn(self: *Registry) TurnLease {
-        return .{ .registry = self, .reader = self.privateState().directories.enter() };
+        return .{ .registry = self, .reader = self.privateState().snapshots.enter() };
     }
 
-    /// What a reader that emptied its epoch owes: rotate under the writer
-    /// lock and retire what the rotation released after it.
+    /// Performs the duty of a reader that was the last reader of its epoch:
+    /// flips the epoch under the writer lock, and after releasing the lock,
+    /// retires what the flip released.
     fn retireSuperseded(self: *Registry) void {
         self.lockBlocking();
-        const released = self.rotateDirectories();
+        const released = self.flipSnapshotEpoch();
         self.unlock();
         released.retire(self.releaseDomain());
     }
 
-    /// The directory chains at most two rotations release.
+    /// The chains of snapshots that at most two epoch flips release.
     const Superseded = struct {
-        chains: [2]?*Directory = .{ null, null },
+        chains: [2]?*Snapshot = .{ null, null },
 
         fn retire(self: Superseded, releases: *heap.ReleaseDomain) void {
             for (self.chains) |chain| if (chain) |first| releases.retire(first, &first.retirement);
         }
     };
 
-    /// Under the writer lock, constant work: rotates the publisher's epochs
-    /// while one has no reader and something superseded waits. The
-    /// directories behind the current one are those superseded since the
-    /// last flip. Two rotations release everything when no reader remains.
-    fn rotateDirectories(self: *Registry) Superseded {
-        const directories = &self.privateState().directories;
+    /// Flips the publisher's epoch, up to twice, while the epoch to flip to
+    /// has no readers and some superseded snapshot is waiting. The caller
+    /// must hold the writer lock, and the work is constant. The snapshots
+    /// chained behind the current one are those superseded since the last
+    /// flip. When no reader remains, two flips release everything.
+    fn flipSnapshotEpoch(self: *Registry) Superseded {
+        const snapshots = &self.privateState().snapshots;
         var released: Superseded = .{};
         for (&released.chains) |*chain| {
-            const current = directories.currentOwned() orelse break;
-            if (current.previous == null and !directories.draining()) break;
-            if (!directories.mayRotate()) break;
-            chain.* = directories.rotate(current.previous);
+            const current = snapshots.currentOwned() orelse break;
+            if (current.previous == null and !snapshots.draining()) break;
+            if (!snapshots.mayFlipEpoch()) break;
+            chain.* = snapshots.flipEpoch(current.previous);
             current.previous = null;
         }
         return released;
     }
 
-    /// A fresh image for the module whose name's scope is `scope`. The
-    /// caller has validated the name; the registry checks it again at
-    /// publication, which is the boundary that owns registry names.
+    /// Creates a new, empty image for the module that `module` identifies.
+    /// The caller has validated the name. The registry checks the name again
+    /// at registration, because registration is the boundary that owns the
+    /// rules for registry names.
     pub fn createImage(
         self: *Registry,
         module: env.ModuleIdentity,
-        provenance: RegistrationProvenance,
+        registrant: Registrant,
     ) error{OutOfMemory}!OwnedImage {
-        return .init(try ModuleImage.create(self.allocator(), self.releaseDomain(), module, provenance));
+        return .init(try ModuleImage.create(self.allocator(), self.releaseDomain(), module, registrant));
     }
 
     pub const NativeCandidateProgress = poll.Progress(OwnedImage);
 
-    /// The single bounded native-definition publication path used by dynamic
-    /// loading and static transport verification. Each turn installs at most
-    /// one validated definition into the unpublished generation.
+    /// The only path that stages the definitions of a native module. Both
+    /// the loading of a dynamic library and the verification of a native
+    /// module linked into the binary use it. Each step stages at most one
+    /// validated definition into the generation, which is not yet
+    /// published.
     pub const NativeCandidateCursor = struct {
         registry: *Registry,
         instance: *native_module.ModuleInstance,
@@ -1444,11 +1511,12 @@ pub const Registry = enum(usize) {
         pub fn init(
             registry: *Registry,
             module: env.ModuleIdentity,
-            provenance: RegistrationProvenance,
+            registrant: Registrant,
             instance: *native_module.ModuleInstance,
         ) error{OutOfMemory}!NativeCandidateCursor {
-            const candidate = try registry.createImage(module, provenance);
-            // The descriptor's module documentation was validated with it.
+            const candidate = try registry.createImage(module, registrant);
+            // The module documentation was validated together with the
+            // descriptor.
             candidate.document(instance.validated().documentation());
             return .{
                 .registry = registry,
@@ -1473,7 +1541,7 @@ pub const Registry = enum(usize) {
             const releases = self.registry.releaseDomain();
             var body: ?value.Value = null;
             defer if (body) |owned| releases.releaseValue(owned);
-            const publication: env.ModulePublication = switch (definition.body) {
+            const publication: env.ModuleDefinitionBody = switch (definition.body) {
                 .call => .{ .native = .{
                     .callable = .{
                         .instance = self.instance,
@@ -1483,7 +1551,7 @@ pub const Registry = enum(usize) {
                     .doc = definition.doc,
                 } },
                 .port => cap: {
-                    const capability = try @import("native_port.zig").sealCapability(self.instance, @intCast(self.definition_index));
+                    const capability = try @import("native_port.zig").registerCapability(self.instance, @intCast(self.definition_index));
                     defer releases.releaseValue(capability);
                     body = try list.fromValues(self.registry.allocator(), &.{capability});
                     break :cap .{ .word = .{
@@ -1502,10 +1570,10 @@ pub const Registry = enum(usize) {
 
     pub const BuiltinCandidateProgress = poll.Progress(OwnedImage);
 
-    /// Publication path for builtin-backed modules. One step installs one
-    /// word, so a module with many words is as bounded as a native one; the
-    /// effect and documentation values are built from the compiled-in text
-    /// whose size is fixed at compile time.
+    /// The path that stages the words of a builtin module. One step stages
+    /// one word, so a module with many words is processed in bounded steps,
+    /// as a native module is. The effect and documentation values are built
+    /// from compiled-in text, whose size is fixed at compile time.
     pub const BuiltinCandidateCursor = struct {
         allocator: std.mem.Allocator,
         releases: *heap.ReleaseDomain,
@@ -1516,14 +1584,14 @@ pub const Registry = enum(usize) {
         pub fn init(
             registry: *Registry,
             scope: env.ModuleIdentity,
-            provenance: RegistrationProvenance,
+            registrant: Registrant,
             module: env.BuiltinModule,
         ) error{OutOfMemory}!BuiltinCandidateCursor {
             var result: BuiltinCandidateCursor = .{
                 .allocator = registry.allocator(),
                 .releases = registry.releaseDomain(),
                 .words = module.words,
-                .candidate = try registry.createImage(scope, provenance),
+                .candidate = try registry.createImage(scope, registrant),
             };
             errdefer result.deinit();
             const document = try result.buildDocumentation(module.doc);
@@ -1546,8 +1614,8 @@ pub const Registry = enum(usize) {
                 return .{ .complete = completed };
             }
             const word = self.words[self.word_index];
-            // Publication retains what it is handed, so this cursor releases
-            // its own reference on every path.
+            // Staging takes its own references to the values it receives, so
+            // this cursor releases its own references on every path.
             const document = try self.buildDocumentation(word.doc);
             defer self.releases.releaseHeader(env.documentationHeader(document));
             const effect = if (word.effect) |source| try self.buildEffect(source) else null;
@@ -1564,8 +1632,9 @@ pub const Registry = enum(usize) {
             return .pending;
         }
 
-        /// Compiled-in documentation is authored already normalized, so the
-        /// text becomes a string value directly.
+        /// Builds a documentation string from compiled-in text. That text is
+        /// written already normalized, so it becomes a string value
+        /// directly.
         fn buildDocumentation(
             self: *BuiltinCandidateCursor,
             source: []const u8,
@@ -1593,35 +1662,45 @@ pub const Registry = enum(usize) {
     };
 
     pub const CommitProgress = poll.Progress(void);
-    /// Whether a top-level publication introduced its name or replaced an
-    /// earlier binding of it.
+    /// Whether a top-level definition introduced its name, or replaced an
+    /// earlier entry for the name.
     pub const DefineOutcome = enum { introduced, replaced };
     pub const DefineProgress = poll.Progress(DefineOutcome);
 
     const EditKind = enum { register, define };
 
-    /// The one registry mutation. Capture the current directory, build a
-    /// successor with the edit applied, and publish the successor under the
-    /// writer lock if the captured one is still current; otherwise discard
-    /// the candidate and start over. A racing edit of any kind is therefore
-    /// observed as exactly one restart, never as a half-applied entry or a
-    /// lost update. Registration and a top-level definition differ only in
-    /// which entry changes and in what they do to the word cells, so each is
-    /// this cursor specialized at compile time.
+    /// The only operation that changes the registry. It runs these steps:
     ///
-    /// The edit keeps the word cells true to the directory it publishes. A
-    /// definition changes what one session name resolves to, so it empties
-    /// that name's cells, publishes, and stores them, in one critical
-    /// section. A registration can change what any name outside core
-    /// resolves to, so before it commits it closes fills and empties those
-    /// cells, a fixed number per step; fills stay closed until it commits or
-    /// is abandoned, so no cell holds an answer read from the directory it
-    /// replaces.
+    /// 1. Take a view of the current snapshot.
+    /// 2. Build a candidate snapshot with the edit applied.
+    /// 3. Under the writer lock, publish the candidate if the snapshot from
+    ///    step 1 is still current. Otherwise, discard the candidate and start
+    ///    again at step 1.
     ///
-    /// The build is one bounded step: a persistent map's edit costs its
-    /// depth, and the candidate shares every unchanged node with the snapshot. Both outcomes retire the candidate
-    /// through `Directory.advanceRetirement`: publication chains it in front
-    /// of the snapshot, and discard retires it alone.
+    /// As a result, a concurrent edit of any kind causes exactly one restart,
+    /// and never a half-applied entry or a lost update. A registration and a
+    /// top-level definition differ only in which entry changes and in what
+    /// they do to the cells, so each is this cursor specialized at compile
+    /// time.
+    ///
+    /// The edit keeps the cells consistent with the snapshot that it
+    /// publishes:
+    ///
+    /// - A definition changes what one session name resolves to. Therefore,
+    ///   in one critical section, it empties that name's cells, publishes the
+    ///   snapshot, and stores the new definition in the cells.
+    /// - A registration can change what any name outside core resolves to.
+    ///   Therefore, before it commits, it closes fills and empties those
+    ///   cells, a fixed number per step. Fills stay closed until the
+    ///   registration commits or is abandoned, so no cell holds a definition
+    ///   that was read from the snapshot that the registration replaces.
+    ///
+    /// Building the candidate is one bounded step, because an edit of a
+    /// persistent map costs work proportional to its depth, and the candidate
+    /// shares every unchanged node with the old snapshot. Both outcomes
+    /// retire the candidate through `Snapshot.advanceRetirement`: publication
+    /// chains the old snapshot behind the candidate, and a discard retires
+    /// the candidate alone.
     fn EditCursor(comptime kind: EditKind) type {
         return struct {
             const Self = @This();
@@ -1635,24 +1714,28 @@ pub const Registry = enum(usize) {
             };
             const Request = switch (kind) {
                 .register => SealedImage,
-                // The cursor owns one reference to a counted entry until it
-                // is released; the published directory takes its own.
+                // The cursor owns one reference to a reference-counted entry
+                // until the cursor is released. The published snapshot takes
+                // its own reference.
                 .define => struct { name: intern.BindingName, entry: env.Entry },
             };
 
             const Build = struct {
-                /// The snapshot the candidate was built from.
+                /// The view of the snapshot that the candidate was built
+                /// from.
                 view: View,
-                candidate: *Directory,
+                candidate: *Snapshot,
             };
             const State = union(enum) {
-                /// The next cell a registration has yet to empty.
+                /// The id of the next cell that a registration must
+                /// empty.
                 emptying: u32,
                 snapshot,
                 commit: Build,
                 complete,
             };
-            /// Cells emptied in one step, under the writer lock.
+            /// The number of cells emptied in one step, under the writer
+            /// lock.
             const cells_per_step = 128;
 
             registry: *Registry,
@@ -1687,7 +1770,7 @@ pub const Registry = enum(usize) {
                 build.view.deinit();
             }
 
-            /// The top-level name a define edit publishes.
+            /// Returns the top-level name that a define edit publishes.
             pub fn definedName(self: *const Self) intern.BindingName {
                 comptime std.debug.assert(kind == .define);
                 return self.request.name;
@@ -1710,49 +1793,53 @@ pub const Registry = enum(usize) {
                     .snapshot => return self.beginSnapshot(),
                     .commit => |*build| {
                         self.registry.lockBlocking();
-                        if (!self.registry.privateState().directories.isCurrent(build.view.directory())) {
+                        if (!self.registry.privateState().snapshots.isCurrent(build.view.snapshot())) {
                             self.registry.unlock();
                             var stale = build.*;
                             self.state = .snapshot;
                             self.discard(&stale);
                             return .pending;
                         }
-                        // Read from the snapshot this edit replaces, which is
-                        // current under the lock.
+                        // The outcome is read from the snapshot that this edit
+                        // replaces, which is current while the lock is held.
                         const defined = switch (kind) {
-                            .define => if (build.view.directory()) |old|
+                            .define => if (build.view.snapshot()) |old|
                                 if (old.names.find(self.request.name) == null) DefineOutcome.introduced else DefineOutcome.replaced
                             else
                                 DefineOutcome.introduced,
                             .register => {},
                         };
-                        build.candidate.previous = @constCast(build.view.directory());
+                        build.candidate.previous = @constCast(build.view.snapshot());
                         const backing = self.registry.privateState();
                         _ = backing.publications.fetchAdd(1, .acq_rel);
-                        // The name's cells are empty across the publication,
-                        // so a reader finds the old answer, then a lookup's,
-                        // then the new one, and never one beside a directory
-                        // that says otherwise.
+                        // The name's cells are empty during the publication.
+                        // Therefore a reader first finds the old definition,
+                        // then the result of a lookup, and then the new
+                        // definition, and never finds a cell that disagrees
+                        // with the current snapshot.
                         if (kind == .define) backing.cells.define(self.request.name, null);
-                        backing.directories.publish(build.candidate);
+                        backing.snapshots.publish(build.candidate);
                         switch (kind) {
-                            // A definition is what the name's cells answer
-                            // now; an import is followed by lookup.
+                            // The name's cells now hold the definition. An
+                            // alias is resolved by lookup instead.
                             .define => switch (self.request.entry) {
                                 .definition => |definition| backing.cells.define(self.request.name, definition),
                                 .alias => {},
                             },
-                            // Nothing was filled since the cells were
-                            // emptied: a restart keeps fills closed.
+                            // No cell was filled after the cells were emptied,
+                            // because fills stay closed across a restart. Now
+                            // that the registration has committed, it opens
+                            // fills again.
                             .register => {
                                 backing.fills_closed -= 1;
                                 self.closed_fills = false;
                             },
                         }
                         _ = backing.publications.fetchAdd(1, .acq_rel);
-                        // A writer rotates too, so reclamation advances
-                        // while readers overlap without end.
-                        const released = self.registry.rotateDirectories();
+                        // A writer also flips the epoch, so that reclamation
+                        // makes progress even when readers overlap without
+                        // a gap.
+                        const released = self.registry.flipSnapshotEpoch();
                         self.registry.unlock();
                         released.retire(self.registry.releaseDomain());
                         var published = build.*;
@@ -1774,7 +1861,7 @@ pub const Registry = enum(usize) {
                     .define => {},
                 }
                 var captured = self.registry.view();
-                const candidate = self.buildCandidate(captured.directory()) catch |err| {
+                const candidate = self.buildCandidate(captured.snapshot()) catch |err| {
                     captured.deinit();
                     return err;
                 };
@@ -1782,14 +1869,15 @@ pub const Registry = enum(usize) {
                 return .pending;
             }
 
-            /// The successor directory: the snapshot's maps with this edit's
-            /// one entry changed. Bounded by the maps' depth.
-            fn buildCandidate(self: *Self, snapshot: ?*const Directory) error{OutOfMemory}!*Directory {
+            /// Builds the candidate snapshot: the old snapshot's maps with
+            /// this edit's one entry changed. The work is proportional to the
+            /// maps' depth.
+            fn buildCandidate(self: *Self, snapshot: ?*const Snapshot) error{OutOfMemory}!*Snapshot {
                 const releases = self.registry.releaseDomain();
-                // Read the maps alone: `previous` is rewritten under the writer
-                // lock when readers quiesce, so copying the whole snapshot
-                // would race with that detach.
-                const empty: Directory = .{};
+                // Only the maps are read. `previous` is rewritten under the
+                // writer lock when readers leave, so copying the whole
+                // snapshot would race with that write.
+                const empty: Snapshot = .{};
                 const source = snapshot orelse &empty;
                 const old = .{
                     .modules = source.modules,
@@ -1808,7 +1896,7 @@ pub const Registry = enum(usize) {
                     .register => old.names.retain(),
                 };
                 errdefer names.release(releases);
-                const candidate = try releases.allocator.create(Directory);
+                const candidate = try releases.allocator.create(Snapshot);
                 candidate.* = .{ .modules = modules, .names = names };
                 return candidate;
             }
@@ -1821,14 +1909,15 @@ pub const Registry = enum(usize) {
     pub fn registrationCursor(self: *Registry, image: SealedImage) RegistrationCursor {
         return .{ .registry = self, .request = image };
     }
-    /// Publishes one top-level name. The cursor takes the caller's reference
-    /// to a counted entry.
+    /// Returns a cursor that publishes one top-level name. The cursor takes
+    /// ownership of the caller's reference to a reference-counted entry.
     pub fn defineCursor(self: *Registry, name: intern.BindingName, entry: env.Entry) DefineCursor {
         return .{ .registry = self, .request = .{ .name = name, .entry = entry } };
     }
 
-    /// The registration a module name selects in a snapshot this cursor
-    /// captures and holds, for a holder that has no view of its own.
+    /// A cursor that finds the generation that a module name selects, in a
+    /// snapshot that the cursor itself holds. It is for a caller that has no
+    /// view of its own.
     pub const AcquireCursor = struct {
         view: View,
         cursor: ModuleCursor,
@@ -1837,7 +1926,8 @@ pub const Registry = enum(usize) {
             self.view.deinit();
             self.* = undefined;
         }
-        /// The registration found is borrowed from this cursor's view.
+        /// Advances the lookup by one step. The generation it completes
+        /// with is borrowed from this cursor's view.
         pub fn advance(self: *AcquireCursor) ModuleCursor.Progress {
             return self.cursor.advance();
         }
@@ -1847,9 +1937,9 @@ pub const Registry = enum(usize) {
         return .{ .view = captured, .cursor = captured.moduleCursor(name) };
     }
 
-    /// Captures the current snapshot as one coherent view.
+    /// Returns a view that holds the current snapshot.
     pub fn view(self: *const Registry) View {
-        return .{ .registry = self, .lease = self.privateState().directories.acquire() };
+        return .{ .registry = self, .lease = self.privateState().snapshots.acquire() };
     }
 
     pub const BeginLoadingProgress = poll.Progress(LoadingOutcome);
@@ -2005,10 +2095,10 @@ comptime {
     heap.requireOpaqueHostRoot(Registry, RegistryState);
 }
 
-/// Blocking drives for tests. Production acquires a generation through the
-/// resumable cursor, so a blocking wrapper in the production surface would be
-/// an operation nothing calls — and one that lets a test skip the very
-/// resumability it should be exercising.
+/// Blocking helpers for tests. Production code finds a generation through
+/// the resumable cursor. A blocking wrapper in the production API would be an
+/// operation that nothing calls, and it would let a test skip the
+/// resumability that the test should exercise.
 pub const testing = if (builtin.is_test) struct {
     /// Whether `name` is registered now.
     pub fn registered(registry: *const Registry, name: intern.ModuleName) bool {

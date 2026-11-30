@@ -1,4 +1,15 @@
-//! Shared resource execution, controller lanes, and publication lifetime.
+//! The resource record that every native port backend uses. It runs the
+//! resource's controller lanes, and it orders the resource's publication,
+//! cancellation, and cleanup.
+//!
+//! An operation declared as a finalizer seals the resource. Admission of a
+//! finalizer stops all later admission in the same locked step that queues
+//! it, so no operation can be admitted behind it. Before the finalizer's
+//! callback runs, the record closes the group of dependent children, waits
+//! until that group has closed, and waits until no admitted operation still
+//! uses the resource's state. Admission never reopens, even when the
+//! finalizer fails, because a failed finalizer's private state stays owned
+//! until the resource's joined cleanup.
 const ResourceBackend = @import("native_port.zig").ResourceBackend;
 const std = @import("std");
 const heap = @import("heap.zig");
@@ -21,23 +32,24 @@ fn unlock(mutex: *std.Io.Mutex) void {
     std.Io.Threaded.mutexUnlock(mutex);
 }
 
-/// Native resource lifetime owns execution, cancellation, publication, and
-/// cleanup order independently of the backend callback implementation.
+/// One native resource. The record controls execution, cancellation,
+/// publication, and the order of cleanup, so the backend callbacks do not
+/// have to.
 pub const Resource = struct {
-    const Cell = @This();
+    const Record = @This();
     const Operation = @import("port_operation.zig").Exchange;
     const Operations = Operation.Lane;
     pub const Request = struct { code: u32, lane: u32, endpoints: u64, mode: @import("port_operation.zig").Mode };
-    pub const Group = controllers.Group(Cell, void, .{
+    pub const Group = controllers.Group(Record, void, .{
         .retain = retainReadiness,
         .retireLocked = retireExecutionLocked,
         .ownership = transferOwnership,
         .release = releaseReadiness,
         .retireAfterUnlock = retireDependency,
     });
-    const Transfer = transfers.ScopeTransfer(Cell, transferOwnership, transferLive);
-    pub const Parent = struct { cell: *Cell, group: *scheduler.ExternalGroup, lifetime: union(enum) { initialization, resource, inherited: ?*scheduler.ExternalGroup } = .resource };
-    const Attachment = struct { parent: *Cell, group: *scheduler.ExternalGroup, membership: external.ScopeMembership };
+    const Transfer = transfers.ScopeTransfer(Record, transferOwnership, transferLive);
+    pub const Parent = struct { cell: *Record, group: *scheduler.ExternalGroup, lifetime: union(enum) { initialization, resource, inherited: ?*scheduler.ExternalGroup } = .resource };
+    const Attachment = struct { parent: *Record, group: *scheduler.ExternalGroup, membership: external.ScopeMembership };
     const Inherited = struct { group: *scheduler.ExternalGroup, membership: external.ScopeMembership };
     const Initializing = struct { origin: Attachment, inherited: ?Inherited = null };
     pub const Admission = @import("port_exchange.zig").Admission;
@@ -54,7 +66,7 @@ pub const Resource = struct {
     closed: std.atomic.Value(bool) = .init(false),
     mutex: std.Io.Mutex = .init,
     changed: std.Io.Condition = .init,
-    waits: external.WaitList(Cell) = .{},
+    waits: external.WaitList(Record) = .{},
     ownership: external.Ownership = .provisional,
     publication: ?*resource_api.PublicationAuthority = null,
     dependency: union(enum) {
@@ -72,16 +84,18 @@ pub const Resource = struct {
     shutdown_state: union(enum) { idle, requested, running, completed: ?Failure, aborted } = .idle,
     lanes: [max_lanes]Operations,
 
-    /// Failure retains the prepared adapter. Success consumes it and derives
-    /// allocation and executor authority from its owner before publication.
-    pub fn initialize(self: *Cell, adapter: ResourceBackend, worker: *const scheduler.WorkerScheduler, lane_count: u32, capacity: u32, graceful: bool, activity_count: u32) error{ OutOfMemory, InvalidLimits }!void {
+    /// Initializes the record with controller threads. On success, the record
+    /// takes ownership of `adapter`, and before publication it takes its
+    /// allocator and executor from the adapter's owner. On failure, the caller
+    /// still owns `adapter`.
+    pub fn initialize(self: *Record, adapter: ResourceBackend, worker: *const scheduler.WorkerScheduler, lane_count: u32, capacity: u32, graceful: bool, activity_count: u32) error{ OutOfMemory, InvalidLimits }!void {
         if (activity_count > @import("port-declarations").max_activities) return error.InvalidLimits;
         try validateCapacity(lane_count, capacity);
         const group = try Group.init(adapter.allocator(), adapter.executor(), self);
         self.initializeReserved(adapter, worker, lane_count, capacity, graceful, group);
         self.activity_count = activity_count;
     }
-    pub fn initializeCooperative(self: *Cell, adapter: ResourceBackend, worker: *const scheduler.WorkerScheduler, lane_count: u32, capacity: u32) error{ OutOfMemory, InvalidLimits, Io }!void {
+    pub fn initializeCooperative(self: *Record, adapter: ResourceBackend, worker: *const scheduler.WorkerScheduler, lane_count: u32, capacity: u32) error{ OutOfMemory, InvalidLimits, Io }!void {
         try validateCapacity(lane_count, capacity);
         if (lane_count != 1) return error.InvalidLimits;
         const group = try Group.initCooperative(worker, self, advanceCooperative);
@@ -90,10 +104,10 @@ pub const Resource = struct {
     fn validateCapacity(lane_count: u32, capacity: u32) error{InvalidLimits}!void {
         if (lane_count == 0 or lane_count > max_lanes or capacity < lane_count or capacity > 256) return error.InvalidLimits;
     }
-    fn initializeReserved(self: *Cell, adapter: ResourceBackend, worker: *const scheduler.WorkerScheduler, lane_count: u32, capacity: u32, graceful: bool, group: *Group) void {
+    fn initializeReserved(self: *Record, adapter: ResourceBackend, worker: *const scheduler.WorkerScheduler, lane_count: u32, capacity: u32, graceful: bool, group: *Group) void {
         self.* = .{ .adapter = adapter, .allocator = adapter.allocator(), .scheduler = worker, .controllers = group, .lane_count = lane_count, .operation_capacity = capacity, .graceful = graceful, .lanes = @splat(Operations.init(&self.mutex)) };
     }
-    fn advanceCooperative(self: *Cell) scheduler.Cooperative.Progress {
+    fn advanceCooperative(self: *Record) scheduler.Cooperative.Progress {
         lock(&self.mutex);
         const phase = self.phase;
         switch (phase) {
@@ -114,8 +128,9 @@ pub const Resource = struct {
                 return .yielded;
             },
             .open, .closing => {
-                // One callback slice per queue turn. Empty-lane scanning
-                // is bounded by the descriptor's fixed lane ceiling.
+                // Each step runs one callback slice for one lane. The scan for
+                // a nonempty lane is bounded because the descriptor fixes the
+                // number of lanes, and that number is at most `max_lanes`.
                 var selected: ?*Operations = null;
                 for (self.lanes[0..self.lane_count]) |*lane| {
                     if (lane.dispatchable()) {
@@ -166,8 +181,9 @@ pub const Resource = struct {
                     unlock(&self.mutex);
                     return .waiting;
                 }
-                // Unpublished admissions still own queue positions. Their
-                // publication or rollback wakes execution to settle them.
+                // An admitted operation that has not yet been published still
+                // holds its queue position. Its publication or its rollback
+                // wakes this record, which then settles it.
                 for (self.lanes[0..self.lane_count]) |*lane| if (!lane.empty()) {
                     unlock(&self.mutex);
                     return .waiting;
@@ -203,7 +219,7 @@ pub const Resource = struct {
             .cleaned, .joined => unreachable,
         }
     }
-    fn release(self: *Cell) void {
+    fn release(self: *Record) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         if (self.publication) |authority| authority.deinit();
         if (self.children) |children| children.release();
@@ -211,7 +227,7 @@ pub const Resource = struct {
         if (self.initialization_details) |details| details.release();
         self.adapter.destroy(self);
     }
-    pub fn run(execution: *controllers.Execution, self: *Cell) void {
+    pub fn run(execution: *controllers.Execution, self: *Record) void {
         lock(&self.mutex);
         self.adapter.initState();
         const initialize_backend = !self.closed.load(.acquire);
@@ -222,9 +238,11 @@ pub const Resource = struct {
         if (self.initialization_failure != null) self.closed.store(true, .release);
         const lanes = if (self.closed.load(.acquire)) 1 else self.lane_count + @as(u32, @intFromBool(self.graceful)) + self.activity_count;
         unlock(&self.mutex);
-        execution.runLanes(lanes, self, Cell.runLane, Cell.failLaneStartup, Cell.publishInitialization);
-        // Join all operation execution and cancellation notification before
-        // destroying transport and backend state or detaching scope ownership.
+        execution.runLanes(lanes, self, Record.runLane, Record.failLaneStartup, Record.publishInitialization);
+        // `runLanes` has returned, so every lane has finished executing
+        // operations and delivering cancellation notices. Only after that may
+        // this code destroy the transport and backend state or detach the
+        // task scope membership.
         lock(&self.mutex);
         unlock(&self.mutex);
         self.adapter.abortTransport();
@@ -240,7 +258,7 @@ pub const Resource = struct {
         self.phase = .cleaned;
         unlock(&self.mutex);
     }
-    fn runShutdown(self: *Cell) void {
+    fn runShutdown(self: *Record) void {
         lock(&self.mutex);
         while (self.shutdown_state == .idle and !self.closed.load(.acquire)) self.changed.waitUncancelable(io(), &self.mutex);
         if (self.closed.load(.acquire)) {
@@ -256,15 +274,18 @@ pub const Resource = struct {
         self.closeLocked();
         unlock(&self.mutex);
     }
-    pub fn failInitialization(self: *Cell, failure: Failure) void {
+    pub fn failInitialization(self: *Record, failure: Failure) void {
         lock(&self.mutex);
         defer unlock(&self.mutex);
         if (self.initialization_failure == null or failure == .out_of_memory) self.initialization_failure = failure;
     }
-    /// The initialization callback alone may replace diagnostic storage.
-    /// Success consumes it before initialization is published; rejection
-    /// retains it. Final resource release retires the immutable result.
-    pub fn replaceInitializationDetails(self: *Cell, incoming: *diagnostics.Owned) bool {
+    /// Replaces the initialization diagnostics with `incoming`, and returns
+    /// whether it did. Only the initialization callback may call this
+    /// function, and only before initialization is published. When it returns
+    /// true, the record owns `incoming`. When it returns false, the caller
+    /// still owns `incoming`. The release of the resource's final reference
+    /// releases the stored diagnostics.
+    pub fn replaceInitializationDetails(self: *Record, incoming: *diagnostics.Owned) bool {
         lock(&self.mutex);
         if (self.phase != .initializing) {
             unlock(&self.mutex);
@@ -276,26 +297,26 @@ pub const Resource = struct {
         if (previous) |details| details.release();
         return true;
     }
-    pub fn resourceInitialization(self: *Cell) resource_api.Initialization {
+    pub fn resourceInitialization(self: *Record) resource_api.Initialization {
         return switch (self.initialized()) {
             .ready => .ready,
             .pending => .{ .pending = self.source(0) },
             .failed => |failure| .{ .failed = .{ .report = failure, .details = if (self.initialization_details) |details| details.view() else null } },
         };
     }
-    pub fn resourceAllocator(self: *Cell) std.mem.Allocator {
+    pub fn resourceAllocator(self: *Record) std.mem.Allocator {
         return self.allocator;
     }
-    pub fn resourceClose(self: *Cell) void {
+    pub fn resourceClose(self: *Record) void {
         self.close();
     }
-    pub fn resourceJoined(self: *Cell) bool {
+    pub fn resourceJoined(self: *Record) bool {
         return self.joined();
     }
-    pub fn resourceSource(self: *Cell) external.ReadinessSource {
+    pub fn resourceSource(self: *Record) external.ReadinessSource {
         return self.source(1);
     }
-    pub fn resourceShutdown(self: *Cell) resource_api.Shutdown {
+    pub fn resourceShutdown(self: *Record) resource_api.Shutdown {
         return switch (self.shutdown()) {
             .pending => .pending,
             .ready => .ready,
@@ -303,34 +324,34 @@ pub const Resource = struct {
             .failed => |failure| .{ .failed = failure },
         };
     }
-    pub fn resourcePublicationMutex(self: *Cell) *std.Io.Mutex {
+    pub fn resourcePublicationMutex(self: *Record) *std.Io.Mutex {
         return &self.mutex;
     }
-    pub fn resourcePublicationGroupLocked(self: *Cell) resource_api.PublicationStatus {
+    pub fn resourcePublicationGroupLocked(self: *Record) resource_api.PublicationStatus {
         return if (self.publication) |authority| authority.statusLocked() else .published;
     }
-    pub fn resourceOwnershipLocked(self: *Cell) *external.Ownership {
+    pub fn resourceOwnershipLocked(self: *Record) *external.Ownership {
         return &self.ownership;
     }
-    pub fn resourceMarkPublishedLocked(self: *Cell) void {
+    pub fn resourceMarkPublishedLocked(self: *Record) void {
         self.publication.?.publishLocked();
     }
-    pub fn resourceMember(self: *Cell) external.ScopeMember {
-        return external.scopeMember(Cell, self);
+    pub fn resourceMember(self: *Record) external.ScopeMember {
+        return external.scopeMember(Record, self);
     }
-    pub fn retainReadiness(self: *Cell) void {
+    pub fn retainReadiness(self: *Record) void {
         _ = self.refs.fetchAdd(1, .monotonic);
     }
-    pub fn releaseReadiness(self: *Cell) void {
+    pub fn releaseReadiness(self: *Record) void {
         self.release();
     }
-    pub fn retainExternalMember(self: *Cell) void {
+    pub fn retainExternalMember(self: *Record) void {
         self.retainReadiness();
     }
-    pub fn releaseExternalMember(self: *Cell) void {
+    pub fn releaseExternalMember(self: *Record) void {
         self.release();
     }
-    pub fn cancelExternalMember(self: *Cell, scope: *external.ScopeIdentity) void {
+    pub fn cancelExternalMember(self: *Record, scope: *external.ScopeIdentity) void {
         lock(&self.mutex);
         defer unlock(&self.mutex);
         const dependent = switch (self.dependency) {
@@ -342,19 +363,19 @@ pub const Resource = struct {
         };
         if (self.ownership.authorizesCancellation(scope) or dependent) self.closeLocked();
     }
-    pub fn releasePort(self: *Cell) void {
+    pub fn releasePort(self: *Record) void {
         lock(&self.mutex);
         if (self.resourcePublicationGroupLocked() != .published) self.closeLocked();
         unlock(&self.mutex);
         self.release();
     }
-    pub fn registerReadiness(self: *Cell, key: u64, target: external.WakeTarget) external.RegisterError!external.RegisterResult {
-        return external.WaitList(Cell).register(self, key, target);
+    pub fn registerReadiness(self: *Record, key: u64, target: external.WakeTarget) external.RegisterError!external.RegisterResult {
+        return external.WaitList(Record).register(self, key, target);
     }
-    pub fn prepareInitializationWait(self: *Cell, target: external.WakeTarget) external.RegisterError!*external.WaitList(Cell).Prepared {
-        return external.WaitList(Cell).prepare(self, 0, target);
+    pub fn prepareInitializationWait(self: *Record, target: external.WakeTarget) external.RegisterError!*external.WaitList(Record).Prepared {
+        return external.WaitList(Record).prepare(self, 0, target);
     }
-    pub fn readyLocked(self: *Cell, key: u64) bool {
+    pub fn readyLocked(self: *Record, key: u64) bool {
         return switch (key) {
             0 => self.phase != .reserved and self.phase != .initializing,
             1 => self.phase == .joined,
@@ -362,18 +383,18 @@ pub const Resource = struct {
                 self.lanes[key - 2].hasCapacity(self.laneCapacity(@intCast(key - 2))),
         };
     }
-    pub fn wakeReasonLocked(_: *Cell, _: u64) external.Wake {
+    pub fn wakeReasonLocked(_: *Record, _: u64) external.Wake {
         return .ready;
     }
-    pub fn laneCapacity(self: *Cell, lane: u32) u32 {
+    pub fn laneCapacity(self: *Record, lane: u32) u32 {
         const total = self.operation_capacity;
         const lanes = self.lane_count;
         return total / lanes + @as(u32, @intFromBool(lane < total % lanes));
     }
-    fn source(self: *Cell, key: u64) external.ReadinessSource {
-        return external.readinessSource(Cell, self, key);
+    fn source(self: *Record, key: u64) external.ReadinessSource {
+        return external.readinessSource(Record, self, key);
     }
-    pub fn initialized(self: *Cell) union(enum) { pending, ready, failed: Failure } {
+    pub fn initialized(self: *Record) union(enum) { pending, ready, failed: Failure } {
         lock(&self.mutex);
         defer unlock(&self.mutex);
         return switch (self.phase) {
@@ -382,17 +403,17 @@ pub const Resource = struct {
             .reserved_closed, .closing, .waiting_children, .cleaning, .cleaned, .joined => .{ .failed = self.initialization_failure orelse Failure.init(.io, "port is closed") },
         };
     }
-    pub fn joined(self: *Cell) bool {
+    pub fn joined(self: *Record) bool {
         lock(&self.mutex);
         defer unlock(&self.mutex);
         return self.phase == .joined;
     }
-    pub fn close(self: *Cell) void {
+    pub fn close(self: *Record) void {
         lock(&self.mutex);
         defer unlock(&self.mutex);
         self.closeLocked();
     }
-    pub fn shutdown(self: *Cell) union(enum) { pending, ready, unsupported, failed: Failure } {
+    pub fn shutdown(self: *Record) union(enum) { pending, ready, unsupported, failed: Failure } {
         lock(&self.mutex);
         defer unlock(&self.mutex);
         if (!self.graceful) return .unsupported;
@@ -414,13 +435,14 @@ pub const Resource = struct {
             .idle, .requested, .running, .aborted => .{ .failed = Failure.init(.io, "resource closed before graceful shutdown completed") },
         };
     }
-    pub fn closeLocked(self: *Cell) void {
+    pub fn closeLocked(self: *Record) void {
         if (self.closed.swap(true, .acq_rel)) return;
         if (self.publication) |authority| authority.revokeLocked();
         const notify_backend = self.phase == .initializing or self.phase == .open;
         self.phase = if (self.phase == .reserved) .reserved_closed else .closing;
         if (self.children) |children| children.close();
-        // Total admission, across every lane, is capped at 256.
+        // This walk is bounded because the total number of admitted
+        // operations, across every lane, is at most 256.
         for (self.lanes[0..self.lane_count]) |*lane| {
             var ticket = lane.front();
             while (ticket) |current| : (ticket = current.successor()) current.owner().markCancelled();
@@ -431,17 +453,19 @@ pub const Resource = struct {
         self.changed.broadcast(io());
         self.waits.notifyLocked(self);
     }
-    fn failLaneStartup(self: *Cell) void {
+    fn failLaneStartup(self: *Record) void {
         lock(&self.mutex);
         self.initialization_failure = Failure.init(.io, "cannot start port controller lane");
         self.closeLocked();
         unlock(&self.mutex);
     }
-    fn publishInitialization(self: *Cell) void {
+    fn publishInitialization(self: *Record) void {
         lock(&self.mutex);
-        // Successful independent construction consumes its temporary
-        // parent borrow before readiness can publish the child. Detach
-        // outside this lock; parent retirement can wake immediately.
+        // When an independent resource initializes successfully, it drops its
+        // temporary membership in the parent's group before readiness
+        // publishes the resource. The membership is detached outside this
+        // lock, because detaching it can immediately wake the parent's
+        // retirement.
         var temporary: ?external.ScopeMembership = null;
         if (!self.closed.load(.acquire) and self.dependency == .initializing) {
             const initializing = self.dependency.initializing;
@@ -456,19 +480,19 @@ pub const Resource = struct {
         self.changed.broadcast(io());
         unlock(&self.mutex);
     }
-    pub fn prepareStartup(cell: *Cell, scope: *scheduler.TaskScope) error{ OutOfMemory, ScopeClosing }!void {
-        try transfers.publishScope(Cell, cell, scope, Cell.transferOwnership);
+    pub fn prepareStartup(cell: *Record, scope: *scheduler.TaskScope) error{ OutOfMemory, ScopeClosing }!void {
+        try transfers.publishScope(Record, cell, scope, Record.transferOwnership);
     }
-    pub fn abortStartup(cell: *Cell) void {
+    pub fn abortStartup(cell: *Record) void {
         cell.closed.store(true, .release);
     }
-    fn retireExecutionLocked(cell: *Cell, _: controllers.Outcome(void)) void {
+    fn retireExecutionLocked(cell: *Record, _: controllers.Outcome(void)) void {
         cell.adapter.retire(cell);
         cell.phase = .joined;
         cell.waits.notifyLocked(cell);
         cell.changed.broadcast(io());
     }
-    fn retireDependency(self: *Cell) void {
+    fn retireDependency(self: *Record) void {
         lock(&self.mutex);
         const previous = self.dependency;
         self.dependency = .retired;
@@ -490,9 +514,11 @@ pub const Resource = struct {
         }
         if (origin) |*membership| membership.detach();
     }
-    /// Returns an owned group pin; the caller releases it on either outcome.
-    /// An inherited lifetime does not grant access to the ancestor's state.
-    pub fn inheritChildGroup(self: *Cell) error{Closed}!?*scheduler.ExternalGroup {
+    /// Returns a new reference to the group that a child resource inherits, or
+    /// null when there is none. The caller must release the reference whether
+    /// or not the child is created. Inheriting a group's lifetime does not give
+    /// the child access to the ancestor's state.
+    pub fn inheritChildGroup(self: *Record) error{Closed}!?*scheduler.ExternalGroup {
         lock(&self.mutex);
         defer unlock(&self.mutex);
         if (self.closed.load(.acquire)) return error.Closed;
@@ -505,10 +531,11 @@ pub const Resource = struct {
         group.retain();
         return group;
     }
-    /// One admitted native-state lease. Closing the issuer stops new leases;
-    /// joined cleanup and finalization wait for every existing lease.
+    /// One admitted lease on the resource's native state. After the resource
+    /// closes, it admits no new leases. Cleanup and finalization wait until
+    /// every existing lease has been released.
     pub const Lease = opaque {
-        fn cell(self: *Lease) *Cell {
+        fn cell(self: *Lease) *Record {
             return @ptrCast(@alignCast(self));
         }
         pub fn adapter(self: *Lease) *ResourceBackend {
@@ -524,7 +551,7 @@ pub const Resource = struct {
             target.releaseReadiness();
         }
     };
-    pub fn acquireLease(self: *Cell) error{Closed}!*Lease {
+    pub fn acquireLease(self: *Record) error{Closed}!*Lease {
         lock(&self.mutex);
         defer unlock(&self.mutex);
         if (self.phase != .open or self.admission != .open or self.closed.load(.acquire)) return error.Closed;
@@ -532,15 +559,15 @@ pub const Resource = struct {
         self.retainReadiness();
         return @ptrCast(self);
     }
-    pub fn childrenClosed(self: *Cell) void {
+    pub fn childrenClosed(self: *Record) void {
         self.controllers.wake();
     }
-    pub fn childGroup(self: *Cell) error{ OutOfMemory, Closed }!*scheduler.ExternalGroup {
+    pub fn childGroup(self: *Record) error{ OutOfMemory, Closed }!*scheduler.ExternalGroup {
         lock(&self.mutex);
         const existing = self.children;
         unlock(&self.mutex);
         if (existing) |group| return group;
-        const candidate = try scheduler.ExternalGroup.create(self.scheduler, Cell, self);
+        const candidate = try scheduler.ExternalGroup.create(self.scheduler, Record, self);
         lock(&self.mutex);
         const closed = self.closed.load(.acquire);
         if (!closed and self.children == null) {
@@ -553,9 +580,9 @@ pub const Resource = struct {
         candidate.release();
         return selected orelse error.Closed;
     }
-    pub fn prepareChildStartup(self: *Cell, provisional: *scheduler.ExternalGroup, dependent: ?Parent) error{ OutOfMemory, ScopeClosing }!void {
+    pub fn prepareChildStartup(self: *Record, provisional: *scheduler.ExternalGroup, dependent: ?Parent) error{ OutOfMemory, ScopeClosing }!void {
         const Publication = struct {
-            cell: *Cell,
+            cell: *Record,
             parent: ?Parent,
             pub fn lock(item: *@This()) void {
                 std.Io.Threaded.mutexLockUncancelable(&item.cell.mutex);
@@ -578,16 +605,16 @@ pub const Resource = struct {
         };
         var publication: Publication = .{ .cell = self, .parent = null };
         var incoming: [16]?external.ScopeMember = @splat(null);
-        incoming[0] = external.scopeMember(Cell, self);
+        incoming[0] = external.scopeMember(Record, self);
         if (!try provisional.publish(incoming, &publication)) return error.ScopeClosing;
         if (dependent) |parent| {
             publication.parent = parent;
             incoming = @splat(null);
-            incoming[0] = external.scopeMember(Cell, self);
+            incoming[0] = external.scopeMember(Record, self);
             if (!try parent.group.publish(incoming, &publication)) return error.ScopeClosing;
             if (parent.lifetime == .inherited) if (parent.lifetime.inherited) |group| {
                 const Inheritance = struct {
-                    cell: *Cell,
+                    cell: *Record,
                     group: *scheduler.ExternalGroup,
                     pub fn lock(item: *@This()) void {
                         std.Io.Threaded.mutexLockUncancelable(&item.cell.mutex);
@@ -605,12 +632,12 @@ pub const Resource = struct {
                 };
                 var inheritance: Inheritance = .{ .cell = self, .group = group };
                 incoming = @splat(null);
-                incoming[0] = external.scopeMember(Cell, self);
+                incoming[0] = external.scopeMember(Record, self);
                 if (!try group.publish(incoming, &inheritance)) return error.ScopeClosing;
             };
         }
     }
-    fn runLane(self: *Cell, index: usize) void {
+    fn runLane(self: *Record, index: usize) void {
         if (index >= self.lane_count) {
             if (self.graceful and index == self.lane_count) return self.runShutdown();
             return self.adapter.runActivity(self, @intCast(index - self.lane_count - @intFromBool(self.graceful)));
@@ -625,7 +652,7 @@ pub const Resource = struct {
             _ = lane.runNext();
         }
     }
-    pub fn admitOnLane(self: *Cell, selected: Request, scope: *scheduler.TaskScope, request: *const port_message.Validated) error{ OutOfMemory, ScopeClosing }!Admission {
+    pub fn admitOnLane(self: *Record, selected: Request, scope: *scheduler.TaskScope, request: *const port_message.Validated) error{ OutOfMemory, ScopeClosing }!Admission {
         lock(&self.mutex);
         const closed = self.closed.load(.acquire) or self.shutdown_state != .idle or self.admission != .open;
         const lane = selected.lane;
@@ -651,19 +678,19 @@ pub const Resource = struct {
         const identity = self.adapter.nextIdentity();
         return .{ .exchange = try op.publish(identity, scope) };
     }
-    fn transferOwnership(self: *Cell) *external.Ownership {
+    fn transferOwnership(self: *Record) *external.Ownership {
         return &self.ownership;
     }
-    fn transferLive(self: *Cell) bool {
+    fn transferLive(self: *Record) bool {
         return !self.closed.load(.acquire);
     }
-    pub fn prepareScopeTransfer(self: *Cell, from: *heap.ScopeIdentity, to: *heap.ScopeIdentity) heap.PortTransferError!void {
+    pub fn prepareScopeTransfer(self: *Record, from: *heap.ScopeIdentity, to: *heap.ScopeIdentity) heap.PortTransferError!void {
         return Transfer.prepare(self, from, to);
     }
-    pub fn commitScopeTransfer(self: *Cell) void {
+    pub fn commitScopeTransfer(self: *Record) void {
         Transfer.commit(self);
     }
-    pub fn abortScopeTransfer(self: *Cell) void {
+    pub fn abortScopeTransfer(self: *Record) void {
         Transfer.abort(self);
     }
 };

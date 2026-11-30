@@ -66,7 +66,8 @@
  ### def join
  (segments -- path :
   "Join a list of string segments with `/` and normalize the result. Empty segments are ignored; an
-   empty or all-empty list yields `.`. A non-list or a non-string member is `` `type ``.")
+   empty or all-empty list yields `.`. A value that is not a list, or a member that is not a string,
+   raises `` `type ``.")
  (dup type `list match?
   `type error.new "path.join expects a list of string segments" error.with-message assert
   dup (str.str?) all?

@@ -1,10 +1,12 @@
-//! Canonical prose normalization for reflective definition documentation.
+//! Normalizes the prose of definition documentation into its canonical form,
+//! which reflection words such as `doc` return.
 //!
-//! Prose paragraphs fold into one line and bullets into one line each. A
-//! paragraph with no bullets whose lines do not all start at one column is
-//! laid out by hand, such as an example, and keeps its lines and their
-//! indentation past the margin. A first line beside the opening quote has no
-//! column of its own and does not count.
+//! Each prose paragraph is joined into one line, and each bullet is joined
+//! into one line. A paragraph that has no bullets and whose lines do not all
+//! start at the same column is treated as laid out by hand, such as an
+//! example. Such a paragraph keeps its lines, and keeps their indentation
+//! beyond the margin. A first line that starts right after the opening quote
+//! has no column of its own, so it is not counted.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -19,7 +21,8 @@ const Line = struct {
     end: usize,
     leading: usize,
     blank: bool,
-    /// Set on a paragraph's first line when the paragraph keeps its lines.
+    /// Whether the paragraph keeps its lines. It is set only on the
+    /// paragraph's first line.
     verbatim: bool = false,
 };
 
@@ -37,8 +40,8 @@ pub fn normalize(
     return poll.driveFallible(Value, &cursor, .{&work});
 }
 
-/// The codepoints normalization reads: a string value, or text a caller has
-/// already decoded.
+/// The text that normalization reads: a string value, or codepoints that a
+/// caller has already decoded.
 pub const Text = union(enum) {
     string: Value,
     codepoints: []const u32,
@@ -57,8 +60,9 @@ pub const Text = union(enum) {
     }
 };
 
-/// Normalization as a string value: the codepoint normalization, then one
-/// polled materialization of its result.
+/// Normalizes a string value and returns the result as a string value. The
+/// cursor first runs the codepoint normalization, and then builds the
+/// resulting string in resumable steps.
 pub const NormalizeCursor = struct {
     pub const owned_disposal: heap.OwnedDisposal = .retire;
 
@@ -99,9 +103,11 @@ pub const NormalizeCursor = struct {
     }
 };
 
-/// Resumable two-pass documentation normalization to codepoints. Line
-/// discovery, margin selection, collapsed rendering, and the exact output
-/// fill all keep their next position in this owned state.
+/// Normalizes documentation text to codepoints, in resumable steps. It
+/// renders in two passes: the first counts the output, and the second fills
+/// an output buffer of exactly that size. Each phase (finding lines, choosing
+/// the margin, classifying paragraphs, and the two rendering passes) stores
+/// its next position in this state.
 pub const CodepointNormalizer = struct {
     allocator: std.mem.Allocator,
     text: Text,
@@ -156,7 +162,8 @@ pub const CodepointNormalizer = struct {
         self.* = undefined;
     }
 
-    /// The normalized codepoints, owned by the caller, once done.
+    /// Advances the normalization. Completes with the normalized codepoints,
+    /// which the caller then owns.
     pub fn advance(self: *CodepointNormalizer, work: *poll.WorkBudget) error{OutOfMemory}!poll.Progress([]u32) {
         while (true) {
             if (self.phase == .complete) {
@@ -263,8 +270,9 @@ pub const CodepointNormalizer = struct {
         self.paragraph_first = null;
     }
 
-    /// Indentation a line keeps past the margin. The first line, when it opens
-    /// the string, sits beside the quote and keeps none.
+    /// Returns the indentation that a line keeps beyond the margin. If the
+    /// first line starts the string, it starts right after the quote, so it
+    /// keeps no indentation.
     fn remainingIndent(self: *const CodepointNormalizer, index: usize) usize {
         const line = self.lines[index];
         const removed = if (index == 0 and line.start == 0)

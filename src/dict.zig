@@ -1,4 +1,15 @@
-//! Insertion-ordered K-style dictionaries with order-independent identity.
+//! Dictionaries in the style of K, which keep their entries in insertion
+//! order. Two dictionaries with the same entries are equal, whatever order the
+//! entries were inserted in.
+//!
+//! A dictionary stores three parallel lists: keys, values, and the cached hash
+//! of each key (`value.DictPayload`). Insertion order is a representation
+//! choice. The language promises only that every enumeration of one
+//! dictionary value visits its entries in the same order. Equality and
+//! hashing in `equal.zig` treat a dictionary as an unordered mapping, so the
+//! dictionary hash combines its entry hashes commutatively. A dictionary with
+//! fewer than `index_threshold` entries is searched linearly. A larger one
+//! also has a lookup index, which does not change the order of the lists.
 
 const std = @import("std");
 const value = @import("value.zig");
@@ -23,9 +34,10 @@ pub const MaterializeProgress = union(enum) {
     duplicate_key,
 };
 
-/// The single dictionary construction traversal. Duplicate detection and the
-/// retained lookup index share `index_threshold`, so execution mode cannot
-/// change either policy.
+/// The only traversal that constructs a dictionary. Duplicate-key detection
+/// and the lookup index that the dictionary keeps both depend on
+/// `index_threshold`, so whether a native builder or a scheduler builder runs
+/// the construction cannot change either policy.
 pub const Materializer = struct {
     pub const owned_disposal: heap.OwnedDisposal = .retire;
 
@@ -44,7 +56,7 @@ pub const Materializer = struct {
         },
         duplicate_index: struct {
             index: usize,
-            slot: usize,
+            bucket: usize,
             cursor: ?equal.MatchCursor = null,
         },
         keys: list.ValueMaterializer,
@@ -62,9 +74,10 @@ pub const Materializer = struct {
     table: ?[]u32,
     state: State,
 
-    /// Every entry enters the dict as data through `value.datum`, whatever
-    /// path wrote it: a dict entry never runs, and `dict.keys` and `dict.vals`
-    /// hand the stored lists back as they are.
+    /// Creates a materializer that copies `pairs` immediately. Every entry
+    /// enters the dictionary as data through `value.datum`, whichever path
+    /// wrote it. As a result, a dictionary entry never runs as code, and
+    /// `dict.keys` and `dict.vals` return the stored lists unchanged.
     pub fn init(
         allocator: std.mem.Allocator,
         pairs: []const Pair,
@@ -85,8 +98,9 @@ pub const Materializer = struct {
         return initOwned(allocator, keys, vals, hashes, table, check_duplicates);
     }
 
-    /// Borrow source slices until completion or retirement. Copying is part of
-    /// advance, so native and scheduler builders retain bounded work per turn.
+    /// Creates a materializer that borrows the source slices until it
+    /// completes or is retired. The copy happens inside `advance`, so that
+    /// native builders and scheduler builders both do bounded work per turn.
     pub fn initBorrowedSlices(
         allocator: std.mem.Allocator,
         source_keys: []const Value,
@@ -106,7 +120,8 @@ pub const Materializer = struct {
         return result;
     }
 
-    /// Borrow pairs until completion or retirement; copy only during advance.
+    /// Creates a materializer that borrows `pairs` until it completes or is
+    /// retired. The pairs are copied only inside `advance`.
     pub fn initBorrowedPairs(allocator: std.mem.Allocator, pairs: []const Pair, check_duplicates: bool) error{OutOfMemory}!Materializer {
         if (pairs.len >= std.math.maxInt(u32)) return error.OutOfMemory;
         const keys = try allocator.alloc(Value, pairs.len);
@@ -176,8 +191,9 @@ pub const Materializer = struct {
         if (self.table) |table| self.allocator.free(table);
     }
 
-    /// Draws on the caller's allowance and returns `pending` only once it is
-    /// spent, so a phase boundary is not a scheduler turn.
+    /// Advances construction and charges the caller's work budget. The
+    /// function returns `pending` only after the budget is spent, so moving
+    /// from one phase to the next does not end a turn.
     pub fn advance(self: *Materializer, work: *poll.WorkBudget) error{OutOfMemory}!MaterializeProgress {
         std.debug.assert(self.state != .complete);
         while (true) switch (self.state) {
@@ -225,7 +241,7 @@ pub const Materializer = struct {
                         if (self.table) |table| {
                             self.state = .{ .duplicate_index = .{
                                 .index = state.index,
-                                .slot = @intCast(computed & (table.len - 1)),
+                                .bucket = @intCast(computed & (table.len - 1)),
                             } };
                         } else if (self.check_duplicates and state.index != 0) {
                             self.state = .{ .duplicate_linear = .{ .index = state.index } };
@@ -262,16 +278,16 @@ pub const Materializer = struct {
             .duplicate_index => |*state| {
                 const table = self.table.?;
                 while (true) {
-                    const encoded = table[state.slot];
+                    const encoded = table[state.bucket];
                     if (encoded == empty_index) {
-                        table[state.slot] = @intCast(state.index + 1);
+                        table[state.bucket] = @intCast(state.index + 1);
                         self.state = .{ .hash = .{ .index = state.index + 1 } };
                         break;
                     }
                     const candidate = encoded - 1;
                     if (!self.check_duplicates or self.hashes[candidate] != self.hashes[state.index]) {
                         if (!work.spend()) return .pending;
-                        state.slot = (state.slot + 1) & (table.len - 1);
+                        state.bucket = (state.bucket + 1) & (table.len - 1);
                         continue;
                     }
                     if (state.cursor == null) state.cursor = try .init(
@@ -285,7 +301,7 @@ pub const Materializer = struct {
                             state.cursor.?.deinit();
                             state.cursor = null;
                             if (matches) return .duplicate_key;
-                            state.slot = (state.slot + 1) & (table.len - 1);
+                            state.bucket = (state.bucket + 1) & (table.len - 1);
                         },
                     }
                 }
@@ -347,7 +363,8 @@ fn allocateIndex(allocator: std.mem.Allocator, count: usize) error{OutOfMemory}!
 
 pub const FindProgress = poll.Progress(?Value);
 
-/// The single structural lookup traversal for indexed and small dictionaries.
+/// The cursor that performs every structural key lookup, for both indexed and
+/// small dictionaries.
 pub const FindCursor = struct {
     allocator: std.mem.Allocator,
     header: *DictHandle,
@@ -356,8 +373,8 @@ pub const FindCursor = struct {
     hash_cursor: ?equal.HashCursor = null,
     match_cursor: ?equal.MatchCursor = null,
     candidate: usize = 0,
-    slot: ?usize = null,
-    slots_checked: usize = 0,
+    bucket: ?usize = null,
+    buckets_checked: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, dictionary: Value, key: Value) error{NotADict}!FindCursor {
         return initHeader(allocator, try dictHeader(dictionary), key);
@@ -392,9 +409,9 @@ pub const FindCursor = struct {
         const count: usize = @intCast(self.header.length());
         const table = heap.dictStorageConst(self.header).index();
         if (table == null) return self.advanceLinear(count, work);
-        if (self.slot == null) self.slot = @intCast(self.key_hash.? & (table.?.len - 1));
-        while (self.slots_checked != table.?.len) {
-            const encoded = table.?[self.slot.?];
+        if (self.bucket == null) self.bucket = @intCast(self.key_hash.? & (table.?.len - 1));
+        while (self.buckets_checked != table.?.len) {
+            const encoded = table.?[self.bucket.?];
             if (encoded == empty_index) return self.notFound(count);
             self.candidate = encoded - 1;
             if (self.match_cursor == null and !work.spend()) return .pending;
@@ -402,8 +419,8 @@ pub const FindCursor = struct {
                 const matches = try self.matchCandidate(work) orelse return .pending;
                 if (matches) return .{ .complete = valueAt(self.header, self.candidate) };
             }
-            self.slot = (self.slot.? + 1) & (table.?.len - 1);
-            self.slots_checked += 1;
+            self.bucket = (self.bucket.? + 1) & (table.?.len - 1);
+            self.buckets_checked += 1;
         }
         return self.notFound(count);
     }
@@ -418,8 +435,10 @@ pub const FindCursor = struct {
         }
         return .{ .complete = null };
     }
-    /// Null means a structural comparison spent the allowance before it
-    /// finished. A boolean is a completed scalar or structural comparison.
+    /// Compares the current candidate's key with the lookup key. The function
+    /// returns null when a structural comparison spent the budget before it
+    /// finished, and a boolean when a scalar or structural comparison
+    /// completed.
     fn matchCandidate(self: *FindCursor, work: *poll.WorkBudget) error{OutOfMemory}!?bool {
         if (equal.matchWithoutStructure(keyAt(self.header, self.candidate), self.key)) |matches|
             return matches;
@@ -443,8 +462,8 @@ pub const FindCursor = struct {
     }
 };
 
-/// Blocking construction for call sites whose keys are distinct by
-/// construction and whose pair count the caller bounds.
+/// Constructs a dictionary in one call, without yielding. The caller must
+/// guarantee that the keys are distinct and must bound the number of pairs.
 pub fn fromUniquePairs(
     allocator: std.mem.Allocator,
     releases: *heap.ReleaseDomain,
@@ -465,9 +484,10 @@ pub fn fromUniquePairs(
     };
 }
 
-/// Blocking construction and lookup. They drive a cursor to completion in one
-/// call, so they exist only in test builds; production code drives
-/// `Materializer` or `FindCursor` against its owner's budget.
+/// Helpers that construct a dictionary or look up a key in one call, without
+/// yielding. They drive a cursor to completion in one call, so they exist only
+/// in test builds. Production code drives `Materializer` or `FindCursor`
+/// against its owner's work budget.
 pub const testing = if (@import("builtin").is_test) struct {
     pub fn fromPairs(
         allocator: std.mem.Allocator,
@@ -489,7 +509,9 @@ pub const testing = if (@import("builtin").is_test) struct {
         };
     }
 
-    /// Returns a borrowed value; the dictionary continues to own heap children.
+    /// Returns the value stored under `key`, or null when the key is absent.
+    /// The value is borrowed, because the dictionary continues to own its heap
+    /// children.
     pub fn get(
         allocator: std.mem.Allocator,
         dictionary: Value,
@@ -503,7 +525,8 @@ pub const testing = if (@import("builtin").is_test) struct {
         return valueAt(header, found);
     }
 
-    /// `get` for call sites that have already proved dict-ness.
+    /// Returns the value stored under the symbol `key`. This is `get` for call
+    /// sites that have already checked that `dictionary` is a dictionary.
     pub fn symbolField(
         allocator: std.mem.Allocator,
         dictionary: Value,

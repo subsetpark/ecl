@@ -1,5 +1,24 @@
 // zlint-disable homeless-try -- zlint 0.9.1 does not resolve the SDK's aliased error unions; Zig validates every callback signature.
-//! Bundled TCP service implemented entirely through the public native SDK.
+//! The bundled TCP port. It uses only the public native SDK.
+//!
+//! A listener binds and listens during its initialization, so a listener
+//! value is always listening. Accepts run on the `accept` lane, and address
+//! queries run on the independent `control` lane. An accept first takes a
+//! live-connection permit from the shared `Service.State` count, waiting on
+//! its condition while the count is at the maximum, and only then takes one
+//! socket from the kernel backlog. A waiting accept therefore holds no permit
+//! and leaves the peer in the backlog. Closing a connection returns its permit
+//! and wakes every waiting accept. Each listener and connection has a wake
+//! pipe, which cancellation writes to so that a blocked `poll` returns.
+//!
+//! The listener keeps an accepted socket in its own state until the new
+//! connection's initialization takes it through `initializationParent`. The
+//! connection is created as an independent child, so it stays provisionally
+//! owned by the accept exchange until a claim publishes it, and closing the
+//! listener cannot close it afterwards. A connection's two byte streams are
+//! long-running jobs over the common transport. Graceful shutdown finishes the
+//! output stream and waits until its writer has sent the bytes already
+//! accepted. Cancellation instead wakes the jobs through the wake pipe.
 const std = @import("std");
 const builtin = @import("builtin");
 const ecl = @import("ecl-native");
@@ -25,8 +44,8 @@ pub const Limits = struct {
         if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.InvalidConfig;
         if (self.max_live_listeners == 0 or self.kernel_backlog == 0 or self.max_live_connections == 0 or self.receive_capacity == 0 or self.send_capacity == 0) return error.InvalidConfig;
         const count = std.math.add(usize, self.max_live_listeners, self.max_live_connections) catch return error.InvalidConfig;
-        const slots = std.math.mul(usize, count, 5) catch return error.InvalidConfig;
-        _ = std.math.add(usize, slots, 1) catch return error.InvalidConfig;
+        const entries = std.math.mul(usize, count, 5) catch return error.InvalidConfig;
+        _ = std.math.add(usize, entries, 1) catch return error.InvalidConfig;
     }
     pub fn encode(self: Limits) [40]u8 {
         // SAFETY: every byte is filled by the five fixed-width fields below.
@@ -145,8 +164,8 @@ const Listener = ecl.Port(.{ .controller = struct {
         accept_cancelled: std.atomic.Value(bool) = .init(false),
     };
     pub const operations = .{
-        .accept = .{ .doc = "Accept an independently owned connection; request [].", .handler = accept, .lane = .accept, .endpoints = .{} },
-        .local_address = .{ .visibility = .private, .doc = "Read the listener endpoint; request [].", .handler = localAddress, .lane = .control, .endpoints = .{} },
+        .accept = .{ .doc = "Accept one connection, which is owned independently of the listener. The request must be `[]`.", .handler = accept, .lane = .accept, .endpoints = .{} },
+        .local_address = .{ .visibility = .private, .doc = "Return the listener's local address. The request must be `[]`.", .handler = localAddress, .lane = .control, .endpoints = .{} },
     };
     pub fn init() State {
         return .{};
@@ -279,8 +298,8 @@ const Connection = ecl.Port(.{
             .writer = .{ .handler = write, .endpoints = .{.output} },
         };
         pub const operations = .{
-            .local_address = .{ .visibility = .private, .doc = "Read the connection local endpoint; request [].", .handler = localAddress, .lane = .control, .endpoints = .{} },
-            .peer_address = .{ .name = "peer-address", .doc = "Read the connection peer endpoint; request [].", .handler = peerAddress, .lane = .control, .endpoints = .{} },
+            .local_address = .{ .visibility = .private, .doc = "Return the connection's local address. The request must be `[]`.", .handler = localAddress, .lane = .control, .endpoints = .{} },
+            .peer_address = .{ .name = "peer-address", .doc = "Return the connection's peer address. The request must be `[]`.", .handler = peerAddress, .lane = .control, .endpoints = .{} },
         };
         pub fn init() State {
             return .{};

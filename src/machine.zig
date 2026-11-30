@@ -1,4 +1,6 @@
-//! Defunctionalized CEK evaluator, boundary unwinding, and error dicts.
+//! The frame machine: a defunctionalized CEK evaluator that runs each fiber,
+//! together with failure unwinding to boundaries and the construction of
+//! error dicts.
 const std = @import("std");
 const session_options = @import("session_options");
 const value = @import("value.zig");
@@ -35,9 +37,10 @@ const SoftFloor = floor_api.SoftFloor;
 pub const Value = value.Value;
 pub const Header = value.ListHandle;
 pub const MachineError = error{ OutOfMemory, Ecl };
-/// The absence of a named activation. A trace word is either a plain atom or
-/// a module-local name qualified by the registration it was reached through,
-/// so `none` is the one value that spells neither.
+/// The trace word that denotes no named activation. A trace word is either a
+/// plain interned name or a module-local name qualified by the registration
+/// through which it was reached, so `none` is the only value that spells
+/// neither.
 const no_word: intern.TraceWord = .none;
 const max_frame_count = std.math.maxInt(u32);
 const FrameIndex = enum(u32) { _ };
@@ -62,8 +65,10 @@ pub const ErrorKind = enum {
     cancelled,
     timeout,
     user,
-    /// The spec closes this set, so `else` cannot silently absorb a new kind.
-    /// A hyphenated addition would still need its own arm.
+    /// Returns the symbol spelling of the error kind. The spec defines a
+    /// closed set of kinds, so this switch has no `else` arm that could
+    /// silently accept a new kind. A hyphenated addition would still need its
+    /// own arm.
     pub fn symbol(self: ErrorKind) []const u8 {
         return switch (self) {
             .undefined_word => "undefined-word",
@@ -103,13 +108,15 @@ const OwnedCode = struct {
         self.header = null;
     }
 };
-/// An optional dynamically selected quotation owned by exactly one
-/// application frame. The driver continues to own the original quotation;
-/// this field is populated only by moving an existing Eval-owned reference.
+/// An optional dynamically selected quotation, owned by exactly one
+/// application frame. The driver continues to own the original quotation.
+/// This field is filled only by moving a reference that an Eval already
+/// owns.
 const ApplicationSelection = struct {
-    /// Borrowed from the newest dynamically applied Eval until that Eval
-    /// completes; pointer identity lets older suspended selections recognize
-    /// that they are stale without a counter or another owned reference.
+    /// The code of the newest dynamically applied Eval, borrowed until that
+    /// Eval completes. Comparing pointers lets an older suspended selection
+    /// detect that it is stale without a counter or another owned
+    /// reference.
     latest: ?*Header = null,
     owned: ?*Header = null,
 
@@ -117,10 +124,11 @@ const ApplicationSelection = struct {
         self.latest = code;
     }
 
-    /// Moves an Eval-owned reference into the application frame. Releasing a
-    /// prior selection here is the release it would otherwise have received
-    /// when its Eval completed, so selection tracking adds no reference-count
-    /// operations to a successful application.
+    /// Moves a reference that an Eval owns into the application frame. The
+    /// release of a prior selection here replaces the release that the prior
+    /// selection would otherwise have received when its Eval completed. As a
+    /// result, tracking the selection adds no reference-count operations to a
+    /// successful application.
     fn completeOwned(
         self: *ApplicationSelection,
         releases: *heap.ReleaseDomain,
@@ -147,9 +155,9 @@ const ApplicationSelection = struct {
         self.* = .{};
     }
 };
-/// Opaque callback capability for consuming the candidate of exactly the
-/// application that just completed. Generic drivers can return it to the
-/// machine on a contract failure but cannot construct or retarget it.
+/// An opaque capability that lets a callback consume the candidate of exactly
+/// the application that just completed. A generic driver can return it to
+/// the machine on a contract failure, but cannot construct or retarget it.
 pub const ApplicationContractSite = opaque {};
 const ApplicationDepths = struct {
     seeded: usize,
@@ -173,20 +181,21 @@ const FailureSite = union(enum) {
         self.* = undefined;
     }
 };
-/// Where a fiber's root activation runs.
+/// The place where a fiber's root activation runs.
 const RootEntry = union(enum) {
-    /// A root by its scope: the session's for a root fiber, core's for the
-    /// bootstrap fiber, and a task's spawner's.
-    scope: env.ScopeId,
-    /// One registered module's own code, under the provenance of the
-    /// registration it was read from.
+    /// A root, by its id: the session root for a root fiber, core for the
+    /// bootstrap fiber, and the spawner's root for a task fiber.
+    root: env.RootId,
+    /// One registered module's own code, with the registrant of the
+    /// registration that it was read from.
     module: modules.ModuleRoot,
 };
-/// Who runs a fiber, and so what it may do. A root fiber runs a submission
-/// or a host-driven load and may define. A task fiber runs in its spawner's
-/// scope without being a root of its own, so it may not define. The bootstrap
-/// fiber builds the prelude before any scheduler exists, and alone holds the
-/// authority to publish into core while it does.
+/// The role of a fiber, which determines what the fiber may do. A root fiber
+/// runs a host submission or a host-driven load, and it may define words. A
+/// task fiber runs in its spawner's root without owning that root, so it may
+/// not define words. The bootstrap fiber builds the prelude before any
+/// scheduler exists, and while it does so it alone holds the authority to
+/// publish into core.
 pub const Role = union(enum) {
     bootstrap: env.CorePublisher,
     root: Membership,
@@ -227,8 +236,8 @@ const ErrorData = struct {
     value: Value,
 };
 const empty_error_data = ErrorData{ .key = .{ .builtin = .needed }, .value = .{ .int = 0 } };
-/// Provenance attached to one filesystem failure. Values are borrowed; the
-/// pending failure retains what it records.
+/// Provenance attached to one filesystem failure. The values are borrowed,
+/// and the pending failure retains the values that it records.
 const FilesystemErrorData = struct {
     operation: Value,
     reason: Value,
@@ -242,8 +251,9 @@ const FilesystemErrorData = struct {
         },
     },
 };
-/// Zig errors carry no payload. The fiber owns this allocation-free payload
-/// until an unwind materializes the language dict.
+/// The payload of a pending ECL failure. A Zig error has no payload, so the
+/// fiber stores this payload, which needs no allocation, until an unwind
+/// builds the language's error dict from it.
 pub const EclErr = struct {
     kind: ErrorKind,
     message: [512]u8 = @splat(0),
@@ -251,9 +261,10 @@ pub const EclErr = struct {
     word: ?intern.TraceWord = null,
     trace_parent: ?intern.TraceWord = null,
     /// Whether a failure in `word` is reported at its caller. The call site
-    /// itself is not kept when the activation that held it is released first.
+    /// itself is not kept, because the activation that held it may be
+    /// released first.
     word_attribution: env.Attribution = .own,
-    /// The same for `trace_parent`.
+    /// Whether a failure in `trace_parent` is reported at its caller.
     trace_parent_attribution: env.Attribution = .own,
     site: ?FailureSite = null,
     data: [6]ErrorData = @splat(empty_error_data),
@@ -317,7 +328,8 @@ pub fn errorValue(
     location: ?spans.LocatedSpan,
 ) error{OutOfMemory}!Value {
     var work = poll_api.unbounded();
-    // An error always carries `sites`, parallel to its trace, even an empty one.
+    // An error always holds `sites`, parallel to its trace, even when both are
+    // empty.
     var sites_cursor = error_values.SitesCursor.init(allocator, releases, &.{});
     defer sites_cursor.retire();
     var complete = resolved;
@@ -341,14 +353,15 @@ pub fn stringValue(
     var work = poll_api.unbounded();
     return poll_api.driveFallible(Value, &materializer, .{&work});
 }
-/// How an evaluation holds the code it runs. Every evaluation resolves each
-/// word when it is reached, against the definitions current then.
+/// How an evaluation holds the code that it runs. Every evaluation resolves
+/// each word when execution reaches it, against the definitions that are
+/// current at that time.
 const Program = union(enum) {
     /// The evaluation owns one reference to its code: top-level source, or a
     /// quotation applied at run time.
     owned,
     /// The enclosing application frame owns the code for its whole
-    /// invocation. The frame sits beneath this evaluation and outlives it, so
+    /// invocation. The frame is beneath this evaluation and outlives it, so
     /// the evaluation borrows the code.
     borrowed,
     /// A definition's body. Its code is borrowed from the definition, which
@@ -363,10 +376,11 @@ const Program = union(enum) {
         }
     }
 };
-/// The code a call site points into, held the way its evaluation held it. A
-/// caller that stays suspended beneath its callee lends its code; a caller
-/// that a tail call retires hands its reference to the callee instead of
-/// releasing it, so recording the site costs no reference count.
+/// The code that a call site points into, held the way its evaluation held
+/// it. When a caller stays suspended beneath its callee, the callee borrows
+/// the caller's code. When a tail call retires the caller, the caller moves
+/// its reference to the callee instead of releasing it. As a result,
+/// recording the call site costs no reference-count operation.
 const CallerCode = struct {
     code: *Header,
     program: Program,
@@ -375,50 +389,55 @@ const CallerCode = struct {
         self.program.release(releases, self.code);
     }
 };
-/// A word about to run and where its failures are reported.
+/// A word that is about to run, and where its failures are reported.
 const EnteredWord = struct {
     word: intern.TraceWord,
     attribution: env.Attribution,
 };
-/// The named word an evaluation is traced under, where that word was called
-/// from, and whether a failure inside it is reported at that call site.
-/// Every eval and application frame carries one and every call writes one, so
-/// it packs into three words: the code hold's address sits beside its tag, and
-/// only `entered` and `borrowed` set them, which the accessors below read.
+/// The named word that an evaluation is traced under, the place where that
+/// word was called from, and whether a failure inside it is reported at that
+/// call site. Every Eval and application frame stores one, and every call
+/// writes one, so the struct is packed into three machine words. The address
+/// of the code that holds the call is stored beside its `hold` tag. Only
+/// `entered` and `borrowed` set those two fields, and the accessors below
+/// read them.
 const Activation = struct {
     word: intern.TraceWord,
-    /// The address `hold` refers to: a `*Header` for `borrowed` and `owned`, a
-    /// `*const env.Executable` for `definition`, and zero for `none`.
+    /// The address that `hold` refers to: a `*Header` for `borrowed` and
+    /// `owned`, a `*const env.Executable` for `definition`, and zero for
+    /// `none`.
     origin: usize = 0,
-    /// The calling form's index in that code.
+    /// The index of the calling form in that code.
     index: u32 = 0,
     hold: Hold = .none,
     attribution: env.Attribution = .own,
-    /// The evaluation carrying this activation is `word`'s own body, entered
-    /// by dispatch. A locals binder opening that body is the word's arity
-    /// check, so its failure is the word's. An activation handed on to a
-    /// quotation or an application describes a word whose body that is not.
+    /// Whether the evaluation that stores this activation is `word`'s own
+    /// body, entered by dispatch. A locals binder at the start of that body
+    /// is the word's arity check, so its failure is the word's failure. An
+    /// activation that was passed on to a quotation or an application
+    /// describes a word whose body that code is not.
     body: bool = false,
 
-    /// How the code holding the call is kept alive. The live tags follow
-    /// `Program`'s order, so recording a caller copies its hold.
+    /// How the code that holds the call is kept alive. The first three tags
+    /// follow `Program`'s order, so recording a caller copies its tag.
     const Hold = enum(u8) {
-        /// One header reference moved from a retired caller.
+        /// One header reference, moved from a retired caller.
         owned,
-        /// A frame beneath this activation's evaluation keeps the code.
+        /// A frame beneath this activation's evaluation keeps the code alive.
         borrowed,
-        /// A retired caller's definition, kept alive by its owner.
+        /// A retired caller's definition, kept alive by the reference to its
+        /// owner that this activation holds.
         definition,
         none,
-        /// A definition's code that a frame beneath keeps alive, as
-        /// `borrowed` is for a header.
+        /// A definition's code that a frame beneath keeps alive, in the
+        /// same way that `borrowed` works for a header.
         lent_definition,
     };
 
     const none: Activation = .{ .word = no_word };
 
-    /// `word`'s body entered from `caller` at `index`, taking over the
-    /// caller's hold.
+    /// Returns the activation for `word`'s body entered from `caller` at
+    /// `index`. The activation takes over the caller's hold on its code.
     inline fn entered(word: intern.TraceWord, attribution: env.Attribution, caller: CallerCode, index: u32) Activation {
         return .{
             .word = word,
@@ -437,19 +456,22 @@ const Activation = struct {
         return if (self.word != no_word) self.word else null;
     }
 
-    /// This activation handed to code that is not the word's body.
+    /// Returns a copy of this activation for code that is not the word's
+    /// body.
     inline fn handedOn(self: Activation) Activation {
         var copy = self;
         copy.body = false;
         return copy;
     }
 
-    /// The word whose body the carrying evaluation is, if any.
+    /// Returns the word whose body the evaluation that stores this
+    /// activation is, or `no_word`.
     inline fn bodyOwner(self: Activation) intern.TraceWord {
         return if (self.body) self.word else no_word;
     }
 
-    /// Where the word was called, valid while this activation is alive.
+    /// Returns where the word was called. The result is valid while this
+    /// activation is alive.
     fn site(self: Activation) ?ErrorSite {
         const code: *Header = switch (self.hold) {
             .none => return null,
@@ -459,7 +481,8 @@ const Activation = struct {
         return .{ .code = code, .index = self.index };
     }
 
-    /// This activation lent to an evaluation running above its owner.
+    /// Returns a copy of this activation that an evaluation running above
+    /// the activation's owner borrows.
     inline fn borrowed(self: Activation) Activation {
         var copy = self.handedOn();
         copy.hold = switch (self.hold) {
@@ -488,9 +511,9 @@ comptime {
             @compileError("Activation.Hold must follow Program's tag order");
     }
 }
-/// A frame index, or none, in one word: three of these ride on every
-/// evaluation, where an optional would spend a second word on each flag.
-/// Frame counts stay below `max_frame_count`, so its value never denotes a
+/// A frame index, or none, in one 32-bit word. Every evaluation stores three
+/// of these, and an optional would spend a second word on each flag. Frame
+/// counts stay below `max_frame_count`, so that value never denotes a
 /// frame.
 fn MaybeIndex(comptime Index: type) type {
     return enum(u32) {
@@ -512,9 +535,9 @@ fn MaybeIndex(comptime Index: type) type {
         }
     };
 }
-/// What suspending the running evaluation leaves: the activation an exhausted
-/// quotation hands to whatever runs next, and the caller's code, which a
-/// retired caller transfers rather than releases.
+/// What suspending the running evaluation leaves: the activation that an
+/// exhausted quotation passes to whatever runs next, and the caller's code,
+/// which a retired caller moves rather than releases.
 const Suspension = struct {
     inherited: Activation,
     caller: CallerCode,
@@ -530,10 +553,10 @@ const Eval = struct {
     program: Program,
     position: union(enum) {
         source: u32,
-        // Carries the call site's next source index, but dispatches no caller
+        // Stores the call site's next source index, but dispatches no caller
         // forms. Its completion frame must run before the caller can resume.
         invocation: u32,
-        // Loader retry dispatches just the restored invocation, not the rest
+        // A loader retry dispatches only the restored invocation, not the rest
         // of its caller's quotation.
         replay: u32,
         // The replayed word is being resolved. Its existing completion frame
@@ -543,25 +566,29 @@ const Eval = struct {
 
     /// The root this body runs in.
     site: ExecutionSite,
-    /// The word this evaluation is traced under, and that word's call site.
-    /// The evaluation owns it: retiring the evaluation releases it, and an
-    /// exhausted quotation moves it to whatever runs in its place.
+    /// The word that this evaluation is traced under, and that word's call
+    /// site. The evaluation owns the activation. Retiring the evaluation
+    /// releases it, and an exhausted quotation moves it to whatever runs in
+    /// the quotation's place.
     activation: Activation,
-    /// Nominal authority to replace one source effect check's completion
-    /// provenance. A non-tail call and every application quotation receive
-    /// no authority, so their internal tail calls cannot overwrite the
-    /// checked activation's authored control choice.
+    /// The authority to replace the completion provenance of one source
+    /// effect check, identified by the check's frame index. A non-tail call
+    /// and every application quotation receive no authority, so their
+    /// internal tail calls cannot overwrite the control choice that the
+    /// checked activation's source made.
     effect_tail: MaybeIndex(EffectCheckIndex) = .none,
-    /// Authority for the current generic application's selection boundary.
-    /// Iterative continuations mint a fresh boundary per element; explicitly
-    /// tail-transparent control quotations inherit the enclosing boundary.
+    /// The authority for the current generic application's selection
+    /// boundary. An iterative continuation creates a new boundary for each
+    /// element, and a control quotation that is explicitly tail-transparent
+    /// inherits the enclosing boundary.
     application_tail: MaybeIndex(ApplicationFrameIndex) = .none,
-    /// This Eval was entered through a dynamic `apply` while in the named
-    /// application. If it completes or transfers tail control, its existing
-    /// code-header ownership becomes the application's selected quotation.
+    /// The application frame that this Eval was entered from through a
+    /// dynamic `apply`, or none. If this Eval completes or transfers tail
+    /// control, the code header that it owns becomes that application's
+    /// selected quotation.
     application_selection: MaybeIndex(ApplicationFrameIndex) = .none,
-    /// `code` is a flattened list: the fiber's table has the record of where
-    /// its forms were written.
+    /// Whether `code` is a flattened list. When it is, the fiber's cache of
+    /// flattened lists has the record of where its forms were written.
     flattened: bool = false,
 
     /// Releases what this evaluation owns.
@@ -570,8 +597,9 @@ const Eval = struct {
         self.program.release(releases, self.code);
     }
 
-    /// A copy of this evaluation holding its own reference to the code. The
-    /// copy is traced under no word: the activation stays with the original.
+    /// Returns a copy of this evaluation that holds its own reference to the
+    /// code. The copy is traced under no word, because the activation stays
+    /// with the original.
     fn untracedCopy(self: Eval) Eval {
         switch (self.program) {
             .owned => heap.incRef(self.code),
@@ -583,9 +611,9 @@ const Eval = struct {
         return copy;
     }
 
-    /// Moves this evaluation's ownership into one code reference, for a
-    /// holder that keeps only the quotation.
-    /// The activation is not part of it: the caller has released or taken it.
+    /// Converts this evaluation's ownership into one code reference, for a
+    /// holder that keeps only the quotation. The activation is not included,
+    /// because the caller has already released or taken it.
     fn intoCode(self: *const Eval, releases: *heap.ReleaseDomain) *Header {
         switch (self.program) {
             .owned => return self.code,
@@ -612,9 +640,9 @@ const Eval = struct {
             .invocation, .redispatch => false,
         };
     }
-    /// The index of the next form to dispatch, moving past it, or null when
-    /// none remains: one test of the position where checking and advancing
-    /// tested it twice.
+    /// Returns the index of the next form to dispatch and moves past it, or
+    /// returns null when no form remains. This function tests the position
+    /// once, where a separate check and advance would test it twice.
     fn takeInstruction(self: *Eval) ?u32 {
         switch (self.position) {
             .source => |index| {
@@ -637,18 +665,21 @@ const Eval = struct {
         };
     }
 
-    /// The root this body runs in: where its own definitions land.
-    fn scope(self: Eval) env.ScopeId {
+    /// Returns the root that this body runs in, which is where its own
+    /// definitions are stored.
+    fn root(self: Eval) env.RootId {
         return self.site;
     }
 };
-/// A module construction boundary. The body builds the image `@defm` declared
-/// before it ran; completion seals and publishes that image.
+/// A module construction boundary. The construction body fills the image
+/// that `@defm` declared before the body ran, and completion seals and
+/// publishes that image.
 const ModuleBoundary = struct {
     image: modules.OwnedImage,
-    /// The construction body `@defm` runs, after re-scoping. A declaration
-    /// is module-level only while this is the current activation; quotations
-    /// called by the body may inherit its scope but not its declaration site.
+    /// The construction body that `@defm` runs, after relinking. A
+    /// declaration is module-level only while this is the current activation.
+    /// Quotations called by the body may inherit its root, but not its
+    /// declaration site.
     root_code: *Header,
 
     fn deinit(self: ModuleBoundary) void {
@@ -659,18 +690,20 @@ const ModuleBoundary = struct {
 const BoundaryMode = union(enum) {
     attempt,
     module: ModuleBoundary,
-    /// `@load`: the loaded file's stack-isolated unit. Its failure is not
-    /// caught here; it propagates to the enclosing unit. It holds what the
-    /// unit it interrupted may register, restored as it leaves.
-    load: modules.RegistrationProvenance,
+    /// The boundary of `@load`, around the loaded file's stack-isolated
+    /// unit. A failure of that unit is not caught here, and it propagates to
+    /// the enclosing unit. The boundary holds the registrant of the unit that
+    /// it interrupted, and restores it when the boundary is left.
+    load: modules.Registrant,
 };
 const Boundary = struct {
     mode: BoundaryMode,
     stack_base: u32,
-    /// The locals depth on entry. `_dl` balances the normal path; a
-    /// body that fails never reaches it, so unwinding restores this instead.
+    /// The locals depth on entry. On the normal path, `_dl` restores the
+    /// depth. A body that fails never reaches `_dl`, so unwinding restores
+    /// this depth instead.
     locals_base: u32,
-    /// The floor this boundary's was set over.
+    /// The floor that this boundary's floor was set over.
     beneath: floor_api.Beneath,
     previous_boundary: ?FrameIndex,
     word: intern.TraceWord,
@@ -698,7 +731,7 @@ const EffectCheck = struct {
     outputs: u32,
     word: intern.TraceWord,
     /// How the post-condition compares the observed depth with
-    /// `expected_depth`; entry consumption is verified regardless.
+    /// `expected_depth`. Consumption on entry is verified in every case.
     result_depth: env.Effect.ResultDepth = .exact,
     provenance: EffectProvenance = .none,
 
@@ -769,35 +802,38 @@ pub const ApplicationStep = union(enum) {
         quotation: *Header,
         seeded: u32,
         provenance: ApplicationProvenance = .boundary,
-        /// How the quotation runs. One frame may launch differently each
-        /// time: a guard alternates its tests over a soft floor with its
-        /// actions in place.
+        /// How the quotation runs. One frame may launch its quotations
+        /// differently each time. For example, a guard runs its tests over a
+        /// soft floor and its actions in place.
         launch: Launch,
     },
-    /// The callback installed bounded work which will launch a nested inline
-    /// application. Reinsert this exact application continuation beneath that
-    /// work so the child returns to it instead of replacing it.
+    /// The callback installed bounded work that will launch a nested inline
+    /// application. The machine reinserts this exact application continuation
+    /// beneath that work, so the nested application returns to it instead of
+    /// replacing it.
     suspend_inline: *const ApplicationSuspension,
 };
 const ApplicationSuspension = opaque {};
-/// How an application's quotation meets the stack beneath it. The three
-/// differ only in the floor: none, a hard one, or one that lowers on demand.
+/// How an application's quotation accesses the stack beneath it. The three
+/// modes differ only in the floor: no floor, a hard floor, or a soft floor
+/// that moves down on demand.
 const Launch = union(enum) {
-    /// On the caller's stack, with everything beneath in reach.
+    /// On the caller's stack, with every value beneath reachable.
     in_place,
-    /// Behind a hard floor at its seeded operands.
+    /// Above a hard floor beneath its seeded operands.
     isolated,
-    /// Over a soft floor the application's context owns and keeps in place
-    /// until the application resumes, with the region above the lowered
-    /// floor as its window.
+    /// Over a soft floor that the application's context owns and keeps in
+    /// place until the application resumes. The region above the lowered
+    /// floor is the application's window.
     measured: *SoftFloor,
 };
-/// Opaque, non-dereferenced capability for one live application frame. The
-/// Fiber encodes a process-unique nonce with the frame index and validates
-/// both before use; ordinary callers can neither construct nor inspect it.
+/// An opaque capability for one live application frame, which is never
+/// dereferenced. The fiber encodes a process-unique nonce together with the
+/// frame index, and it validates both before use. Ordinary callers can
+/// neither construct nor inspect the capability.
 pub const ApplicationProvenanceTarget = opaque {};
 
-fn mintApplicationProvenanceNonce() error{OutOfMemory}!ApplicationProvenanceNonce {
+fn nextApplicationNonce() error{OutOfMemory}!ApplicationProvenanceNonce {
     var next = next_application_provenance_nonce.load(.monotonic);
     while (next <= std.math.maxInt(u32)) {
         if (next_application_provenance_nonce.cmpxchgWeak(
@@ -824,18 +860,20 @@ fn encodeApplicationProvenanceTarget(
     return @ptrFromInt(raw);
 }
 
-/// The current root of an activation: where its own definitions land, and,
-/// when it is a module's scope, the module whose code is running. A module
-/// word runs in its module's scope; every other word, and every quotation
-/// applied as a value, runs in its caller's. Where a word resolves, what it
-/// may register, and whether its call is checked are carried by the word.
-pub const ExecutionSite = env.ScopeId;
+/// The current root of an activation, which is where its own definitions are
+/// stored. When it is a module's root, it also identifies the module whose
+/// code is running. A module word runs in its module's root. Every other
+/// word, and every quotation applied as a value, runs in its caller's root.
+/// The word itself, not the execution site, determines where the word
+/// resolves, what it may register, and whether its call is checked.
+pub const ExecutionSite = env.RootId;
 
-/// The site of a fiber's root activation, built from nothing.
+/// Returns the execution site of a fiber's root activation, which has no
+/// caller to inherit from.
 fn rootSite(fiber: *const Fiber) ExecutionSite {
     return switch (fiber.root_entry) {
-        .module => |home| home.scope,
-        .scope => |scope| scope,
+        .module => |root| root.id,
+        .root => |id| id,
     };
 }
 
@@ -843,17 +881,18 @@ pub const ApplicationProvenance = union(enum) {
     boundary,
     selected_target: *const ApplicationProvenanceTarget,
 };
-/// What stays the same across every quotation one application runs: the
-/// combinator state, how to resume and free it, and where its quotations
-/// run. An application carries it to its frame, and the frame to the next
-/// application, whole.
+/// The parts of an application that stay the same across every quotation
+/// it runs: the combinator state, how to resume and free that state, and
+/// where the quotations run. An application passes this value whole to its
+/// frame, and the frame passes it whole to the next application.
 pub const ApplicationDriver = struct {
     context: *anyopaque,
     resume_fn: *const fn (*Fiber, *anyopaque, StackWindow, *ApplicationContractSite) MachineError!?ApplicationStep,
     deinit_fn: *const fn (*heap.ReleaseDomain, std.mem.Allocator, *anyopaque) void,
     site: ExecutionSite,
-    /// Where a finite iteration keeps what its call remembers of its
-    /// quotation's words. Borrowed from the state `context` points to.
+    /// The resolution plan in which a finite iteration records its
+    /// quotation's words. It is borrowed from the state that `context`
+    /// points to.
     plan: ?*ResolutionPlan = null,
 
     fn deinit(self: ApplicationDriver, releases: *heap.ReleaseDomain, allocator: std.mem.Allocator) void {
@@ -897,8 +936,9 @@ fn ApplicationAdapters(comptime Driver: type) type {
             heap.destroyDriver(releases, allocator, driver);
         }
 
-        /// Teardown for state `houseApplication` placed: the same field
-        /// ownership, then the slot freed or the allocation destroyed.
+        /// Tears down state that `houseApplication` placed. The fields are
+        /// released as usual, and then the storage area is freed or the allocation
+        /// is destroyed.
         fn deinitHoused(
             releases: *heap.ReleaseDomain,
             allocator: std.mem.Allocator,
@@ -912,47 +952,52 @@ fn ApplicationAdapters(comptime Driver: type) type {
     };
 }
 
-/// An application's state where `houseApplication` put it: in one of the
-/// fiber's slots, or in an allocation when every slot is taken. Which one is
-/// recorded beside the state, so its teardown needs no fiber.
+/// Returns the storage for an application's state as `houseApplication`
+/// placed it: either in one of the fiber's inline application storage
+/// areas, or in an allocation when every area is taken. The storage records which one it
+/// is, so teardown needs no fiber.
 fn ApplicationHousing(comptime Driver: type) type {
     return struct {
-        /// The occupancy flag of the slot this state lives in, cleared to
-        /// free it; null when the state has an allocation of its own.
+        /// The occupancy flag of the area that holds this state, which is
+        /// cleared to free the area. It is null when the state has its own
+        /// allocation.
         vacancy: ?*bool,
         driver: Driver,
     };
 }
 
-/// Opt-in fiber storage for application state. A driver declares
-/// `housed_application` to be constructed in a fiber slot instead of the
-/// allocator, and is then launched only through the handle `houseApplication`
-/// returns. The declaration is checked here, so a driver that outgrows a
-/// slot or stops owning its fields fails the build.
+/// Whether `Driver` may use the fiber's opt-in storage for application state.
+/// A driver declares `housed_application` to be constructed in a fiber's
+/// inline application storage area instead of by the allocator, and it is
+/// then launched only through the handle that `houseApplication` returns.
+/// This function checks the declaration, so a driver that outgrows an area
+/// or stops owning
+/// its fields fails the build.
 ///
-/// An application holds its slot for as long as its quotations run, and
-/// applications nest, so there are a few slots and no promise of one:
-/// correctness never depends on a slot being free, only the allocation does.
+/// An application holds its area for as long as its quotations run, and
+/// applications nest. Therefore a fiber has a few areas, and no application
+/// is promised one. Correctness never depends on an area being free. Only
+/// the number of allocations does.
 fn housedApplicationCapable(comptime Driver: type) bool {
     if (!@hasDecl(Driver, "housed_application")) return false;
     if (heap.validateDriverOwnership(Driver) != .fields)
         @compileError(@typeName(Driver) ++ " housed application storage requires field ownership");
     const Housing = ApplicationHousing(Driver);
-    if (@sizeOf(Housing) > Fiber.application_slot_len)
-        @compileError(std.fmt.comptimePrint("{s} ({d} bytes housed) exceeds the fiber application slot ({d} bytes)", .{ @typeName(Driver), @sizeOf(Housing), Fiber.application_slot_len }));
-    if (@alignOf(Housing) > Fiber.application_slot_align)
-        @compileError(@typeName(Driver) ++ " exceeds the fiber application slot alignment");
+    if (@sizeOf(Housing) > Fiber.application_storage_len)
+        @compileError(std.fmt.comptimePrint("{s} ({d} bytes housed) exceeds the fiber inline application storage ({d} bytes)", .{ @typeName(Driver), @sizeOf(Housing), Fiber.application_storage_len }));
+    if (@alignOf(Housing) > Fiber.application_storage_align)
+        @compileError(@typeName(Driver) ++ " exceeds the fiber inline application storage alignment");
     return true;
 }
 
-/// The handle to a housed application's state. Opaque, so the only way to
-/// hold one is to have housed the state.
+/// Returns the handle type for a housed application's state. The handle is
+/// opaque, so the only way to obtain one is to house the state.
 pub fn HousedApplication(comptime Driver: type) type {
     return opaque {
         const Self = @This();
 
-        /// The application of `quotation` this state resumes after. It owns
-        /// the state from here.
+        /// Returns the application of `quotation` that this state resumes
+        /// after. From this point the application owns the state.
         pub fn application(self: *Self, quotation: *Header, site: ExecutionSite, seeded: u32) Application {
             const housing: *ApplicationHousing(Driver) = @ptrCast(@alignCast(self));
             return .{
@@ -995,17 +1040,18 @@ pub fn typedApplication(
 }
 const ApplicationMode = union(enum) {
     in_place: StackWindow,
-    /// The floor the application's hard floor was set over.
+    /// The floor that the application's hard floor was set over.
     isolated: floor_api.Beneath,
-    /// The floor lives in the combinator state the frame's context points to,
-    /// which stays in place until the application resumes.
+    /// The soft floor, which lives in the combinator state that the frame's
+    /// context points to. That state stays in place until the application
+    /// resumes.
     measured: *SoftFloor,
 };
 const ApplicationFrame = struct {
     driver: ApplicationDriver,
     mode: ApplicationMode,
-    /// The activation every quotation this application runs is traced under.
-    /// The frame owns it; each launched evaluation borrows it.
+    /// The activation that every quotation run by this application is traced
+    /// under. The frame owns it, and each launched evaluation borrows it.
     activation: Activation,
     selection: ApplicationSelection,
     provenance_nonce: ?ApplicationProvenanceNonce = null,
@@ -1013,7 +1059,8 @@ const ApplicationFrame = struct {
         self.activation.release(releases);
         var selection = self.selection;
         selection.deinit(releases);
-        // A measured mode's soft floor belongs to the context, which frees it.
+        // A measured mode's soft floor belongs to the context, and the context
+        // frees it.
         self.driver.deinit(releases, allocator);
     }
 };
@@ -1036,9 +1083,10 @@ const Frame = union(enum(u8)) {
         }
     }
 };
-/// A linear frame-construction capability. `appendFrame` consumes it only
-/// after ArrayList growth succeeds; on failure the caller still owns exactly
-/// one capability whose deinit releases the frame cargo.
+/// A capability to append one frame, which must be used exactly once.
+/// `appendFrame` consumes it only after the frame list has grown
+/// successfully. On failure, the caller still owns exactly one capability,
+/// and its `deinit` releases the values that the frame holds.
 const OwnedFrame = struct {
     frame: ?Frame,
 
@@ -1062,24 +1110,27 @@ const OwnedFrame = struct {
     }
 };
 comptime {
-    // The tagged application mode and immutable driver identity are worth the
-    // extra words: invalid correlated continuation states are unrepresentable.
-    // A load-return frame owns the complete qualified-operation continuation
-    // across nested source execution. Keeping that tagged state in the frame
-    // makes replay-vs-dispatch ownership unrepresentable rather than relying
-    // on correlated Fiber fields. Every eval and application frame records
-    // its activation's execution site and call site; the activation packs
-    // into three words to stay within this.
+    // The tagged application mode and the immutable driver identity are worth
+    // the extra words, because they make invalid combinations of continuation
+    // state unrepresentable. A load-return frame owns the complete
+    // continuation of the qualified operation across nested source execution.
+    // Keeping that tagged state in the frame makes the ownership of replay
+    // versus dispatch unrepresentable as an invalid state, rather than relying
+    // on correlated Fiber fields. Every Eval and application frame records its
+    // activation's execution site and call site, and the activation is packed
+    // into three words to stay within this limit.
     if (@sizeOf(Frame) > 120) @compileError("machine frames must remain at most 120 bytes");
 }
-/// A user quotation offered to a combinator, recognized where it is applied.
+/// The kind of combinator that submits a user quotation to idiom
+/// recognition where the quotation is applied.
 pub const IdiomRequest = enum { each, zip_with, fold, fold1, scan, lex_cmp, stencil };
-/// The combinator's generic path, run when recognition declines its quotation.
+/// The combinator's generic path, which runs when recognition does not match
+/// its quotation.
 pub const IdiomFallback = *const fn (*Fiber) MachineError!void;
 
-/// Configuration and semantic services inherited by every spawned Fiber.
-/// Keeping this as one value makes addition of a new inherited service an
-/// atomic parent-to-child copy instead of a scheduler-site field checklist.
+/// Configuration and services that every spawned fiber inherits. They are
+/// kept as one value, so a new inherited service is copied from parent to
+/// child with the rest, and no spawn site needs a list of fields to copy.
 pub const InheritedContext = struct {
     registry: *modules.Registry,
     test_observation: ?*const modules.TestObservationAccess = null,
@@ -1106,8 +1157,9 @@ pub const InheritedContext = struct {
     }
 };
 
-/// Complete runtime services, borrowed from the Session that encloses every
-/// Fiber and descendant. Bootstrap evaluation has no runtime services.
+/// The complete runtime services, borrowed from the Session that encloses
+/// every fiber and its descendants. Bootstrap evaluation has no runtime
+/// services.
 const RuntimeContext = struct {
     native_loader: *native_module.Loader,
     console: *console_api.Console,
@@ -1123,28 +1175,32 @@ const RuntimeContext = struct {
     arguments: Value,
 };
 
-/// Wall time is always available at runtime. Overrides are deterministic
-/// testing inputs, independent of permissions. Values are Unix milliseconds.
+/// The source of wall-clock time. Wall time is always available at run time.
+/// An override is a deterministic input for testing, and it does not depend
+/// on permissions. Values are Unix milliseconds.
 pub const WallClock = union(enum) {
     host: std.Io,
     fixed: i64,
     anchored: i64,
 };
 
-/// Immutable HTTPS verification inputs inherited by every Fiber. The CA path
-/// borrows Session-owned storage, whose lifetime encloses all Fibers.
+/// Immutable HTTPS verification inputs that every fiber inherits. The CA path
+/// is borrowed from storage that the Session owns, and that storage outlives
+/// every fiber.
 pub const TlsTrust = struct {
     ca_file: []const u8,
     now: std.Io.Timestamp,
 };
 
-/// One immutable snapshot of the host environment, captured once at session
-/// init. `getenv` reads only this snapshot, so a session observes one
-/// deterministic environment and no primitive ever races a host `setenv`.
+/// One immutable snapshot of the host environment, captured once when the
+/// session is initialized. `getenv` reads only this snapshot, so a program in
+/// one session reads one deterministic environment, and no primitive ever
+/// races with a host `setenv`.
 pub const Environ = @import("startup_environment.zig").View;
 
-/// Where standard input stands at session start: data a program may read
-/// through `stream.in`, or the program source itself, which `stream.in` refuses.
+/// The state of standard input when the session starts: either data that a
+/// program may read through `stream.in`, or the program source itself, which
+/// `stream.in` refuses to read.
 pub const StandardInput = struct {
     pub const Availability = standard_streams.Availability;
 };
@@ -1153,13 +1209,14 @@ pub const ParkRequest = park_api.ParkRequest;
 const TaskWaitResume = park_api.TaskWaitResume;
 pub const ParkResume = park_api.ParkResume;
 
-/// A driver transfers an owned result through this completion state. The
-/// fiber destroys the driver before committing that value to the stack,
-/// so stack-growth failure always has exactly one resumable owner.
+/// The result of one step of a work driver. A driver moves an owned result
+/// through this value. The fiber destroys the driver before it pushes that
+/// value to the stack, so a failure to grow the stack always leaves exactly
+/// one owner that can resume.
 ///
-/// `stepped` and `yielded` separate progress from surrender, and a yield states
-/// why the driver ends its turn; `turn_core` decides what the fiber does
-/// with either.
+/// `stepped` and `yielded` distinguish progress from surrender, and a yield
+/// states why the driver ends its turn. `turn_core` decides what the fiber
+/// does in either case.
 pub const WorkProgress = union(enum) {
     completed,
     output: Value,
@@ -1171,9 +1228,9 @@ pub const WorkProgress = union(enum) {
 };
 const CleanupProgress = struct { complete: bool, consumed: usize };
 
-/// A validated capability for a fixed number of non-fallible stack commits.
-/// The expected length makes stale copies fail before they can transfer a
-/// value twice.
+/// A validated capability for a fixed number of stack pushes that cannot
+/// fail. The capability records the expected stack length, so a stale copy
+/// fails before it can move a value twice.
 pub const StackReservation = struct {
     fiber: *Fiber,
     next_len: usize,
@@ -1201,17 +1258,19 @@ pub const StackReservation = struct {
         return self.remaining == 0;
     }
 
-    /// Moves one already-reserved output through the fiber's driver
-    /// completion boundary. No allocation can follow a consuming result claim.
+    /// Returns one output, whose stack space is already reserved, as the
+    /// driver's completion. No allocation can follow once the result has
+    /// been consumed.
     pub fn output(self: StackReservation, item: Value) WorkProgress {
         std.debug.assert(self.remaining == 1);
         return .{ .reserved_output = .{ .reservation = self, .value = item } };
     }
 };
 
-/// Validated exact replacement of the current operand suffix. Capacity is
-/// secured before this capability is returned; `commitOwned` is the only
-/// splice that releases the inputs and transfers the completed outputs.
+/// A validated capability to replace exactly the current top operands.
+/// Stack capacity is reserved before this capability is returned.
+/// `commitOwned` is the only operation that releases the inputs and moves
+/// the completed outputs onto the stack.
 const StackReplacement = struct {
     fiber: *Fiber,
     base: usize,
@@ -1228,8 +1287,8 @@ const StackReplacement = struct {
     }
 };
 
-/// Type-erased owned continuation for native work that must return to the
-/// scheduler between bounded slices.
+/// A type-erased, owned continuation for native work that must return to the
+/// scheduler between bounded steps.
 const WorkDriver = struct {
     context: *anyopaque,
     resume_fn: *const fn (*Fiber, *anyopaque) MachineError!WorkProgress,
@@ -1245,9 +1304,10 @@ const WorkDriver = struct {
     }
 };
 
-/// The scheduler-visible native continuation owned by a fiber. A work driver
-/// carries its wait request or delivered result in the same variant, so the
-/// fiber cannot represent an unrelated driver and park at once.
+/// The native continuation that a fiber owns and the scheduler can inspect.
+/// A work driver stores its wait request or its delivered result in the same
+/// variant, so the fiber cannot hold an unrelated driver and a park request
+/// at the same time.
 const NativeContinuation = union(enum) {
     idle,
     work: WorkDriver,
@@ -1257,32 +1317,34 @@ const NativeContinuation = union(enum) {
     park_resume: ParkResume,
 };
 
-/// What a driver's `advance` receives: the fiber, or the machine-minted view
-/// of it that the driver's own subsystem is trusted with.
+/// Returns the type that a driver's `advance` receives: either the fiber,
+/// or the view of the fiber that the machine creates for the driver's own
+/// subsystem.
 fn DriverAuthority(comptime Driver: type) type {
     return @typeInfo(@TypeOf(Driver.advance)).@"fn".param_types[0] orelse *Fiber;
 }
 
-/// A driver may be started by a holder of the authority it asks for, and by
-/// no one else: the public start paths pass `*Fiber`, so a driver that asks
-/// for a view is refused there at compile time.
+/// Checks at compile time that the holder of `Held` may start `Driver`. A
+/// driver may be started only by a holder of the authority that it
+/// requests. The public start paths pass `*Fiber`, so a driver that requests
+/// a view is refused there at compile time.
 fn requireDriverAuthority(comptime Driver: type, comptime Held: type) void {
     const Asked = DriverAuthority(Driver);
     if (Asked != *Fiber and Asked != Held)
         @compileError(@typeName(Driver) ++ " asks for " ++ @typeName(Asked) ++ ", which its starter does not hold");
 }
 
-/// Who observes cancellation between a driver's steps. The machine polls
-/// before every step of an ordinary driver, so no driver body restates the
-/// rule and a new driver is cancellable without asking. A driver declares
-/// `cancellation = .own` when a step must run despite cancellation, or must
-/// do something before observing it; it then polls where its own protocol
-/// allows, or not at all.
+/// Which code checks for cancellation between a driver's steps. The machine
+/// checks before every step of an ordinary driver, so no driver body repeats
+/// the rule, and a new driver can be cancelled without declaring anything. A
+/// driver declares `cancellation = .own` when a step must run despite
+/// cancellation, or must do something before it checks. Such a driver then
+/// checks where its own protocol allows, or not at all.
 pub const DriverCancellation = enum { each_step, own };
 
-/// Observes cancellation ahead of one step of `Driver`, unless the driver
-/// owns that. Both places a step begins, the installed driver's resumption
-/// and `runDriverAt`'s first step, come through here.
+/// Checks for cancellation before one step of `Driver`, unless the driver
+/// does its own checking. Both places where a step begins, the installed
+/// driver's resumption and `runDriverAt`'s first step, call this function.
 inline fn pollBeforeStep(comptime Driver: type, fiber: *Fiber) MachineError!void {
     const policy: DriverCancellation = if (@hasDecl(Driver, "cancellation")) Driver.cancellation else .each_step;
     if (policy == .each_step) try fiber.pollKernel();
@@ -1311,11 +1373,12 @@ fn WorkDriverAdapters(comptime Driver: type) type {
             heap.destroyDriver(releases, allocator, driver);
         }
 
-        /// Teardown for a driver living in the fiber's inline slot: the same
-        /// field ownership, without the destroy that storage never had.
-        /// Releasing the slot belongs to the caller, which knows the fiber:
-        /// `clearWorkDriver` frees it, and fiber teardown does not bother
-        /// because it invalidates the fiber immediately afterward.
+        /// Tears down a driver stored in the fiber's inline driver storage.
+        /// The fields are released as usual, without the destroy, because that
+        /// storage was never allocated. The caller, which has the fiber, is
+        /// responsible for releasing the storage. `clearWorkDriver` frees it,
+        /// and fiber teardown does not, because it invalidates the fiber
+        /// immediately afterward.
         fn deinitInline(
             releases: *heap.ReleaseDomain,
             allocator: std.mem.Allocator,
@@ -1327,29 +1390,32 @@ fn WorkDriverAdapters(comptime Driver: type) type {
     };
 }
 
-/// Opt-in inline driver storage. A driver declares `inline_driver` to be
-/// constructed in the fiber's slot instead of the allocator; the declaration is
-/// checked here rather than assumed, so a driver that outgrows the slot or
-/// stops owning its fields fails the build instead of silently reverting to an
+/// Whether `Driver` may use the fiber's opt-in inline driver storage. A
+/// driver declares `inline_driver` to be constructed in the fiber's inline
+/// driver storage instead of by the allocator. This function checks the
+/// declaration rather than assuming it, so a driver that outgrows the
+/// storage or stops
+/// owning its fields fails the build instead of silently falling back to an
 /// allocation.
 ///
-/// What the compiler cannot check is the one rule that decides whether the
-/// annotation helps: **declare it on short-lived drivers, never on long-lived
-/// ones.** There is a single slot per fiber and its holder keeps it until the
-/// driver is retired, so a driver that spans an iteration would hold the slot
-/// for the iteration's whole length and push every driver started inside it
-/// back to the allocator. That is worse than not declaring it at all, and it
-/// is invisible: the annotation still compiles, the slot is still used, and the
-/// allocations simply move rather than disappear. A combinator's own iteration
-/// driver is the shape to leave alone; the leaf drivers it starts per element
-/// are the shape this is for.
+/// The compiler cannot check the one rule that decides whether the
+/// declaration helps: **declare it on short-lived drivers, never on
+/// long-lived ones.** Each fiber has one inline driver storage, and the driver
+/// that holds it keeps it until the driver is retired. A driver that spans
+/// an iteration would therefore hold the storage for the whole iteration, and
+/// every driver started inside the iteration would use the allocator. That
+/// is worse than not declaring it at all, and it is invisible, because the
+/// declaration still compiles, the storage is still used, and the allocations
+/// move rather than disappear. For example, a combinator's own iteration
+/// driver should not declare it, and the leaf drivers that the combinator
+/// starts for each element should.
 fn inlineDriverCapable(comptime Driver: type) bool {
     if (!@hasDecl(Driver, "inline_driver")) return false;
     if (heap.validateDriverOwnership(Driver) != .fields)
         @compileError(@typeName(Driver) ++ " inline driver storage requires field ownership");
-    if (@sizeOf(Driver) > Fiber.driver_slot_len)
-        @compileError(std.fmt.comptimePrint("{s} ({d} bytes) exceeds the fiber inline driver slot ({d} bytes)", .{ @typeName(Driver), @sizeOf(Driver), Fiber.driver_slot_len }));
-    if (@alignOf(Driver) > Fiber.driver_slot_align)
+    if (@sizeOf(Driver) > Fiber.driver_storage_len)
+        @compileError(std.fmt.comptimePrint("{s} ({d} bytes) exceeds the fiber inline driver storage ({d} bytes)", .{ @typeName(Driver), @sizeOf(Driver), Fiber.driver_storage_len }));
+    if (@alignOf(Driver) > Fiber.driver_storage_align)
         @compileError(@typeName(Driver) ++ " exceeds the fiber inline driver alignment");
     return true;
 }
@@ -1358,17 +1424,18 @@ comptime {
     if (@sizeOf(WorkDriver) > 80) @compileError("WorkDriver exceeds its fixed frame budget");
 }
 
-/// Opt-in root-Fiber counters for release-mode runtime characterization.
-/// Ordinary runtime and test modules compile every recording branch away; a
-/// separate benchmark module enables them so counters cannot perturb timing.
+/// Optional counters on a root fiber, used to characterize the runtime in
+/// release builds. Ordinary runtime and test modules compile every recording
+/// branch away. A separate benchmark module enables them, so the counters
+/// cannot affect other timing measurements.
 pub const RootExecutionMetrics = struct {
     logical_transitions: u64 = 0,
     driver_resumes: u64 = 0,
     application_resumes: u64 = 0,
     scheduler_handoffs: u64 = 0,
-    /// The deepest the frame stack grew.
+    /// The greatest depth that the frame stack reached.
     max_frames: usize = 0,
-    /// Recognized idiom applications.
+    /// The number of recognized idiom applications.
     idiom_hits: u64 = 0,
     /// The idiom hits that were phrases continued by following words.
     phrase_hits: u64 = 0,
@@ -1376,11 +1443,11 @@ pub const RootExecutionMetrics = struct {
 
 pub const root_execution_metrics_enabled = session_options.instrument_root_execution;
 
-/// One driver for a primitive that must encode a path argument to bytes before
-/// it can act. Encoding and its failure are the same work whatever follows, so
-/// the action is the only thing that varies; the ownership order — take the
-/// path, take the value, retire, then act — is stated once here rather than
-/// copied per primitive.
+/// Returns a work driver for a primitive that must encode a path argument to
+/// bytes before it can act. The encoding and its failure are the same
+/// whatever follows, so only the action varies. The ownership order is
+/// stated once here rather than copied into each primitive: take the path,
+/// take the value, retire the driver, and then act.
 pub fn PathActionDriver(
     comptime action: fn (*Fiber, []u8, Value) MachineError!void,
 ) type {
@@ -1409,11 +1476,12 @@ pub fn PathActionDriver(
     };
 }
 
-/// The fiber as its module loader sees it, plus the handful of
-/// continuation operations a load needs and a primitive must not have. It is
-/// the fiber's own address under an opaque type, so holding one is the
-/// authority; only the machine mints it, handing it to the loader's entry
-/// points and to the drivers that ask for it in `advance`.
+/// The view of the fiber that its module loader uses. It adds the few
+/// continuation operations that a load needs and that a primitive must not
+/// have. The view is the fiber's own address under an opaque type, so
+/// holding one is the authority. Only the machine creates it, and the
+/// machine passes it to the loader's entry points and to the drivers that
+/// request it in `advance`.
 pub const Loading = opaque {
     fn of(target: *Fiber) *Loading {
         return @ptrCast(target);
@@ -1423,32 +1491,35 @@ pub const Loading = opaque {
         return @ptrCast(@alignCast(self));
     }
 
-    /// `Fiber.startDriver` for a driver that asks for this view.
+    /// Performs `Fiber.startDriver` for a driver that requests this view.
     pub fn startDriver(self: *Loading, initial: anytype) error{OutOfMemory}!void {
         return self.fiber().startDriverAs(*Loading, initial);
     }
 
-    /// Fails with a parse error located in a source that never reached the
-    /// archive.
+    /// Fails with a parse error located in a source that was never added to
+    /// the archive.
     pub fn failAtSource(self: *Loading, message: []const u8, source_name: []const u8, span: reader.Span) MachineError {
         return self.fiber().failAtSource(message, source_name, span);
     }
 
-    /// Ends the fiber on a source that stopped mid-form, which a session
-    /// reports as a request for more input rather than a failure.
+    /// Ends the fiber on a source that stopped in the middle of a form. A
+    /// session reports this as a request for more input rather than as a
+    /// failure.
     pub fn finishIncomplete(self: *Loading, incomplete: reader.Incomplete) void {
         self.fiber().finishIncomplete(incomplete);
     }
 
-    /// Opens one `@load` boundary over a read source, which registers as
-    /// ordinary code. Consumes `body` on success and failure.
+    /// Opens one `@load` boundary around a source that has been read, which
+    /// registers as ordinary code. Takes ownership of `body` on success and on
+    /// failure.
     pub fn openLoad(self: *Loading, body: *Header, word: intern.TraceWord) error{OutOfMemory}!void {
         return self.fiber().openLoad(body, word);
     }
 
     /// Runs `body` as a registering source in place of the running
-    /// evaluation, which resumes through `after` once the body returns.
-    /// Consumes `body` and `after` on success and failure.
+    /// evaluation. The evaluation resumes through `after` once the body
+    /// returns. Takes ownership of `body` and `after` on success and on
+    /// failure.
     pub fn enterRegistration(
         self: *Loading,
         body: *Header,
@@ -1457,8 +1528,8 @@ pub const Loading = opaque {
         return self.fiber().enterRegistration(body, after);
     }
 
-    /// Dispatches the word a completed load was started for, by explicit
-    /// lookup.
+    /// Dispatches, by explicit lookup, the word that a completed load was
+    /// started for.
     pub fn dispatchAfterLoad(
         self: *Loading,
         word: value.Symbol,
@@ -1492,31 +1563,35 @@ pub const Fiber = struct {
     frames: std.ArrayList(Frame) = .empty,
     stack: std.ArrayList(Value),
     environment: *env.Env,
-    /// The way to the content of `environment`'s word cells.
+    /// The handle that finds the content of `environment`'s cells.
     cells: env.WordCells,
     inherited: InheritedContext,
     archive: *spans.SpanArchive,
     cancelled: *const std.atomic.Value(bool),
     fuel: u32 = fuel_quantum,
-    /// The fiber's one allowance for logical kernel work in a turn. Cursors
-    /// doing this fiber's work draw on it through `Fiber.workBudget`, and
-    /// exhausting it ends the turn: only the start of the next turn refills it.
+    /// The fiber's work budget for one turn. Cursors that do this fiber's
+    /// work charge it through `Fiber.workBudget`, and exhausting it ends the
+    /// turn. Only the start of the next turn refills it.
     kernel_budget: poll_api.WorkBudget = .init(kernel_poll_quantum),
     polls: u64 = 0,
     root_execution_metrics: if (root_execution_metrics_enabled) RootExecutionMetrics else void = if (root_execution_metrics_enabled) .{} else {},
-    /// The stack summaries read for the source words this fiber's summaries
-    /// called.
+    /// The cached stack summaries of the source words that this fiber's
+    /// summaries called.
     bodies: stack_summary.Bodies = .{},
-    /// The stack summaries read for the quotations this fiber applied.
+    /// The cached stack summaries of the quotations that this fiber
+    /// applied.
     summaries: stack_summary.Cache = .{},
-    /// What this fiber made of the code lists it ran.
+    /// The cache of flattened lists made from the code lists that this fiber
+    /// ran.
     flattened: flatten.Cache = .{},
     entry_base: usize,
-    /// How far down a word may reach, and what `require` compares against.
+    /// The lowest depth that a word may reach, and the depth that `require`
+    /// compares against.
     floor: floor_api.StackFloor = .{},
     boundary_index: ?FrameIndex = null,
-    /// The innermost active source effect check. Effect-check frames form an
-    /// intrusive chain so nested checks restore their predecessor exactly.
+    /// The innermost active source effect check. Effect-check frames form
+    /// an intrusive chain, so that a nested check restores exactly its
+    /// predecessor.
     effect_check_index: ?EffectCheckIndex = null,
     terminal: TerminalState = .evaluating,
     role: Role,
@@ -1525,33 +1600,36 @@ pub const Fiber = struct {
     current: ?Eval = null,
     active_index: u32 = 0,
     active_word: intern.TraceWord = no_word,
-    /// What the unit running now may register: the file a load is reading,
-    /// the standard library while an embedded module loads, and ordinary
-    /// otherwise. Set as a load enters its unit and restored as it leaves.
-    registrant: modules.RegistrationProvenance = .ordinary,
-    /// Scratch for spelling one qualified trace word in a diagnostic message.
-    /// A module-local word's qualified spelling is never interned, so there is
-    /// no string to point at. Written before it is read on
-    /// every path; zeroed rather than left `undefined` so no default here can
-    /// become a read of uninitialized bytes.
+    /// The registrant of the running unit: the file that a load is reading,
+    /// the standard library while an embedded module loads, and `ordinary`
+    /// otherwise. A load sets it when it enters its unit and restores it when
+    /// it leaves.
+    registrant: modules.Registrant = .ordinary,
+    /// Scratch space for spelling one qualified trace word in a diagnostic
+    /// message. A module-local word's qualified spelling is never interned,
+    /// so there is no stored string to point at. Every path writes this
+    /// buffer before it reads it. The buffer is zeroed rather than left
+    /// `undefined`, so no default here can become a read of uninitialized
+    /// bytes.
     word_scratch: [intern.trace_word_bytes]u8 = @splat(0),
-    /// Storage for the one work driver a fiber runs at a time. `installDriver`
-    /// accepts a driver only from `idle` or `yielded`, so a second live driver
-    /// is not representable; a driver that has detached but not yet destroyed
-    /// itself can still be holding the slot when the next one starts, and that
-    /// one falls back to the allocator. Correctness never depends on the slot
-    /// being free — only the allocation does.
-    driver_slot: [driver_slot_len]u8 align(driver_slot_align),
-    driver_slot_busy: bool = false,
+    /// Storage for the one work driver that a fiber runs at a time.
+    /// `installDriver` accepts a driver only in the `idle` or `yielded`
+    /// state, so a second live driver is not representable. However, a
+    /// driver that has detached but not yet destroyed itself can still hold
+    /// the storage when the next driver starts, and the next driver then uses
+    /// the allocator. Correctness never depends on the storage being free. Only
+    /// the number of allocations does.
+    driver_storage: [driver_storage_len]u8 align(driver_storage_align),
+    driver_storage_busy: bool = false,
     /// Storage for the state of applications that opt in. See
     /// `housedApplicationCapable`.
-    application_slots: [application_slot_count]ApplicationSlot,
-    /// Locals. The declared names live here for the length of the
-    /// quotation body that introduced them, never on the operand stack, so a
-    /// body's declared stack effect describes its operands alone and an
-    /// ordinary form between two local reads needs no shuffling to see past
-    /// them. Reads are top-relative: the last local introduced is
-    /// index 0.
+    application_storage: [application_storage_count]ApplicationStorage,
+    /// The locals. The declared values are stored here for the length of
+    /// the quotation body that introduced them, and never on the operand
+    /// stack. Therefore a body's declared stack effect describes its operands
+    /// alone, and an ordinary form between two local reads needs no stack
+    /// shuffling to reach past them. Reads are relative to the top: the last
+    /// local introduced has index 0.
     locals: std.ArrayList(Value) = .empty,
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1576,20 +1654,21 @@ pub const Fiber = struct {
             .role = role,
             .root_entry = root_entry,
             .entry_base = stack.items.len,
-            // SAFETY: this field supplies storage only. `driver_slot_busy` is the only
-            // thing that says a driver lives here, and every read of the slot
-            // goes through `acquireInlineDriver`, which writes the whole
-            // driver before the pointer escapes.
-            .driver_slot = undefined,
-            // SAFETY: storage only. A slot's `busy` flag is the only thing
-            // that says state lives there, and `houseApplication` writes the
-            // whole state before the pointer escapes.
-            .application_slots = @splat(.{ .bytes = undefined }),
+            // SAFETY: this field supplies storage only. `driver_storage_busy` is the
+            // only field that records whether a driver is stored here, and every
+            // read of the storage goes through `acquireInlineDriver`, which writes the
+            // whole driver before the pointer escapes.
+            .driver_storage = undefined,
+            // SAFETY: this field supplies storage only. An area's `busy` flag is
+            // the only field that records whether state is stored there, and
+            // `houseApplication` writes the whole state before the pointer escapes.
+            .application_storage = @splat(.{ .bytes = undefined }),
         };
     }
 
-    /// The scheduler this fiber runs under and the task scope it owns. Only
-    /// the bootstrap fiber has neither, and it runs no word that asks.
+    /// Returns the scheduler that this fiber runs under and the task scope
+    /// that it owns. Only the bootstrap fiber has neither, and it runs no word
+    /// that calls this function.
     pub fn scheduling(self: *const Fiber) Role.Membership {
         return switch (self.role) {
             .root, .task => |membership| membership,
@@ -1597,25 +1676,27 @@ pub const Fiber = struct {
         };
     }
 
-    /// Transfers the top operand out of the fiber without interpreting stack
+    /// Moves the top operand out of the fiber without interpreting stack
     /// boundaries. Scheduler teardown uses this after evaluation has stopped.
     fn takeStackOwned(self: *Fiber) ?Value {
         return self.stack.pop();
     }
 
-    /// The chain a homeless binding — a primitive or an embedded prelude
-    /// definition — resolves against. It is the session root over core, so
-    /// session-level redefinition still reaches prelude bodies while a module
-    /// body executing further down the stack does not.
-    pub fn lexicalScope(self: *Fiber) env.ScopeId {
+    /// Returns the root of the fiber's root activation: the session root for
+    /// a root fiber, core for the bootstrap fiber, the spawner's root for a
+    /// task fiber, or the module's root for a fiber that runs a registered
+    /// module's code. A loaded source other than an embedded module is linked
+    /// in this root.
+    pub fn lexicalRoot(self: *Fiber) env.RootId {
         return switch (self.root_entry) {
-            .scope => |scope| scope,
-            .module => |root| root.scope,
+            .root => |id| id,
+            .module => |root| root.id,
         };
     }
 
-    /// Replaces a stopped root fiber's operands from a stable borrowed
-    /// checkpoint. Capacity was reserved by the checkpoint source.
+    /// Replaces a stopped root fiber's operands with the values of a stable,
+    /// borrowed checkpoint. The code that produced the checkpoint reserved the
+    /// capacity.
     pub fn restoreStackBorrowedAssumeCapacity(self: *Fiber, checkpoint: []const Value) void {
         for (self.stack.items) |item| self.releases.releaseValue(item);
         self.stack.clearRetainingCapacity();
@@ -1774,13 +1855,15 @@ pub const Fiber = struct {
             else => null,
         };
     }
-    /// The kind of the innermost saved frame, or null with none saved.
+    /// Returns the kind of the innermost saved frame, or null when no frame
+    /// is saved.
     fn topFrameTag(self: *const Fiber) ?std.meta.Tag(Frame) {
         const frames = self.frames.items;
         return if (frames.len == 0) null else std.meta.activeTag(frames[frames.len - 1]);
     }
-    /// Removes the innermost saved frame, which is a `tag`, and returns its
-    /// payload. Popping the whole frame copied the union's largest variant.
+    /// Removes the innermost saved frame, which must be a `tag`, and returns
+    /// its payload. This avoids popping the whole frame, which would copy the
+    /// union's largest variant.
     fn popFrame(self: *Fiber, comptime tag: std.meta.Tag(Frame)) @FieldType(Frame, @tagName(tag)) {
         const payload = @field(self.frames.items[self.frames.items.len - 1], @tagName(tag));
         self.frames.items.len -= 1;
@@ -1790,10 +1873,10 @@ pub const Fiber = struct {
         return self.native == .work or self.native == .work_park_request or
             self.native == .work_park_resume;
     }
-    /// Scheduler-owned teardown of all user-sized fiber cargo. Each fiber
-    /// of budget retires at most one continuation, operand, or native owner.
-    /// Array storage is released by `deinit` after this cursor reports
-    /// complete.
+    /// Advances the scheduler-owned teardown of everything user-sized that
+    /// the fiber holds. Each unit of `budget` retires at most one
+    /// continuation, operand, or native owner. `deinit` releases the array
+    /// storage after this cursor reports that it is complete.
     pub fn advanceSchedulerTeardown(self: *Fiber, budget: usize) CleanupProgress {
         std.debug.assert(budget != 0);
         var consumed: usize = 0;
@@ -1858,16 +1941,11 @@ pub const Fiber = struct {
         }
         return false;
     }
-    /// Whether a module construction is open anywhere in this fiber's frame
-    /// stack. Unlike the direct-root test `testDeclarationCursor` applies, any
-    /// depth counts: a helper word the body calls and an `@attempt` nested in
-    /// the body are still construction, so a body cannot launder a task launch
-    /// through code it defines first.
-    /// The names `words` lists from where this activation runs: a session
-    /// root's top-level directory, or the directory of the running module's
-    /// current registration.
+    /// Returns the directory whose names `words` lists from where this
+    /// activation runs: the session root's top-level directory, or the
+    /// directory of the running module's current registration.
     pub fn visibleNameRoot(self: *Fiber) reflection.VisibleNameRoot {
-        return switch (self.environment.scopeOf(self.currentScope())) {
+        return switch (self.environment.rootOf(self.currentRoot())) {
             .module => |name| {
                 var view = self.inherited.registry.view();
                 const generation = view.moduleFind(name) orelse {
@@ -1881,15 +1959,16 @@ pub const Fiber = struct {
         };
     }
 
-    /// The image under construction whose root is `scope`, found through the
-    /// open module boundaries: the one place its staged names are written.
-    pub fn stagingImage(self: *Fiber, scope: env.ScopeId) ?*modules.OwnedImage {
+    /// Returns the image under construction whose root is `root`, found
+    /// through the open module boundaries. That image is the only place where
+    /// the root's staged names are written.
+    pub fn stagingImage(self: *Fiber, root: env.RootId) ?*modules.OwnedImage {
         var index = self.boundary_index;
         while (index) |frame_index| {
             const boundary = &self.frames.items[@backingInt(frame_index)].boundary;
             switch (boundary.mode) {
                 .module => |*module| {
-                    if (module.image.root().scope == scope) return &module.image;
+                    if (module.image.root().id == root) return &module.image;
                 },
                 .attempt, .load => {},
             }
@@ -1897,6 +1976,13 @@ pub const Fiber = struct {
         }
         return null;
     }
+    /// Whether a module construction is open anywhere in this fiber's frame
+    /// stack. Unlike the test that `testDeclarationCursor` applies, which
+    /// requires the construction boundary to be the top frame, this test
+    /// counts a construction at any depth. A helper word that the body calls,
+    /// and an `@attempt` nested in the body, are still part of the
+    /// construction, so a body cannot hide a task launch inside code that it
+    /// defines first.
     pub fn inModuleConstruction(self: *const Fiber) bool {
         var index = self.boundary_index;
         while (index) |frame_index| {
@@ -1907,34 +1993,36 @@ pub const Fiber = struct {
         return false;
     }
 
-    /// Sized to the largest driver that opts in, a numeric reduction, and
-    /// checked by `inlineDriverCapable`.
-    const driver_slot_len = 648;
-    const driver_slot_align = 16;
+    /// The size of the inline driver storage. It fits the largest driver that
+    /// opts in, which is a numeric reduction, and `inlineDriverCapable` checks
+    /// it.
+    const driver_storage_len = 648;
+    const driver_storage_align = 16;
 
-    /// Sized to the application states that opt in, checked by
-    /// `housedApplicationCapable`.
-    const application_slot_len = 224;
-    const application_slot_align = 8;
-    const application_slot_count = 4;
-    const ApplicationSlot = struct {
+    /// The size of each inline application storage area. It fits the
+    /// application states that opt in, and `housedApplicationCapable` checks it.
+    const application_storage_len = 224;
+    const application_storage_align = 8;
+    const application_storage_count = 4;
+    const ApplicationStorage = struct {
         busy: bool = false,
-        bytes: [application_slot_len]u8 align(application_slot_align),
+        bytes: [application_storage_len]u8 align(application_storage_align),
     };
 
-    /// Gives `initial` a place to live for the length of its application:
-    /// a free slot, or an allocation when none is free. Consuming: a failed
-    /// allocation retires the state.
+    /// Stores `initial` for the length of its application, either in a free
+    /// inline application storage area or, when none is free, in an
+    /// allocation. This function takes ownership of `initial`, so a failed allocation retires
+    /// the state.
     pub fn houseApplication(self: *Fiber, initial: anytype) error{OutOfMemory}!*HousedApplication(@TypeOf(initial)) {
         const Driver = @TypeOf(initial);
         if (comptime !housedApplicationCapable(Driver))
             @compileError(@typeName(Driver) ++ " does not declare housed_application");
         const Housing = ApplicationHousing(Driver);
-        for (&self.application_slots) |*slot| {
-            if (slot.busy) continue;
-            slot.busy = true;
-            const housing: *Housing = @ptrCast(@alignCast(&slot.bytes));
-            housing.* = .{ .vacancy = &slot.busy, .driver = initial };
+        for (&self.application_storage) |*storage| {
+            if (storage.busy) continue;
+            storage.busy = true;
+            const housing: *Housing = @ptrCast(@alignCast(&storage.bytes));
+            housing.* = .{ .vacancy = &storage.busy, .driver = initial };
             return @ptrCast(housing);
         }
         var pending = initial;
@@ -1947,18 +2035,18 @@ pub const Fiber = struct {
     }
 
     fn acquireInlineDriver(self: *Fiber, comptime Driver: type) ?*Driver {
-        if (self.driver_slot_busy) return null;
-        self.driver_slot_busy = true;
-        return @ptrCast(@alignCast(&self.driver_slot));
+        if (self.driver_storage_busy) return null;
+        self.driver_storage_busy = true;
+        return @ptrCast(@alignCast(&self.driver_storage));
     }
 
     fn ownsInlineDriver(self: *const Fiber, driver: *const anyopaque) bool {
-        return @intFromPtr(driver) == @intFromPtr(&self.driver_slot);
+        return @intFromPtr(driver) == @intFromPtr(&self.driver_storage);
     }
 
     fn releaseInlineDriver(self: *Fiber) void {
-        std.debug.assert(self.driver_slot_busy);
-        self.driver_slot_busy = false;
+        std.debug.assert(self.driver_storage_busy);
+        self.driver_storage_busy = false;
     }
 
     pub fn deinit(self: *Fiber) void {
@@ -1986,8 +2074,8 @@ pub const Fiber = struct {
         }
         for (self.locals.items) |item| self.releases.releaseValue(item);
         self.locals.deinit(self.allocator);
-        // After every evaluation, frame, driver and failure that could hold a
-        // flattened list's code.
+        // This runs after every evaluation, frame, driver, and failure that
+        // could hold a flattened list's code has been released.
         self.flattened.deinit(self.allocator, self.releases);
         self.* = undefined;
     }
@@ -1995,8 +2083,9 @@ pub const Fiber = struct {
     fn deinitPoppedFrame(self: *Fiber, popped: Frame) void {
         var frame = popped;
         if (frame == .effect_check) frame.effect_check.restoreActive(self);
-        // A load that fails leaves its unit, and what that unit may register
-        // goes with it.
+        // A load that fails leaves its unit. Therefore the enclosing unit's
+        // registrant is restored, and the failed unit's registrant is
+        // dropped.
         switch (frame) {
             .qualified_after_load => |after| self.registrant = after.outer,
             .boundary => |boundary| if (boundary.mode == .load) {
@@ -2005,8 +2094,8 @@ pub const Fiber = struct {
             .eval, .effect_check, .application => {},
         }
         // An unwind pops a measured frame before it restores the boundary's
-        // floor; nothing requires operands in between, but the pointer must
-        // not outlive the state the frame's context owns.
+        // floor. Nothing requires operands in between, but the pointer must
+        // not outlive the state that the frame's context owns.
         if (frame == .application and frame.application.mode == .measured and
             self.floor.soft == frame.application.mode.measured)
             self.floor.restore(frame.application.mode.measured.beneath);
@@ -2020,9 +2109,9 @@ pub const Fiber = struct {
     }
 
     /// Reports that a definition or import of `name` shadows the public core
-    /// word of that name: for top-level code, or within `module`. Advisory:
-    /// the binding stands either way, `core.name` still reaches core, and a
-    /// failed write changes nothing.
+    /// word of that name, either for top-level code or within `module`. The
+    /// warning is advisory: the binding is kept either way, `core.name` still
+    /// reaches core, and a failed write changes nothing.
     pub fn warnCoreShadowing(self: *Fiber, name: intern.BindingName, module: ?intern.ModuleName) void {
         if (!self.environment.isPublicCoreName(name)) return;
         const console = self.inherited.console() orelse return;
@@ -2051,9 +2140,10 @@ pub const Fiber = struct {
         }
     }
 
-    /// Native code cannot be preempted. This optional observation reports a
-    /// long slice after it returns; it provides no sandboxing or instruction
-    /// reduction, and the default path does not sample the clock at all.
+    /// Reports a native call that ran longer than its quantum, after the call
+    /// returns. Native code cannot be preempted, and this optional report
+    /// does not change that: it provides no sandboxing and does not reduce
+    /// instructions. The default path does not read the clock at all.
     pub fn finishNativeTiming(
         self: *Fiber,
         instance: *native_module.ModuleInstance,
@@ -2074,51 +2164,54 @@ pub const Fiber = struct {
             settleAdvisoryDiagnostic(console.writeDiagnostics(line, false));
         }
     }
-    pub fn currentScope(self: *const Fiber) env.ScopeId {
-        return self.current.?.scope();
+    pub fn currentRoot(self: *const Fiber) env.RootId {
+        return self.current.?.root();
     }
-    /// Links words written into `scope`, a root. A word written in a
+    /// Links words written into the root `root`. A word written in a
     /// module's root refers to the module by name.
-    pub fn rootLinker(self: *Fiber, scope: env.ScopeId) env.SymbolLinker {
-        return self.environment.linker(scope);
+    pub fn rootLinker(self: *Fiber, root: env.RootId) env.SymbolLinker {
+        return self.environment.linker(root);
     }
-    /// The word `name` as the running activation would have written it: in
-    /// that activation's root.
+    /// Returns the word `name` as the running activation would have written
+    /// it, linked in that activation's root.
     pub fn linkedWord(self: *Fiber, name: u32) error{OutOfMemory}!value.Symbol {
-        const linker = self.rootLinker(self.currentScope());
-        return .{ .name = name, .slot = try linker.link(name) };
+        const linker = self.rootLinker(self.currentRoot());
+        return .{ .name = name, .link = try linker.link(name) };
     }
-    /// The word `name` linked to core, as a word the implementation builds
-    /// for itself is: it means core's binding wherever it runs.
+    /// Returns the word `name` linked to core, as for a word that the
+    /// implementation builds for itself. The word refers to core's binding
+    /// wherever it runs.
     pub fn coreWord(self: *Fiber, name: u32) error{OutOfMemory}!value.Symbol {
-        const linker = self.environment.linker(self.environment.coreScopeId());
-        return .{ .name = name, .slot = try linker.link(name) };
+        const linker = self.environment.linker(self.environment.coreRootId());
+        return .{ .name = name, .link = try linker.link(name) };
     }
-    /// The root a definition, removal, or import writes. Refused inside a
-    /// task, which runs in its spawner's root without owning it.
-    /// What publishes a definition made in core: the bootstrap fiber's
-    /// authority, and nothing for any other fiber.
+    /// Returns the authority that publishes a definition made in core: the
+    /// bootstrap fiber's authority, and null for any other fiber.
     pub fn corePublisher(self: *const Fiber) ?env.CorePublisher {
         return switch (self.role) {
             .bootstrap => |publisher| publisher,
             .root, .task => null,
         };
     }
-    pub fn definitionScope(self: *Fiber) MachineError!env.ScopeId {
-        const scope = self.currentScope();
+    /// Returns the root that a definition, removal, or import writes. Fails
+    /// inside a task, because a task runs in its spawner's root without
+    /// owning it.
+    pub fn definitionRoot(self: *Fiber) MachineError!env.RootId {
+        const root = self.currentRoot();
         // A task runs in its spawner's root without owning it. A module
-        // scope admits definitions only while its construction stages them,
-        // which the definition word checks.
-        if (self.role == .task and scope == self.environment.sessionScopeId()) return self.fail(
+        // root accepts definitions only while its construction stages them,
+        // and the definition word checks that.
+        if (self.role == .task and root == self.environment.sessionRootId()) return self.fail(
             .domain,
             "definitions are not legal inside a task; a task runs in its spawner's root without owning it",
         );
-        return scope;
+        return root;
     }
-    /// The source name attached to the occurrence being dispatched. The
-    /// archive owns the returned bytes for at least as long as the current
-    /// code header, which the activation retains across any driver this call
-    /// starts. Runtime-built code has no entry and returns null.
+    /// Returns the source name attached to the occurrence being dispatched.
+    /// The archive keeps the returned bytes for at least as long as the
+    /// current code header, which the activation retains across any driver
+    /// that this call starts. Returns null for code built at run time, which
+    /// has no archive entry.
     pub fn activeSourceName(self: *const Fiber) ?[]const u8 {
         const current = self.current orelse return null;
         const site = self.written(current.code, self.active_index);
@@ -2126,18 +2219,19 @@ pub const Fiber = struct {
             return null;
         return located.source_name;
     }
-    /// The module whose code is running, if the current root is a module's.
+    /// Returns the module whose code is running, or null when the current
+    /// root is not a module's root.
     pub fn currentModule(self: *const Fiber) ?intern.ModuleName {
-        return switch (self.environment.scopeOf(self.currentScope())) {
+        return switch (self.environment.rootOf(self.currentRoot())) {
             .module => |name| name,
             .core, .session => null,
         };
     }
-    /// Begin publishing one first-class test into the candidate owned by the
-    /// immediately enclosing module-construction boundary. Requiring that
-    /// boundary to be the top frame distinguishes the construction body's
-    /// direct root from quotations or child fibers that merely inherit its
-    /// scope.
+    /// Begins publishing one first-class test into the candidate image owned
+    /// by the immediately enclosing module-construction boundary. The boundary
+    /// must be the top frame, which distinguishes the construction body's
+    /// direct root from quotations or child fibers that only inherit its
+    /// root.
     pub fn testDeclarationCursor(
         self: *Fiber,
         name: intern.BindingName,
@@ -2155,13 +2249,14 @@ pub const Fiber = struct {
         const candidate = &frame.boundary.mode.module.image;
         if (self.current.?.code != frame.boundary.mode.module.root_code)
             return self.fail(.domain, "test is legal only at a direct module construction root");
-        if (self.currentScope() != candidate.root().scope)
+        if (self.currentRoot() != candidate.root().id)
             return self.fail(.domain, "test is legal only at a direct module construction root");
         if (self.inherited.test_execution == null)
             return .discard();
         return candidate.testDeclarationCursor(name, body, effect, doc);
     }
-    /// The site a combinator's quotation runs at, captured when it launches.
+    /// Returns the execution site that a combinator's quotation runs at,
+    /// captured when the quotation launches.
     pub fn applicationSite(self: *const Fiber) ExecutionSite {
         return self.current.?.site;
     }
@@ -2189,9 +2284,10 @@ pub const Fiber = struct {
         std.debug.assert(self.native == .idle);
         self.native = .{ .work = installed };
     }
-    /// Consumes a fully initialized, heap-allocated continuation whose type
-    /// explicitly requires address-stable construction. Ordinary drivers use
-    /// `startDriver`, which owns allocation failure as well as installation.
+    /// Installs a fully initialized, heap-allocated continuation whose type
+    /// explicitly requires construction at a stable address, and takes
+    /// ownership of it. Ordinary drivers use `startDriver`, which handles
+    /// allocation failure as well as installation.
     pub fn adoptDriver(self: *Fiber, context: anytype) void {
         return self.adoptDriverAs(*Fiber, context);
     }
@@ -2203,10 +2299,10 @@ pub const Fiber = struct {
         _ = comptime heap.validateDriverOwnership(Driver);
         self.installDriver(context);
     }
-    /// Allocate and install a continuation as one ownership transfer. Driver
-    /// values accepted here opt into field-derived ownership, so allocation
-    /// failure retires the still-uninstalled value without a bespoke cleanup
-    /// path.
+    /// Allocates and installs a continuation as one ownership transfer. The
+    /// driver values accepted here opt into ownership derived from their
+    /// fields, so an allocation failure retires the uninstalled value without
+    /// a separate cleanup path.
     pub fn startDriver(self: *Fiber, initial: anytype) error{OutOfMemory}!void {
         return self.startDriverAs(*Fiber, initial);
     }
@@ -2219,9 +2315,9 @@ pub const Fiber = struct {
         }
         var pending = initial;
         if (comptime inlineDriverCapable(Driver)) {
-            if (self.acquireInlineDriver(Driver)) |slot| {
-                slot.* = pending;
-                self.installDriver(slot);
+            if (self.acquireInlineDriver(Driver)) |storage| {
+                storage.* = pending;
+                self.installDriver(storage);
                 return;
             }
         }
@@ -2233,20 +2329,21 @@ pub const Fiber = struct {
         self.installDriver(driver);
     }
 
-    /// Starts a driver by running its first step where it is started, and
-    /// installs it only when that step leaves work for a later one. The step
-    /// draws on the same budget, and a failure surfaces at the same site, as
-    /// it would from the machine loop, so a driver whose work fits the rest of
-    /// the turn costs no installation and no loop round trip. A driver started
-    /// here completes or steps; it never detaches or parks, since it has not
-    /// been installed.
+    /// Starts a driver by running its first step immediately, and installs
+    /// the driver only when that step leaves work for a later step. The step
+    /// charges the same work budget, and a failure is reported at the same
+    /// site, as it would be from the machine loop. As a result, a driver whose
+    /// work fits in the rest of the turn costs no installation and no round
+    /// trip through the loop. A driver started here completes or steps. It
+    /// never detaches or parks, because it has not been installed.
     pub fn runDriver(self: *Fiber, initial: anytype) MachineError!void {
         var pending = initial;
         return self.runDriverAt(&pending);
     }
 
-    /// `runDriver` over a driver its caller built in place, which consumes
-    /// the driver's fields exactly as `runDriver` does without copying it.
+    /// Performs `runDriver` on a driver that its caller built in place. The
+    /// function takes ownership of the driver's fields exactly as `runDriver`
+    /// does, without copying the driver.
     pub fn runDriverAt(self: *Fiber, pending: anytype) MachineError!void {
         const Driver = @typeInfo(@TypeOf(pending)).pointer.child;
         if (!turn_core.mayDispatch(self.kernel_budget)) return self.startDriver(pending.*);
@@ -2268,10 +2365,10 @@ pub const Fiber = struct {
         }
     }
 
-    /// Destroy a driver that may be living in the fiber's inline slot. A driver
-    /// that opts into inline storage must retire itself through this rather
-    /// than `heap.destroyDriver`, which would hand slot memory to the
-    /// allocator.
+    /// Destroys a driver that may be stored in the fiber's inline driver
+    /// storage. A driver that opts into inline storage must retire itself through this
+    /// function rather than `heap.destroyDriver`, which would pass the storage's
+    /// memory to the allocator.
     fn finishDriver(self: *Fiber, driver: anytype) void {
         const Driver = @typeInfo(@TypeOf(driver)).pointer.child;
         if (comptime inlineDriverCapable(Driver)) {
@@ -2283,9 +2380,10 @@ pub const Fiber = struct {
         }
         heap.destroyDriver(self.releases, self.allocator, driver);
     }
-    /// Moves the top `count` operands into the fiber's locals, the
-    /// first declared local ending on top. The operand stack is machine-owned,
-    /// so the move lives here and the primitive keeps only its validation.
+    /// Moves the top `count` operands into the fiber's locals, with the first
+    /// declared local ending on top. The machine owns the operand stack, so
+    /// the move is implemented here, and the primitive keeps only its
+    /// validation.
     fn bindLocals(self: *Fiber, count: usize) error{OutOfMemory}!void {
         try self.locals.ensureUnusedCapacity(self.allocator, count);
         const base = self.stack.items.len - count;
@@ -2309,41 +2407,43 @@ pub const Fiber = struct {
         }
     }
 
-    /// Detach the installed continuation and destroy it. A driver that has
-    /// finished its own work ends exactly this way, and routing every one of
-    /// them through a single place is what keeps inline-slot storage from ever
-    /// reaching the allocator.
+    /// Detaches the installed continuation and destroys it. Every driver that
+    /// has finished its own work ends this way. Because every driver goes
+    /// through this one function, the inline driver storage never reaches the
+    /// allocator.
     pub fn retireDriver(self: *Fiber, driver: anytype) void {
         self.detachWorkDriver(driver);
         self.finishDriver(driver);
     }
-    /// Consumes the currently installed erased continuation without invoking
-    /// its destructor. Self-replacing drivers use this before destroying their
-    /// concrete state and installing the typed successor.
+    /// Removes the currently installed type-erased continuation without
+    /// calling its destructor. A driver that replaces itself calls this before
+    /// it destroys its concrete state and installs its typed successor.
     pub fn detachWorkDriver(self: *Fiber, context: anytype) void {
         const driver = self.takeWorkDriver().?;
         std.debug.assert(driver.context == @as(*anyopaque, @ptrCast(context)));
     }
-    /// Charges one finished application continuation to the fiber's dispatch
-    /// fuel, exactly as fetching a form does. A body that dispatches nothing
-    /// still spends fuel here, so an empty iteration reaches the exhaustion
-    /// safe point where cancellation is observed and the slice ends. The
-    /// continuation itself never ends a slice: the same bound that limits a
-    /// run of forms limits a run of resumed continuations.
+    /// Charges one finished application continuation to the fiber's fuel,
+    /// exactly as fetching a form does. A body that dispatches nothing still
+    /// spends fuel here, so an empty iteration reaches the point where fuel
+    /// runs out, the fiber checks for cancellation, and the turn ends. The
+    /// continuation itself never ends a turn. Instead, the same bound that
+    /// limits a run of forms also limits a run of resumed continuations.
     pub fn chargeContinuationStep(self: *Fiber) void {
         self.fuel -|= 1;
     }
 
-    /// Mints the nominal proof that this callback installed the work which
-    /// will launch its nested inline child. The machine validates the proof
-    /// against the still-installed driver before preserving the parent frame.
+    /// Returns the step that proves this callback installed the work that will
+    /// launch its nested inline application. The machine validates the proof
+    /// against the driver that is still installed before it preserves the
+    /// parent frame.
     pub fn suspendInlineApplication(self: *Fiber) ApplicationStep {
         const driver = self.workDriver() orelse unreachable;
         return .{ .suspend_inline = @ptrCast(driver.context) };
     }
-    /// Start the ordinary qualified-name loader without executing or importing
-    /// an export. The caller supplies an initialized root and drives it through
-    /// `runInitializedRoot`; reflection and completion use this same path.
+    /// Starts the ordinary qualified-name loader without executing or importing
+    /// an export. The caller supplies an initialized root fiber and drives it
+    /// through `runInitializedRoot`. Reflection and completion use this same
+    /// path.
     pub fn loadModuleOnly(self: *Fiber, name: intern.ModuleName) MachineError!void {
         self.active_word = .plain(intern.moduleId(name));
         try self.autoLoadModule(name, .{
@@ -2352,10 +2452,11 @@ pub const Fiber = struct {
         });
     }
 
-    /// A reflection primitive already consumed its symbol before discovering
-    /// a cold qualified module. Restore that operand, link included, and
-    /// rewind the primitive call, then use the same loader/retry protocol as
-    /// executable dispatch.
+    /// Retries a reflection primitive after loading the module of its
+    /// qualified operand. The primitive already consumed its symbol before it
+    /// found that the module is not loaded. This function restores that
+    /// operand, including its link, rewinds the primitive call, and then uses
+    /// the same load-and-retry protocol as executable dispatch.
     pub fn retryQualifiedOperandAfterLoad(
         self: *Fiber,
         requested: value.Symbol,
@@ -2368,9 +2469,10 @@ pub const Fiber = struct {
         });
         return .detached;
     }
-    /// A completed auto-load registers the module before resuming the tagged
-    /// qualified operation. The requested spelling also identifies a
-    /// misspelled export in the final undefined-word error.
+    /// Starts an automatic load of the module `name`. A completed load
+    /// registers the module before it resumes the tagged qualified operation.
+    /// The requested spelling also identifies a misspelled export in the final
+    /// undefined-word error.
     fn autoLoadModule(
         self: *Fiber,
         name: intern.ModuleName,
@@ -2382,10 +2484,12 @@ pub const Fiber = struct {
         return load.loadSource(.of(self), source);
     }
 
-    /// Standard-library names are reserved, like `core`: only embedded loading
-    /// registers them, so a stdlib name means the same module in every scope,
-    /// whether or not it has loaded. User registration and removal under one
-    /// are `'domain`.
+    /// Fails when `name` is reserved for the standard library and the running
+    /// unit is not loading the standard library. Standard-library names are
+    /// reserved, like `core`, because only embedded loading registers them, so
+    /// a standard-library name refers to the same module in every root, whether
+    /// or not the module has loaded. User registration or removal under such a
+    /// name fails with `'domain`.
     pub fn refuseReservedModule(self: *Fiber, name: intern.ModuleName) MachineError!void {
         if (self.registrant == .standard_library) return;
         if (module_lookup.embeddedLibrary(name) == null) return;
@@ -2396,14 +2500,17 @@ pub const Fiber = struct {
         );
     }
 
-    /// A named module lookup in a view the lookup holds.
+    /// Returns a lookup of the module `name` in a view that the lookup
+    /// holds.
     pub fn moduleLookup(self: *Fiber, name: intern.ModuleName) module_lookup.HeldModuleLookup {
         const view = self.inherited.registry.view();
         return .{ .view = view, .cursor = view.moduleCursor(name) };
     }
 
-    /// A found file's load, including any `@load` it makes, registers only
-    /// the modules the file declares; any other unit registers any name.
+    /// Fails when a load of a found file tries to register a module that the
+    /// file does not declare. The load of a found file, including any `@load`
+    /// it makes, registers only the modules that the file declares. Any other
+    /// unit may register any name.
     pub fn refuseUnexportedModule(self: *Fiber, name: intern.ModuleName) MachineError!void {
         const source = self.registrant.foundSource() orelse return;
         if (source.exports(name)) return;
@@ -2413,23 +2520,26 @@ pub const Fiber = struct {
             .{ intern.get(intern.moduleId(name)), source.path() },
         );
     }
-    /// Consumes `source` on success and failure.
+    /// Parses and runs `source`. Takes ownership of `source` on success and on
+    /// failure.
     pub fn parseSourceOwned(self: *Fiber, source: []u8) MachineError!void {
         return load.parseSource(.of(self), source);
     }
-    /// `path @load`: the file runs as a stack-isolated unit on an empty stack.
+    /// Implements `path @load`. The file runs as a stack-isolated unit on an
+    /// empty stack.
     pub fn loadFileOwned(self: *Fiber, path: []u8, path_value: Value) MachineError!void {
         return load.loadFile(.of(self), path, path_value, self.active_word);
     }
-    /// Records the offending path or url on the failure being raised, which is
-    /// the shape every host-IO error reports. Keeps `ErrorDataKey` private
-    /// while letting a builtin module attach the one datum it owns.
+    /// Records the path or URL that caused the failure being raised, which is
+    /// the shape that every host I/O error reports. This function keeps
+    /// `ErrorDataKey` private while it lets a builtin module attach the one
+    /// datum that the module owns.
     pub fn addErrorPath(self: *Fiber, path: Value) void {
         self.pendingFailure().addData(.path, path);
     }
-    /// The stable data dictionary every capability-gated filesystem failure
-    /// carries: the public operation, the named root and path (or both ends of
-    /// a transfer), and a closed portable reason symbol.
+    /// Attaches the stable data that every capability-gated filesystem failure
+    /// holds: the public operation, the filesystem root and the path (or both
+    /// ends of a transfer), and a portable reason symbol from a closed set.
     pub fn addErrorFilesystem(self: *Fiber, data: FilesystemErrorData) void {
         const failure = self.pendingFailure();
         failure.addData(.operation, data.operation);
@@ -2447,13 +2557,15 @@ pub const Fiber = struct {
         }
         failure.addData(.reason, data.reason);
     }
-    /// Attach the closed-vocabulary `'reason` symbol a capability refusal
-    /// reports, so programs branch on the symbol rather than the message.
+    /// Attaches the `'reason` symbol, from a closed set, that a capability
+    /// refusal reports, so programs branch on the symbol rather than the
+    /// message.
     pub fn addErrorReason(self: *Fiber, reason: Value) void {
         self.pendingFailure().addData(.reason, reason);
     }
-    /// The one absence-is-absence failure for `getenv`: an unset variable is
-    /// an error carrying the requested name, never an empty string.
+    /// Returns the failure for an unset variable in `getenv`. An unset
+    /// variable raises an error that holds the requested name, and it never
+    /// produces an empty string.
     pub fn unsetEnvironVariable(
         self: *Fiber,
         name: []const u8,
@@ -2469,18 +2581,19 @@ pub const Fiber = struct {
             self.inherited.runtime().environ.entries;
         return .{ .entries = entries, .name = name };
     }
-    /// A resolution miss, reported as the reference the program actually
-    /// wrote, including a dotted one whose module never loaded, with the
-    /// lookup chain that was searched.
+    /// Returns the failure for a resolution miss. The failure reports the
+    /// reference that the program actually wrote, including a dotted reference
+    /// whose module never loaded, together with the lookup chain that was
+    /// searched.
     pub fn undefinedWordIn(self: *Fiber, word: u32, chain: LookupChain) MachineError {
         const failure = self.failFmt(.undefined_word, "undefined word `{s}`", .{intern.get(word)});
         self.pendingFailure().addData(.name, .{ .symbol = .{ .name = word } });
         self.addLookupChain(chain) catch return error.OutOfMemory;
         return failure;
     }
-    /// The same failure as `undefinedWordIn`, for a name that is not the word
-    /// currently being traced: the active word becomes the requested name so
-    /// the diagnostic reports what was asked for.
+    /// Returns the same failure as `undefinedWordIn`, for a name that is not
+    /// the word currently being traced. The active word becomes the requested
+    /// name, so the diagnostic reports the name that was requested.
     pub fn undefinedNameIn(self: *Fiber, name: u32, chain: LookupChain) MachineError {
         self.active_word = .plain(name);
         return self.undefinedWordIn(name, chain);
@@ -2493,8 +2606,8 @@ pub const Fiber = struct {
         return self.stack.items.len - self.floor.base;
     }
     pub inline fn require(self: *Fiber, count: usize) MachineError!void {
-        // One compare on the hot path: `guard` is the stack base unless the
-        // innermost soft floor has returned originals above it.
+        // The hot path makes one comparison. `guard` is the stack base unless
+        // the innermost soft floor has returned originals above it.
         if (count > self.stack.items.len - self.floor.guard) return self.requireAcross(count);
     }
     noinline fn requireAcross(self: *Fiber, count: usize) MachineError!void {
@@ -2505,13 +2618,13 @@ pub const Fiber = struct {
         @branchHint(.cold);
         return self.failUnderflowOf(self.activeWordName(), count);
     }
-    /// A locals binder that cannot take its values. The reader lowered it into
-    /// the reserved `_ll`, which refers to nothing a program wrote. Opening a
-    /// word's body, the binder is that word's arity check, so the word fails
-    /// as a primitive would: it is the failing word, and its body activation,
-    /// which never got past entry, is not repeated in the trace. Opening any
-    /// other quotation, there is no word to blame, and the binding itself is
-    /// what fails.
+    /// Returns the failure of a locals binder that cannot take its values.
+    /// The reader lowered the binder into the reserved `_ll`, which refers to
+    /// nothing that a program wrote. When the binder opens a word's body, it
+    /// is that word's arity check, so the word fails as a primitive would: the
+    /// word is the failing word, and its body activation, which never got past
+    /// entry, is not repeated in the trace. When the binder opens any other
+    /// quotation, there is no word to report, and the binding itself fails.
     noinline fn failBinding(self: *Fiber, count: usize) MachineError {
         @branchHint(.cold);
         const current = &self.current.?;
@@ -2522,8 +2635,9 @@ pub const Fiber = struct {
         current.activation.release(self.releases);
         current.activation = .none;
         const failure = self.failUnderflowOf(self.activeWordName(), count);
-        // A helper's arity check fails at its caller; the call site went with
-        // the released activation, so the report omits a position instead.
+        // A helper's arity check fails at its caller. The call site was
+        // released together with the activation, so the report omits a
+        // position instead.
         self.pendingFailure().word_attribution = attribution;
         return failure;
     }
@@ -2542,7 +2656,8 @@ pub const Fiber = struct {
         self.pendingFailure().addData(.available, .{ .int = @intCast(self.available()) });
         return failure;
     }
-    /// Fails as an operand check short by `count` values would.
+    /// Fails the way an operand check that is short by `count` values
+    /// fails.
     pub fn failShort(self: *Fiber, count: usize) MachineError {
         return self.failUnderflow(count);
     }
@@ -2550,14 +2665,15 @@ pub const Fiber = struct {
         try self.require(1);
         return .init(self.releases, self.takeStackOwned().?);
     }
-    /// The top operand as the element a list built at run time stores: see
-    /// `value.datum`. Every word that moves a stack value into a list cell
-    /// pops it this way.
+    /// Pops the top operand in the form that a list built at run time stores
+    /// (see `value.datum`). Every word that moves a stack value into a list
+    /// element pops it this way.
     pub fn popDatum(self: *Fiber) MachineError!heap.OwnedValue {
         try self.require(1);
         return .init(self.releases, value.datum(self.takeStackOwned().?));
     }
-    /// The top two operands, the lower first, after one underflow check.
+    /// Pops the top two operands, after one underflow check, and returns the
+    /// lower one first.
     pub fn popPair(self: *Fiber) MachineError!struct { heap.OwnedValue, heap.OwnedValue } {
         try self.require(2);
         const right = self.takeStackOwned().?;
@@ -2602,13 +2718,13 @@ pub const Fiber = struct {
             }
         }.accepts);
     }
-    /// A symbol operand with its link, as written: what an explicit lookup
-    /// resolves in its own root.
+    /// Pops a symbol operand with its link as written, which an explicit
+    /// lookup resolves in the symbol's own root.
     pub fn popWord(self: *Fiber) MachineError!value.Symbol {
         var item = try self.popValue();
         defer item.deinit();
         return switch (item.borrow()) {
-            .symbol => |word| .{ .name = word.name, .slot = env.unquoted(word.slot) },
+            .symbol => |word| .{ .name = word.name, .link = env.unquoted(word.link) },
             else => self.typeError("a symbol name"),
         };
     }
@@ -2648,17 +2764,18 @@ pub const Fiber = struct {
         std.debug.assert(index < input_count and self.available() >= input_count);
         return self.stack.items[self.stack.items.len - input_count + index];
     }
-    /// Observes one value in the currently visible operand window, bottom
-    /// first. Checkpoint cursors retain the returned borrow before yielding;
-    /// no raw stack storage escapes this boundary.
+    /// Returns one value in the currently visible operand window, counting
+    /// from the bottom. Checkpoint cursors retain the returned borrowed value
+    /// before they yield. No raw stack storage escapes this function.
     pub fn visibleOperandBorrowed(self: *const Fiber, index: usize) Value {
         std.debug.assert(index < self.available());
         return self.stack.items[self.floor.base + index];
     }
-    /// Consumes `item`. The stack owns it on success; the release domain owns
-    /// its constant-time retirement if stack growth fails.
+    /// Pushes `item` and takes ownership of it. On success the stack owns
+    /// it. If the stack cannot grow, the release domain owns the item and
+    /// retires it in constant time.
     pub inline fn pushOwned(self: *Fiber, item: Value) error{OutOfMemory}!void {
-        // A push is a capacity test and a store; only growth is a call.
+        // A push is a capacity test and a store. Only growth makes a call.
         const stack = &self.stack;
         if (stack.items.len == stack.capacity) return self.pushOwnedGrowing(item);
         stack.appendAssumeCapacity(item);
@@ -2669,8 +2786,8 @@ pub const Fiber = struct {
             return error.OutOfMemory;
         };
     }
-    /// Consumes `item` into a slot this primitive freed by popping, which
-    /// cannot grow the stack.
+    /// Pushes `item` into a stack position that this primitive freed by
+    /// popping, so the push cannot grow the stack. Takes ownership of `item`.
     pub fn pushIntoFreed(self: *Fiber, item: Value) void {
         self.stack.appendAssumeCapacity(item);
     }
@@ -2678,8 +2795,9 @@ pub const Fiber = struct {
         heap.retainValue(item);
         return self.pushOwned(item);
     }
-    /// Places the pending failure at `code[index]`, the position the failing
-    /// path ran in place of, unless an inner position already holds it.
+    /// Places the pending failure at `code[index]`, the position that the
+    /// failing path ran in place of, unless an inner position already holds
+    /// it.
     pub fn setFailureSite(self: *Fiber, code: *Header, index: u32) void {
         if (self.pendingFailureOptional()) |pending| if (pending.site == null) {
             pending.site = .{ .token = .{ .code = code, .index = index } };
@@ -2689,22 +2807,21 @@ pub const Fiber = struct {
         if (self.workDriver()) |driver| driver.site = .{ .code = code, .index = index };
     }
 
-    /// The single parking choke point. A parked fiber would hold its slot's
-    /// turn across an unbounded wait, so a state application refuses to park
-    /// here — before any wait — rather than in each parking word, which is
-    /// what makes the prohibition total as new parking words are added.
+    /// Installs a park request. Every parking word goes through this
+    /// function.
     pub fn park(self: *Fiber, request: ParkRequest) MachineError!void {
         self.installParkRequest(request);
     }
 
-    /// Whether the words after a phrase head continue a recognized phrase,
-    /// which then ran in its place.
+    /// Whether the words after a phrase head continue a recognized phrase. When
+    /// they do, the phrase has already run in their place.
     pub fn continuesPhrase(self: *Fiber, first_entry: u16) MachineError!bool {
         return idioms.applyHeaded(self, first_entry);
     }
-    /// The forms after the dispatching word in its own code, when it was
-    /// dispatched from a source position and `count` of them follow. A word
-    /// reached any other way (an invocation, a replay) has no phrase after it.
+    /// Returns the forms after the dispatching word in its own code, when the
+    /// word was dispatched from a source position and `count` forms follow it.
+    /// A word reached any other way, such as an invocation or a replay, has no
+    /// phrase after it.
     pub fn followingForms(self: *const Fiber, count: u32) ?FollowingForms {
         const current = if (self.current) |*running| running else return null;
         const next = switch (current.position) {
@@ -2728,8 +2845,9 @@ pub const Fiber = struct {
         const current = &self.current.?;
         current.position = .{ .source = current.position.source + count };
     }
-    /// A phrase that runs to the end of its code finishes that code as a
-    /// tail call would, so the code's own word no longer traces.
+    /// Releases the current activation when a phrase runs to the end of its
+    /// code. Such a phrase finishes the code as a tail call would, so the
+    /// code's own word no longer appears in a trace.
     pub fn commitPhraseTrace(self: *Fiber) void {
         const current = &self.current.?;
         if (current.nextIndex() >= current.code.length()) {
@@ -2738,7 +2856,8 @@ pub const Fiber = struct {
         }
     }
     /// Traces the pending failure through `word`, the definition whose frame
-    /// the failing path elided, unless an inner one already holds it.
+    /// the failing path omitted, unless an inner definition is already
+    /// recorded.
     fn setFailureTraceParent(self: *Fiber, word: intern.TraceWord, attribution: env.Attribution) void {
         if (self.pendingFailureOptional()) |pending| if (pending.trace_parent == null) {
             pending.trace_parent = word;
@@ -2761,9 +2880,10 @@ pub const Fiber = struct {
     pub fn continueWithIdiom(self: *Fiber, request: IdiomRequest, fallback: IdiomFallback) MachineError!void {
         return idioms.tryApply(self, request, fallback);
     }
-    /// The active word as a diagnostic spells it. A module-local word has no
-    /// single interned spelling, so the rendering borrows the fiber's scratch;
-    /// the returned slice is valid until the next call.
+    /// Returns the active word as a diagnostic spells it. A module-local word
+    /// has no single interned spelling, so the spelling is written into the
+    /// fiber's scratch buffer, and the returned slice is valid until the next
+    /// call.
     pub fn activeWordName(self: *Fiber) []const u8 {
         if (self.active_word == no_word) return "evaluation";
         return self.active_word.render(&self.word_scratch);
@@ -2773,8 +2893,10 @@ pub const Fiber = struct {
         if (self.active_word != no_word) self.pendingFailure().word = self.active_word;
         return error.Ecl;
     }
-    /// Diagnostic views are bounded and capability-free. Retain their values
-    /// before the observing driver releases its resource or exchange.
+    /// Fails with the error data of a port observation. Diagnostic views are
+    /// bounded and hold no capability. Their values must be retained before
+    /// the driver that produced the observation releases its resource or
+    /// exchange.
     pub fn failWithErrorData(self: *Fiber, observation: @import("port_error_data.zig").Observation) MachineError {
         const report = switch (observation.report) {
             .out_of_memory => return error.OutOfMemory,
@@ -2838,8 +2960,8 @@ pub const Fiber = struct {
         self.pendingFailure().addData(.index, .{ .int = @intCast(index) });
         return failure;
     }
-    /// Raises a `` `domain `` failure for a dict lookup that missed, carrying
-    /// the key that was not found.
+    /// Raises a `` `domain `` failure for a dict lookup that missed. The
+    /// failure holds the key that was not found.
     pub fn failMissingKey(self: *Fiber, message: []const u8, key: Value) MachineError {
         const failure = self.fail(.domain, message);
         self.pendingFailure().addData(.key, key);
@@ -2899,8 +3021,9 @@ pub const Fiber = struct {
         self.pendingFailure().site = .{ .contract_quotation = site.takeFailureSite(quotation) };
         return failure;
     }
-    /// Kernel safe point. A flat loop calls this between bounded chunks;
-    /// kernels never create threads or make scheduling decisions themselves.
+    /// Checks for cancellation at a safe point. A flat loop calls this between
+    /// bounded chunks. Kernels never create threads or make scheduling
+    /// decisions themselves.
     pub fn pollKernel(self: *Fiber) MachineError!void {
         self.polls += 1;
         if (self.cancelled.load(.acquire)) {
@@ -2908,47 +3031,51 @@ pub const Fiber = struct {
             return self.failCancelled();
         }
     }
-    /// Out of line: the poll is inlined wherever a driver step begins, and
-    /// installing the failure is the path almost no poll takes.
+    /// Installs the cancellation failure. This function is out of line,
+    /// because the check is inlined wherever a driver step begins, and almost
+    /// no check takes this path.
     noinline fn failCancelled(self: *Fiber) MachineError {
         return self.fail(.cancelled, "unit cancelled");
     }
-    /// Charges logical kernel work against the fiber's one budget for the turn.
-    /// Keeping the remainder on Fiber means ragged recursion and consecutive
-    /// short loops cannot evade the 65,536-element cancellation bound by
-    /// resetting a local index. Calls are bounded to one quantum; a block that
-    /// reaches the boundary polls before executing and exhausts the turn.
+    /// Charges logical work against the fiber's single work budget for the
+    /// turn. The remainder is stored on the fiber, so ragged recursion and
+    /// consecutive short loops cannot avoid the 65,536-element cancellation
+    /// bound by resetting a local index. Each call charges at most one quantum.
+    /// A block that reaches the end of the budget checks for cancellation
+    /// before it runs, and it exhausts the turn.
     pub fn advanceKernel(self: *Fiber, amount: usize) MachineError!void {
         _ = try self.chargeKernel(amount);
     }
-    /// What a typed cursor may still charge before the interval ends. A loop
-    /// bounds its next half-open range by this so the range it commits to is
-    /// the range the budget can pay for, rather than discovering the boundary
-    /// mid-chunk.
-    pub fn remainingKernelFuel(self: *const Fiber) usize {
+    /// Returns the amount that a typed cursor may still charge before the turn
+    /// ends. A loop bounds its next half-open range by this amount, so that the
+    /// range it commits to is a range that the budget can pay for, rather than
+    /// reaching the end of the budget in the middle of a chunk.
+    pub fn remainingKernelBudget(self: *const Fiber) usize {
         return self.kernel_budget.remaining;
     }
-    /// The fiber's kernel allowance for work done on its behalf in this turn.
-    /// A cursor draws on it directly and hands the same pointer to any cursor
-    /// it drives, so nested work cannot begin a quantum of its own. The
-    /// machine settles exhaustion after the driver returns.
-    /// The result for a step that may have installed a park request: the fiber
-    /// parks if it did, and otherwise has more of its own work to do.
+    /// Returns the result for a step that may have installed a park request.
+    /// The fiber parks if the step installed one, and otherwise it has more of
+    /// its own work to do.
     pub fn afterStep(self: *const Fiber) WorkProgress {
         return if (self.hasParkRequest()) .{ .yielded = .park } else .stepped;
     }
+    /// Returns the fiber's work budget for work done on its behalf in this
+    /// turn. A cursor charges it directly and passes the same pointer to any
+    /// cursor that it drives, so nested work cannot begin a quantum of its own.
+    /// The machine handles exhaustion after the driver returns.
     pub fn workBudget(self: *Fiber) *poll_api.WorkBudget {
         return &self.kernel_budget;
     }
-    /// A cancellable completion settles its last charge before transferring
-    /// execution. Committed delivery and failure cleanup must not use this.
+    /// Checks for cancellation when a cancellable completion's last charge
+    /// ended the turn, before the completion passes control on. Committed
+    /// delivery and failure cleanup must not call this function.
     pub fn pollCancellableCompletion(self: *Fiber) MachineError!void {
         if (turn_core.completionPolls(self.workBudget().*)) try self.pollKernel();
     }
     /// Charges work that has already been committed, such as an inline kernel
     /// block that cannot stop part way. A charge that reaches the end of the
-    /// turn's allowance polls cancellation and leaves the allowance exhausted:
-    /// it never begins a second quantum within the same turn.
+    /// turn's work budget checks for cancellation and leaves the budget
+    /// exhausted, so it never begins a second quantum within the same turn.
     fn chargeKernel(self: *Fiber, amount: usize) MachineError!bool {
         std.debug.assert(amount <= kernel_poll_quantum);
         if (amount == 0) return false;
@@ -2958,19 +3085,20 @@ pub const Fiber = struct {
         try self.pollKernel();
         return true;
     }
-    /// Consumes a quotation header and applies it inline. Its words resolve
-    /// as they are reached.
+    /// Applies a quotation inline and takes ownership of its header. Its words
+    /// are resolved when execution reaches them.
     pub fn callOwned(self: *Fiber, quotation: *Header) error{OutOfMemory}!void {
         return self.callProgramOwned(quotation, .owned);
     }
 
-    /// Runs `quotation` inline with the caller, resolving one form at a time.
+    /// Runs `quotation` inline with the caller, and resolves one form at a
+    /// time.
     pub fn callProgramOwned(self: *Fiber, quotation: *Header, program: Program) error{OutOfMemory}!void {
         std.debug.assert(program == .owned);
         const site = self.current.?.site;
         const application_tail = self.tailApplicationIndex();
         // An application that selects its quotation for a contract is found
-        // by that quotation's own code, so it runs as written.
+        // through that quotation's own code, so the quotation runs as written.
         const flattened = if (application_tail == .none) flatten.of(self, site, quotation) catch {
             self.releases.releaseHeader(quotation);
             return error.OutOfMemory;
@@ -3004,10 +3132,11 @@ pub const Fiber = struct {
         };
     }
 
-    /// A completion contract follows authored tail control. Generic application
-    /// machinery deliberately does not call this helper:
-    /// their continuation restarts once per element and must not add a pair of
-    /// code-header atomics to that hot path.
+    /// Replaces the source effect check's candidate with `code`, so that the
+    /// completion contract follows the tail control that the source wrote.
+    /// Generic application machinery deliberately does not call this function,
+    /// because its continuation restarts once per element and must not add a
+    /// pair of atomic code-header operations to that hot path.
     fn replaceTailEffectCandidate(self: *Fiber, code: *Header) MaybeIndex(EffectCheckIndex) {
         const current = if (self.current) |*running| running else return .none;
         const check_index = current.effect_tail.get() orelse return .none;
@@ -3019,9 +3148,9 @@ pub const Fiber = struct {
         return current.effect_tail;
     }
 
-    /// Propagates one application's authority through ordinary tail word
-    /// dispatch without changing its selected quotation. Only a dynamic
-    /// `apply` marks code for ownership transfer into the candidate.
+    /// Passes one application's authority through ordinary tail word dispatch
+    /// without changing its selected quotation. Only a dynamic `apply` marks
+    /// code for an ownership transfer into the candidate.
     fn tailApplicationIndex(self: *Fiber) MaybeIndex(ApplicationFrameIndex) {
         const current = if (self.current) |*running| running else return .none;
         if (current.application_tail == .none) return .none;
@@ -3045,10 +3174,10 @@ pub const Fiber = struct {
         return index;
     }
 
-    /// Captures the current tail-selection boundary for trusted control
-    /// machinery that must suspend through bounded native work before it can
-    /// launch the semantically selected quotation. The frame owns the nonce;
-    /// relocation preserves it and frame retirement makes the handle stale.
+    /// Captures the current tail-selection boundary for trusted control code
+    /// that must suspend through bounded native work before it can launch the
+    /// quotation that it selected. The frame owns the nonce. Moving the frame
+    /// preserves the nonce, and retiring the frame makes the handle stale.
     pub fn applicationProvenanceTarget(
         self: *Fiber,
     ) error{OutOfMemory}!?*const ApplicationProvenanceTarget {
@@ -3056,20 +3185,20 @@ pub const Fiber = struct {
         const frame = &self.frames.items[@backingInt(index)];
         std.debug.assert(frame.* == .application);
         if (frame.application.provenance_nonce == null)
-            frame.application.provenance_nonce = try mintApplicationProvenanceNonce();
+            frame.application.provenance_nonce = try nextApplicationNonce();
         return encodeApplicationProvenanceTarget(index, frame.application.provenance_nonce.?);
     }
 
-    /// Consumes an exhausted Eval. A dynamically applied quotation moves its
-    /// already-owned header into the application frame; every other Eval uses
-    /// the ordinary release. This delays one existing release but creates no
-    /// additional retain/release pair.
+    /// Retires an exhausted Eval and takes ownership of it. A dynamically
+    /// applied quotation moves the header that it already owns into the
+    /// application frame, and every other Eval is released as usual. This delays
+    /// one existing release, but it adds no retain and release pair.
     fn retireCompletedEval(self: *Fiber, current: *const Eval) void {
         current.activation.release(self.releases);
         self.retireCompletedCode(current);
     }
-    /// `retireCompletedEval` for an evaluation whose activation has already
-    /// been handed on, so only its code remains to retire.
+    /// Performs `retireCompletedEval` for an evaluation whose activation has
+    /// already been passed on, so only its code remains to retire.
     inline fn retireCompletedCode(self: *Fiber, current: *const Eval) void {
         if (current.application_selection.get()) |application_index| {
             const frame = &self.frames.items[@backingInt(application_index)];
@@ -3080,39 +3209,44 @@ pub const Fiber = struct {
         }
     }
 
-    /// Reader-lowered locals end in a `_dl` operation. That cleanup must run
-    /// after the authored final form, but it does not make a final control
-    /// transfer semantically non-tail. The exact reserved epilogue is the only
-    /// continuation shape granted this exception.
+    /// Whether the evaluation is at a tail position of its source. Locals that
+    /// the reader lowered end in a `_dl` operation. That cleanup must run after
+    /// the final form that the source wrote, but it does not make a final
+    /// control transfer non-tail. This exact reserved epilogue is the only
+    /// continuation shape that receives this exception.
     fn isSourceTailPosition(self: *const Fiber, current: *const Eval) bool {
         const length = current.code.length();
         if (current.nextIndex() == length) return true;
         if (length - current.nextIndex() == 1) {
             const drop = list.atUnchecked(.{ .list = current.code }, current.nextIndex());
-            // A quoted copy of the operation pushes itself rather than dropping.
-            if (drop != .symbol or env.isQuoted(drop.symbol.slot) or drop.symbol.name != self.environment.localsWords().drop) return false;
-            const count = env.localOperand(drop.symbol.slot) orelse return false;
+            // A quoted copy of the operation pushes itself rather than dropping
+            // locals.
+            if (drop != .symbol or env.isQuoted(drop.symbol.link) or drop.symbol.name != self.environment.localsWords().drop) return false;
+            const count = env.localOperand(drop.symbol.link) orelse return false;
             return count <= self.locals.items.len;
         }
         return false;
     }
-    /// Starts one quotation application. `application.context` is consumed
-    /// on every path. Its callback either returns null (finished) or
-    /// transfers that same ownership into the next application.
+    /// Starts one quotation application. This function takes ownership of
+    /// `application.context` on every path. The application's callback either
+    /// returns null, when it has finished, or moves that same ownership into
+    /// the next application.
     pub fn beginApplication(self: *Fiber, application: Application, launch: Launch) MachineError!void {
         return self.launchApplication(.fresh, application, launch, .none);
     }
-    /// Hands back an isolated application scope. One that never bound and is
-    /// unshared is parked for the next application over the same parent rather
-    /// than retired; anything else takes the ordinary path.
+    /// Launches an application by pushing its frame and starting its first
+    /// quotation. Takes ownership of `application` and `inherited` on every
+    /// path.
     fn launchApplication(
         self: *Fiber,
         /// A fresh application suspends the running evaluation and takes the
-        /// activation it hands on; a relaunch brings its frame's activation.
+        /// activation that it passes on. A relaunch brings its frame's
+        /// activation.
         comptime kind: enum { fresh, relaunch },
         application: Application,
         launch: Launch,
-        /// A relaunch's activation, moved into the frame on every path.
+        /// A relaunch's activation, which is moved into the frame on every
+        /// path.
         inherited: Activation,
     ) MachineError!void {
         self.require(application.seeded) catch |err| {
@@ -3131,7 +3265,7 @@ pub const Fiber = struct {
         };
         const select_initial = application.provenance != .boundary;
         // An application that selects its quotation for a contract is found
-        // by that quotation's own code, so it runs as written.
+        // through that quotation's own code, so the quotation runs as written.
         const flattened = if (select_initial) null else flatten.of(self, application.driver.site, application.quotation) catch {
             inherited.release(self.releases);
             application.discard(self.releases, self.allocator);
@@ -3145,17 +3279,18 @@ pub const Fiber = struct {
             } else Activation.none,
         };
         // From here the frame owns the activation, so a failed append
-        // releases it with the rest of the frame.
+        // releases the activation with the rest of the frame.
         const lent = activation.borrowed();
         const application_index: ApplicationFrameIndex = @fromBackingInt(@intCast(@as(u32, @intCast(self.frames.items.len))));
-        // Built in place, as `pushCurrent` builds an evaluation's: a frame
-        // assembled apart is copied whole into the array.
-        const frame_slot = self.frames.addOne(self.allocator) catch {
+        // The frame is built in place, as `pushCurrent` builds an evaluation,
+        // because a frame assembled separately would be copied whole into the
+        // array.
+        const new_frame = self.frames.addOne(self.allocator) catch {
             activation.release(self.releases);
             application.discard(self.releases, self.allocator);
             return error.OutOfMemory;
         };
-        frame_slot.* = .{ .application = .{
+        new_frame.* = .{ .application = .{
             .driver = application.driver,
             .mode = switch (launch) {
                 .in_place => .{ .in_place = base },
@@ -3177,10 +3312,10 @@ pub const Fiber = struct {
             std.debug.assert(frame.* == .application);
             frame.application.selection.selectBorrowed(application.quotation);
         }
-        // The combinator state the frame holds keeps the quotation for the
-        // whole invocation, so each application borrows it.
-        // A flattened list is held by the evaluation that runs it, since the
-        // table that made it may let it go first.
+        // The combinator state that the frame holds keeps the quotation for
+        // the whole invocation, so each application borrows it. A flattened
+        // list is held by the evaluation that runs it, because the cache that
+        // made it may release it first.
         if (flattened) |record| {
             heap.incRef(record.code);
             record.enter(self.frames.items.len + 1);
@@ -3197,28 +3332,28 @@ pub const Fiber = struct {
         };
     }
     /// Opens a construction boundary for `@defm`. The name has already been
-    /// validated; the body evaluates against a fresh image, and completion
-    /// publishes that image under the name. The image retains `doc`; the
+    /// validated. The body is evaluated against a new image, and completion
+    /// publishes that image under the name. The image retains `doc`, and the
     /// caller keeps its own reference.
     pub fn moduleOwned(
         self: *Fiber,
         name: intern.ModuleName,
         body_header: *Header,
         doc: ?*env.DocumentationString,
-        provenance: modules.RegistrationProvenance,
+        registrant: modules.Registrant,
     ) MachineError!void {
-        return module_construction.begin(.of(self), name, body_header, doc, provenance);
+        return module_construction.begin(.of(self), name, body_header, doc, registrant);
     }
-    /// Opens one construction boundary. Consuming: the body is owned by the
-    /// boundary on success and released here on every failure, and the image is
-    /// consumed only once the boundary owns it.
+    /// Opens one construction boundary and takes ownership of the body. On
+    /// success the boundary owns the body, and on every failure this function
+    /// releases it. The image is consumed only once the boundary owns it.
     fn openImageBoundary(
         self: *Fiber,
         candidate: *modules.OwnedImage,
         word: intern.TraceWord,
         body_header: *Header,
     ) MachineError!void {
-        const site: ExecutionSite = candidate.root().scope;
+        const site: ExecutionSite = candidate.root().id;
         const dropped = self.suspendCurrent() catch {
             self.releases.releaseHeader(body_header);
             return error.OutOfMemory;
@@ -3245,8 +3380,9 @@ pub const Fiber = struct {
             .activation = .none,
         };
     }
-    /// The context an explicit lookup resolves under: the current view, which
-    /// the context owns, and how this fiber finds modules.
+    /// Returns the context that an explicit lookup resolves under: the current
+    /// view, which the context owns, and the environment that this fiber uses
+    /// to find modules.
     fn resolutionContext(self: *Fiber) binder.Context {
         return .{
             .environment = self.environment,
@@ -3254,26 +3390,31 @@ pub const Fiber = struct {
         };
     }
 
-    /// The cell of `word`: the one its link identifies, or, for a word the
-    /// implementation built for itself, the cell of its spelling written in
-    /// core, which is the place such a word resolves in. So
-    /// every word that runs has a cell, and one rule answers for it.
+    /// Returns the cell of `word`. That is the cell that the word's link
+    /// identifies, or, for a word that the implementation built for itself,
+    /// the cell of the word's name written in core, which is the place such a
+    /// word resolves in. As a result, every word that runs has a cell, and one
+    /// rule resolves every word.
     pub fn cellOf(self: *Fiber, word: value.Symbol) error{OutOfMemory}!env.CellId {
-        return switch (env.wordTarget(word.slot)) {
+        return switch (env.wordTarget(word.link)) {
             .cell => |id| id,
-            // A lowered locals operation handed over as a value is a name
-            // like any other.
-            .unlinked, .local => @fromBackingInt(try self.environment.linker(self.environment.coreScopeId()).link(word.name)),
+            // A lowered locals operation that is passed as a value is a
+            // name like any other.
+            .unlinked, .local => @fromBackingInt(try self.environment.linker(self.environment.coreRootId()).link(word.name)),
         };
     }
 
-    /// What `word` denotes now, for a reader that looks before the word
-    /// runs: what its cell answers, or, when the cell is empty, what one
-    /// resolution against the current view finds, which the registry is
-    /// asked to keep in the cell. The turn is what keeps the definition: it
-    /// is a reader of the directory that owns it.
+    /// Returns the definition that `word` refers to now, for a reader that
+    /// examines the word before it runs. The result is the definition that
+    /// the word's cell holds, or, when the cell is empty, the definition that
+    /// one resolution against the current view finds, which the registry is
+    /// asked to store in the cell. The turn keeps the definition alive,
+    /// because the turn is a reader of the directory that owns it. Unlike
+    /// dispatch, this function never loads a module: a word whose module is
+    /// not registered returns null, and the reader treats it as a word it
+    /// knows nothing about.
     pub inline fn denoted(self: *Fiber, word: value.Symbol) error{OutOfMemory}!?*env.Definition {
-        if (env.isCell(word.slot)) if (self.cells.of(word.slot).definition.load(.seq_cst)) |definition| return definition;
+        if (env.isCell(word.link)) if (self.cells.of(word.link).definition.load(.seq_cst)) |definition| return definition;
         return self.resolveDenoted(word);
     }
 
@@ -3286,9 +3427,10 @@ pub const Fiber = struct {
         };
     }
 
-    /// The trace word of `word` when it denotes, now, a builtin of core or
-    /// of the standard library, and `primitive` when one is given: what
-    /// idiom recognition trusts. Null for anything else.
+    /// Returns the trace word of `word` when the word currently refers to a
+    /// builtin of core or of the standard library, and to `primitive` when
+    /// one is given. Idiom recognition trusts only such words. Returns null
+    /// for anything else.
     pub fn trustedBuiltin(self: *Fiber, word: value.Symbol, primitive: ?env.PrimitiveImpl) error{OutOfMemory}!?intern.TraceWord {
         if (binder.executableWord(.{ .symbol = word }) == null) return null;
         const definition = try self.denoted(word) orelse return null;
@@ -3298,41 +3440,43 @@ pub const Fiber = struct {
         return definitionTraceWord(definition, word.name);
     }
 
-    /// What a stack summary reads of one word. A summary reads its words
-    /// before the quotation runs, which may be while no evaluation is
-    /// current, and wherever it runs.
+    /// Returns what a stack summary reads of one word. A summary reads its
+    /// words before the quotation runs, which may be while no evaluation is
+    /// current, and regardless of where the quotation runs.
     pub fn summaryTarget(self: *Fiber, word: value.Symbol) error{OutOfMemory}!SummaryTarget {
         if (binder.executableWord(.{ .symbol = word }) == null) return .none;
         const definition = try self.denoted(word) orelse return .none;
-        // Asked after the cell is read: a summary made of words read on both
-        // sides of a store would be kept under a counter value that outlasts
-        // the store. A walk that began earlier fails its own closing check.
+        // This is checked after the cell is read, because a summary made of
+        // words read on both sides of a store would be cached under a counter
+        // value that outlasts the store. A walk that began earlier fails its
+        // own closing check.
         if (self.inherited.registry.publishing()) return .none;
-        // A checked call's failure reports the depth it found: only the call
-        // itself can say that.
-        const home = modules.definitionModule(definition);
-        if (crossesChecked(self.environment, home, word)) return .none;
+        // A checked call's failure reports the depth that it found, and only
+        // the call itself can report that.
+        const root = modules.definitionModule(definition);
+        if (crossesChecked(self.environment, root, word)) return .none;
         return switch (definition.code()) {
             .native => .none,
             .builtin => |primitive| .{ .builtin = .{ .primitive = primitive, .effect = definition.effect } },
             .source => |executable| .{ .source = .{
                 .definition = definition,
                 .code = executable.code(),
-                .home = home,
+                .root = root,
                 .trace_word = definitionTraceWord(definition, word.name),
                 .attribution = definition.attribution,
             } },
         };
     }
 
-    /// The publication a summary's resolutions were all read under, when it
-    /// is still the current one at the end of the walk.
+    /// Returns the current publication counter. A summary is valid when all
+    /// of its resolutions were read under this value and it is still current
+    /// at the end of the walk.
     pub fn currentPublication(self: *const Fiber) u64 {
         return self.inherited.registry.currentPublication();
     }
 
-    /// The plan of the finite iteration applying the running code, when that
-    /// code is the combinator's own quotation.
+    /// Returns the plan of the finite iteration that applies the running
+    /// code, when that code is the combinator's own quotation.
     fn applicationPlan(self: *Fiber) ?*ResolutionPlan {
         const current = &self.current.?;
         const index = current.application_tail.get() orelse return null;
@@ -3343,16 +3487,17 @@ pub const Fiber = struct {
         return if (plan.code == current.code) plan else null;
     }
 
-    /// The running finite iteration's entry for the position executing now,
-    /// made on first use, or null when no plan applies.
+    /// Returns the running finite iteration's entry for the position that is
+    /// executing now, created on first use, or null when no plan applies.
     pub fn planEntry(self: *Fiber) error{OutOfMemory}!?*PlanEntry {
         const plan = self.applicationPlan() orelse return null;
         return try plan.entry(self.allocator, self.active_index);
     }
 
-    /// Runs a lowered locals operation: bind the top `operand` values, read
-    /// local `operand`, or drop `operand` locals. The lowerer computed the
-    /// operand, so the checks only guard a word built or moved by hand.
+    /// Runs a lowered locals operation, which either binds the top `operand`
+    /// values, reads local `operand`, or drops `operand` locals. The reader
+    /// computed the operand, so the checks only protect against a word that
+    /// was built or moved by hand.
     fn localOperation(self: *Fiber, name: u32, operand: u32) MachineError!void {
         const locals = self.environment.localsWords();
         self.active_word = .plain(name);
@@ -3374,18 +3519,24 @@ pub const Fiber = struct {
         return self.fail(.domain, "a locals operand on a word that is not a locals operation");
     }
 
-    /// How many evaluations the fiber has, running and suspended: the
-    /// height a flattened list's record is entered and retired by.
+    /// Returns the number of evaluations that the fiber has, running and
+    /// suspended. A flattened list's record uses this height to record entry
+    /// and to decide retirement.
     pub fn height(self: *const Fiber) usize {
         return self.frames.items.len + @intFromBool(self.current != null);
     }
 
-    /// The guard at the start of a flattened phrase. It holds when the phrase
-    /// may run as flattened: the list was flattened in the current
-    /// publication, the values the expansion takes for itself are in reach,
-    /// and a tail application is not owed the evaluation's tail authority.
+    /// Runs the guard at the start of a flattened phrase. The guard holds when
+    /// the phrase may run as flattened, which requires three conditions:
+    ///
+    /// 1. The list was flattened in the current publication.
+    /// 2. The values that the expansion takes from the stack are above the
+    ///    floor.
+    /// 3. The phrase is not a tail application that must receive the
+    ///    evaluation's tail authority.
+    ///
     /// Otherwise the phrase runs as it was written: its operands are pushed,
-    /// its expansion is passed over, and its word is dispatched from here.
+    /// its expansion is skipped, and its word is dispatched from here.
     fn guardFlattened(self: *Fiber, row: u32) MachineError!void {
         const current = &self.current.?;
         const record = self.flattened.record(current.code) orelse
@@ -3398,23 +3549,24 @@ pub const Fiber = struct {
             .source => |index| index,
             .invocation, .replay, .redispatch => return self.fail(.domain, "a flattened list was resumed at a guard"),
         };
-        // An operand is a literal, or a read of a local that holds one.
+        // An operand is a literal, or a read of a local that holds a literal.
         for (record.operands[guard.operands_start..][0..guard.operands_len]) |operand| {
-            const read = if (operand == .symbol) env.localOperand(operand.symbol.slot) else null;
+            const read = if (operand == .symbol) env.localOperand(operand.symbol.link) else null;
             if (read) |index| try self.localOperation(operand.symbol.name, index) else try self.pushBorrowed(operand);
         }
         self.current.?.position = .{ .source = after + guard.skip };
         return self.executeWord(guard.word);
     }
 
-    /// The `nth` word an evaluation is traced under, innermost first, or
-    /// null past the last. An evaluation as written has one, its activation.
-    /// A flattened list stands for the evaluations of every list written in
-    /// it: of each word inlined around the form it is at, then its own. A
-    /// word is in the trace when an evaluation of one of its lists would
-    /// still exist: at a failing form the innermost always does, and
-    /// otherwise only one with forms left would, the rest having handed
-    /// their activation on.
+    /// Returns the `nth` word that an evaluation is traced under, innermost
+    /// first, or null past the last. An evaluation of a list as written has
+    /// one such word, its activation. An evaluation of a flattened list stands
+    /// for the evaluations of every list written in it: first each word
+    /// inlined around the current form, and then its own word. A word is in
+    /// the trace when an evaluation of one of its lists would still exist. At
+    /// a failing form the innermost one always exists. Otherwise only one with
+    /// forms left would exist, because the others would have passed their
+    /// activation on.
     fn tracedUnder(self: *const Fiber, evaluation: *const Eval, form: u32, suspended: bool, nth: usize) ?TraceEntry {
         const record = (if (evaluation.flattened) self.flattened.recordOf(evaluation.code) else null) orelse
             return if (nth == 0) Unwinding.traceEntry(evaluation.activation) else null;
@@ -3439,10 +3591,11 @@ pub const Fiber = struct {
         return if (visible and seen == nth) Unwinding.traceEntry(evaluation.activation) else null;
     }
 
-    /// The check after each quotation of a flattened cleave or spread, whose
-    /// expansion rests on the quotations' summaries. A publication since the
-    /// list was flattened may have changed what the quotation just run did,
-    /// so the phrase fails as one running by its summaries does.
+    /// Runs the check after each quotation of a flattened cleave or spread,
+    /// whose expansion depends on the quotations' summaries. A publication
+    /// since the list was flattened may have changed what the quotation that
+    /// just ran did, so the phrase fails as a cleave running by its summaries
+    /// fails.
     fn recheckFlattened(self: *Fiber) MachineError!void {
         const record = self.flattened.record(self.current.?.code) orelse
             return self.fail(.domain, "a flattened phrase's check outside a flattened list");
@@ -3453,8 +3606,9 @@ pub const Fiber = struct {
         return stack_summary.failDefinitionsChanged(self);
     }
 
-    /// Where a form the machine is running was written. A flattened list's
-    /// forms came from the list it was made from and the quotations in it.
+    /// Returns where a form that the machine is running was written. A
+    /// flattened list's forms came from the list that it was made from and the
+    /// quotations in that list.
     fn written(self: *const Fiber, code: *Header, index: u32) ErrorSite {
         const record = self.flattened.recordOf(code) orelse return .{ .code = code, .index = index };
         if (index >= record.origins.len) return .{ .code = code, .index = index };
@@ -3462,30 +3616,33 @@ pub const Fiber = struct {
         return .{ .code = origin.code, .index = origin.index };
     }
 
-    /// Runs an occurrence: by what its cell answers, or, when the cell is
-    /// empty, by a lookup against the current publication view, in bounded
-    /// steps, that may load a module. `dispatch` pushes a quoted occurrence
-    /// instead, and `execute` strips the quote before calling here.
+    /// Runs a word occurrence. The occurrence runs the definition that its
+    /// cell holds, or, when the cell is empty, the result of a lookup against
+    /// the current view, done in bounded steps, that may load a module.
+    /// `dispatch` pushes a quoted occurrence instead of calling this function,
+    /// and `execute` removes the quote flag before it calls this function.
     pub fn executeWord(self: *Fiber, word: value.Symbol) MachineError!void {
-        std.debug.assert(!env.isQuoted(word.slot));
-        if (env.localOperand(word.slot)) |operand| return self.localOperation(word.name, operand);
+        std.debug.assert(!env.isQuoted(word.link));
+        if (env.localOperand(word.link)) |operand| return self.localOperation(word.name, operand);
         self.active_word = .plain(word.name);
-        if (env.isCell(word.slot)) if (self.cells.of(word.slot).definition.load(.seq_cst)) |definition|
+        if (env.isCell(word.link)) if (self.cells.of(word.link).definition.load(.seq_cst)) |definition|
             return invokeDefinition(self, definition, word);
         return self.executeUnfilled(word);
     }
 
-    /// Runs a word whose cell is empty, or that has no link: by its cell if
-    /// that is filled by now, and otherwise by a lookup.
+    /// Runs a word whose cell is empty, or that has no link. The word runs the
+    /// definition in its cell if the cell has been filled by now, and otherwise
+    /// the result of a lookup.
     noinline fn executeUnfilled(self: *Fiber, word: value.Symbol) MachineError!void {
-        const linked: value.Symbol = .{ .name = word.name, .slot = @backingInt(try self.cellOf(word)) };
-        if (self.cells.of(linked.slot).definition.load(.seq_cst)) |definition|
+        const linked: value.Symbol = .{ .name = word.name, .link = @backingInt(try self.cellOf(word)) };
+        if (self.cells.of(linked.link).definition.load(.seq_cst)) |definition|
             return invokeDefinition(self, definition, linked);
         const site: ?ErrorSite = if (self.current) |current| .{ .code = current.code, .index = self.active_index } else null;
         try self.startDriver(LookupDispatchDriver{ .word = linked, .site = site, .lookup = .init(try .init(self, linked)) });
     }
 
-    /// The failure for a word whose imports never reach a definition.
+    /// Returns the failure for a word whose aliases never reach a
+    /// definition.
     pub fn failAliasCycle(self: *Fiber, word: value.Symbol) MachineError {
         self.active_word = .plain(word.name);
         return self.failFmt(.domain, "the aliases from `{s}` never reach a definition", .{intern.get(word.name)});
@@ -3497,8 +3654,9 @@ pub const Fiber = struct {
         self.pendingFailure().raised = raised;
         return error.Ecl;
     }
-    /// Opens one `@attempt` boundary. Consuming: the body is owned by the
-    /// boundary on success and released here on every failure.
+    /// Opens one `@attempt` boundary and takes ownership of the body. On
+    /// success the boundary owns the body, and on every failure this function
+    /// releases it.
     pub fn attemptOwned(self: *Fiber, body: *Header) error{OutOfMemory}!void {
         const invoker = self.current.?;
         const word = self.active_word;
@@ -3511,9 +3669,9 @@ pub const Fiber = struct {
             self.releases.releaseHeader(body);
             return error.OutOfMemory;
         }
-        // The body runs in its invoker's scope with its invoker's right to
-        // define. A failure restores the stack, not the environment: like IO,
-        // a definition the body made survives it.
+        // The body runs in its invoker's root with its invoker's right to
+        // define. A failure restores the stack but not the environment, so a
+        // definition that the body made survives the failure, as I/O does.
         const site = invoker.site;
         try self.openBoundary(
             .attempt,
@@ -3529,10 +3687,11 @@ pub const Fiber = struct {
             .activation = .none,
         };
     }
-    /// Opens one `@load` boundary over a read source. Consuming: the body is
-    /// owned by the boundary on success and released here on every failure.
-    /// The body keeps its invoker's authority to define, so a file loaded at
-    /// the root defines into the session.
+    /// Opens one `@load` boundary around a source that has been read, and
+    /// takes ownership of the body. On success the boundary owns the body, and
+    /// on every failure this function releases it. The body keeps its
+    /// invoker's authority to define, so a file loaded at top level defines
+    /// into the session.
     fn openLoad(
         self: *Fiber,
         body: *Header,
@@ -3549,8 +3708,9 @@ pub const Fiber = struct {
             return error.OutOfMemory;
         }
         const site = invoker.site;
-        // The body keeps the invoker's registrant: a nested load made while a
-        // found file registers is still that file's registration.
+        // The body keeps the invoker's registrant, because a nested load made
+        // while a found file registers is still part of that file's
+        // registration.
         try self.openBoundary(.{ .load = self.registrant }, @intCast(self.stack.items.len), word, body);
         self.current = .{
             .code = body,
@@ -3560,12 +3720,12 @@ pub const Fiber = struct {
             .activation = .none,
         };
     }
-    /// Opens one stack boundary: the frame recording where to return to, and
-    /// the base its operands start from. The three boundary modes — a module
-    /// body, a state application, and `@attempt` — differ in what they record
-    /// and what runs inside them, never in how the boundary is opened. The
-    /// caller keeps the frame-count check, because what it has to release on
-    /// refusal differs; past that point failure releases the body here.
+    /// Opens one stack boundary: the frame that records where to return to,
+    /// and the base that its operands start from. The boundary modes differ in
+    /// what they record and what runs inside them, never in how the boundary
+    /// is opened. The caller performs the frame-count check, because what it
+    /// must release on refusal differs. After that point, this function
+    /// releases the body on failure.
     fn openBoundary(
         self: *Fiber,
         mode: BoundaryMode,
@@ -3637,9 +3797,9 @@ pub const Fiber = struct {
         try self.pushBorrowed(.{ .symbol = requested });
         self.current.?.rewind(self.active_index);
     }
-    /// Closes the construction boundary on top once its body has run, and
-    /// returns the image it held. A body that left values on its stack
-    /// closes it and fails instead.
+    /// Closes the construction boundary on top after its body has run, and
+    /// returns the image that it held. When the body left values on its stack,
+    /// this function closes the boundary and fails instead.
     fn closeModuleBoundary(self: *Fiber) MachineError!modules.OwnedImage {
         const boundary = self.popFrame(.boundary);
         self.boundary_index = boundary.previous_boundary;
@@ -3657,12 +3817,13 @@ pub const Fiber = struct {
         releaseCurrent(self);
         return boundary.mode.module.image;
     }
-    /// Establishes completion before invoking foreign implementation code.
-    /// The saved caller owns the source lifetime for the check's diagnostic
-    /// site; the invocation activation supplies execution context but cannot
-    /// dispatch the caller's next form. Drivers, parks, and nested quotations
-    /// therefore finish before the ordinary frame resumer checks outputs.
-    /// Allocation failure leaves the caller unchanged.
+    /// Pushes the completion frame before calling implementation code that is
+    /// not ECL source. The saved caller keeps the source alive for the check's
+    /// diagnostic site. The invocation activation supplies the execution
+    /// context, but it cannot dispatch the caller's next form. Therefore
+    /// drivers, parks, and nested quotations finish before the ordinary frame
+    /// resumer checks the outputs. An allocation failure leaves the caller
+    /// unchanged.
     fn beginInvocation(self: *Fiber, effect: env.Effect, word: intern.TraceWord) MachineError!void {
         if (self.current.?.position == .redispatch) {
             const index = self.current.?.position.redispatch;
@@ -3682,8 +3843,9 @@ pub const Fiber = struct {
             invocation.effect_tail = .none;
             invocation.application_tail = .none;
         }
-        // Selection follows the invoked tail quotation. Resuming the caller
-        // later must not overwrite that selection with its original body.
+        // The selection follows the invoked tail quotation. Resuming the
+        // caller later must not overwrite that selection with its original
+        // body.
         caller.application_selection = .none;
         self.frames.appendAssumeCapacity(.{ .eval = caller });
         self.frames.appendAssumeCapacity(.{ .effect_check = check });
@@ -3691,8 +3853,9 @@ pub const Fiber = struct {
         self.current = invocation;
     }
     /// Suspends a non-tail continuation. An exhausted anonymous quotation
-    /// inherits its named trace owner so inline control does not erase the
-    /// activation that selected it. The caller owns the returned activation.
+    /// passes on the activation of its named trace owner, so that inline
+    /// control does not erase the activation that selected it. The caller owns
+    /// the returned activation.
     fn suspendCurrent(self: *Fiber) error{OutOfMemory}!Activation {
         const current = &self.current.?;
         if (current.hasInstructions()) {
@@ -3705,15 +3868,16 @@ pub const Fiber = struct {
         self.current = null;
         return inherited;
     }
-    /// What an exhausted evaluation of a flattened list hands on when its
-    /// last form ran inside an inlined word, or null when it hands on its
-    /// own activation as any evaluation does. The word's body would have
-    /// been the evaluation exhausted here, and the activation handed on the
-    /// word's. The evaluation's own would have gone when the word was
-    /// entered from a list with nothing left: released, or, for a helper
-    /// leaving its body, given to the word with the helper's call site.
-    /// The activation returned owns its call site's code, since the list
-    /// that kept it is being retired.
+    /// Returns the activation that an exhausted evaluation of a flattened list
+    /// passes on when its last form ran inside an inlined word, or null when
+    /// it passes on its own activation as any evaluation does. Without
+    /// flattening, the word's body would have been the evaluation that is
+    /// exhausted here, and the activation passed on would be the word's. The
+    /// evaluation's own activation would have ended when the word was entered
+    /// from a list with nothing left: it would have been released, or, for a
+    /// helper leaving its body, given to the word with the helper's call site.
+    /// The returned activation owns its call site's code, because the list
+    /// that kept that code is being retired.
     fn handedPastFlattened(self: *Fiber, current: *Eval) ?Activation {
         if (!current.flattened) return null;
         const record = self.flattened.record(current.code) orelse return null;
@@ -3739,20 +3903,22 @@ pub const Fiber = struct {
             .attribution = inlined.attribution,
         };
     }
-    /// What a suspended evaluation hands on although it has forms left. A
-    /// flattened list keeps running after a form that ended every list it
-    /// was written in: only what the rewrite inserted follows. The
-    /// evaluations of those lists would have been exhausted there and handed
-    /// their activation on, so this one lends it, and keeps it for the
-    /// quotations still to come.
+    /// Returns the activation that a suspended evaluation passes on even
+    /// though it has forms left. A flattened list keeps running after a form
+    /// that ended every list it was written in, and only forms that the
+    /// rewrite inserted follow. Without flattening, the evaluations of those
+    /// lists would have been exhausted there and would have passed their
+    /// activation on. Therefore this evaluation lets the next evaluation
+    /// borrow the activation, and keeps it for the quotations still to come.
     fn lentPastFlattened(self: *Fiber, current: *const Eval) Activation {
         if (!current.flattened) return .none;
         const record = self.flattened.record(current.code) orelse return .none;
         if (self.active_index >= record.origins.len) return .none;
         const origin = record.origins[self.active_index];
         if (origin.continues) return .none;
-        // The innermost word whose lists end here: an inlined one, whose
-        // activation exists only in the record, or the evaluation's own.
+        // The innermost word whose lists end here: either an inlined word,
+        // whose activation exists only in the record, or the evaluation's own
+        // word.
         if (origin.word == flatten.no_word) return current.activation.borrowed();
         const inlined = record.chain[origin.word];
         return .{
@@ -3763,11 +3929,12 @@ pub const Fiber = struct {
             .attribution = inlined.attribution,
         };
     }
-    /// `suspendCurrent` for a word about to run, which records where it was
-    /// called. A caller that stays suspended lends its code; one that has no
-    /// forms left gives its reference to the call site instead of releasing
-    /// it, so a tail call pays no extra reference count. The caller owns both
-    /// parts of the result.
+    /// Performs `suspendCurrent` for a word that is about to run, and records
+    /// where the word was called. When the caller stays suspended, the callee
+    /// borrows the caller's code. When the caller has no forms left, it moves
+    /// its reference to the call site instead of releasing it, so a tail call
+    /// costs no extra reference-count operation. The caller of this function
+    /// owns both parts of the result.
     fn suspendCaller(self: *Fiber) error{OutOfMemory}!Suspension {
         const current = &self.current.?;
         const code = current.code;
@@ -3776,12 +3943,14 @@ pub const Fiber = struct {
             try self.pushCurrent();
             return .{ .inherited = lent, .caller = .{ .code = code, .program = .borrowed } };
         }
-        // Read in place: retiring an exhausted caller releases nothing here,
-        // so copying the evaluation out would be the whole cost of the call.
+        // The evaluation is read in place. Retiring an exhausted caller
+        // releases nothing here, so copying the evaluation out would be the
+        // whole cost of the call.
         const inherited = self.handedPastFlattened(current) orelse current.activation;
         if (current.application_selection != .none) {
-            // The selection takes the evaluation's reference; the call site
-            // needs its own, because a later selection can replace this one.
+            // The selection takes the evaluation's reference. The call site
+            // needs its own reference, because a later selection can replace
+            // this one.
             heap.incRef(code);
             self.retireCompletedCode(current);
             self.current = null;
@@ -3792,18 +3961,19 @@ pub const Fiber = struct {
         return .{ .inherited = inherited, .caller = .{ .code = code, .program = program } };
     }
     fn pushCurrent(self: *Fiber) error{OutOfMemory}!void {
-        // Built in place: an appended frame was a stack temporary copied into
-        // the array.
+        // The frame is built in place, because an appended frame would be a
+        // stack temporary copied into the array.
         const current = &self.current.?;
         const frame = try self.frames.addOne(self.allocator);
         frame.* = .{ .eval = current.* };
         self.noteFrameDepth();
         self.current = null;
     }
-    /// A source-backed module load nests inside the requesting evaluation.
-    /// Preserve even an exhausted caller: after publication the qualified
-    /// request still needs its resolution scope, home, and continuation, and
-    /// only the eventual dispatched word may consume the tail position.
+    /// Suspends the current evaluation for a module load from source, which
+    /// nests inside the requesting evaluation. This function preserves even an
+    /// exhausted caller, because after publication the qualified request still
+    /// needs its resolution root, its home, and its continuation, and only the
+    /// word that is eventually dispatched may consume the tail position.
     fn suspendCurrentForQualifiedLoad(self: *Fiber) error{OutOfMemory}!Activation {
         const current = self.current.?;
         try self.frames.append(self.allocator, .{ .eval = current });
@@ -3813,28 +3983,32 @@ pub const Fiber = struct {
     }
 };
 
-/// Why a slice returned. `exhausted` means the turn's quantum ran out with
-/// work still runnable: the fiber can continue at once. `yielded` means it
-/// stopped for something outside itself (a wait, settlement, unfinished
-/// cleanup, or backpressure), so its executor should let other work run.
+/// Why a turn returned. `exhausted` means that the turn's work budget or the
+/// fiber's fuel ran out while work was still runnable, so the fiber can
+/// continue at once.
+/// `yielded` means that the fiber stopped for something outside itself (a
+/// wait, settlement, unfinished cleanup, or backpressure), so its executor
+/// should let other work run.
 const RunStatus = enum { completed, exhausted, yielded, parked };
 
-/// A `@give` moves at most this many ports. Validation is resumable, but
-/// preparation and commit run inside `spawn` and cannot yield, so the count is
-/// capped rather than unbounded: that is what keeps the phases which must be
-/// atomic inside one scheduler step, what lets the transfer cursor hold its
-/// ports in fixed storage, and what lets the commit put them on the child's
-/// stack in constant work. Realistic calls move one port.
+/// The largest number of ports that one `@give` moves. Validation can
+/// resume, but preparation and commit run inside `spawn` and cannot yield,
+/// so the count has a fixed limit. The limit has three effects. First, it
+/// keeps the phases that must be atomic inside one scheduler step. Second,
+/// it lets the transfer cursor hold its ports in fixed storage. Third, it
+/// lets the commit push the ports onto the child's stack in constant work.
+/// Typical calls move one port.
 pub const max_given_ports: usize = 16;
 
-/// Starts a fiber on code that resolves one form at a time: top-level source,
-/// or a task's body.
+/// Starts a fiber on code that resolves one form at a time: top-level
+/// source, or a task's body.
 pub fn initialize(fiber: *Fiber, code: *Header) void {
     const program: Program = .owned;
     std.debug.assert(fiber.frames.items.len == 0);
     std.debug.assert(fiber.terminal == .evaluating);
     std.debug.assert(fiber.current == null);
-    // Nothing is running, so every flattened list set aside can go.
+    // Nothing is running, so every flattened list on the waiting chain can be
+    // destroyed.
     fiber.flattened.sweep(fiber.allocator, fiber.releases, 0);
     heap.incRef(code);
     fiber.current = .{
@@ -3847,8 +4021,9 @@ pub fn initialize(fiber: *Fiber, code: *Header) void {
 }
 
 /// Installs one borrowed Session source as the root fiber's first scheduled
-/// work. The source bytes need only remain live until `runInitializedRoot`
-/// returns; driver teardown is completed before that blocking call exits.
+/// work. The source bytes need to stay alive only until
+/// `runInitializedRoot` returns, because driver teardown is completed
+/// before that blocking call exits.
 pub fn initializeSource(
     fiber: *Fiber,
     source_name: []const u8,
@@ -3864,12 +4039,13 @@ pub fn initializeSource(
 }
 
 pub fn runSlice(fiber: *Fiber) MachineError!RunStatus {
-    // Each turn begins with one full kernel quantum. The charge that exhausted
-    // the previous one already polled cancellation, and a driver's step polls
-    // before it draws.
+    // Each turn begins with one full work budget. The charge that exhausted
+    // the previous budget already checked for cancellation, and a driver's
+    // step checks before it charges.
     fiber.kernel_budget = turn_core.beginTurn(kernel_poll_quantum);
-    // The turn is a reader of the registry's directories: a definition this
-    // turn reads from one stays valid until the turn ends, replaced or not.
+    // The turn is a reader of the registry's snapshots, so a definition
+    // that this turn reads from one stays valid until the turn ends, whether
+    // or not it is replaced.
     const turn = fiber.inherited.registry.enterTurn();
     defer turn.deinit();
     const status = loop(fiber) catch |err| switch (err) {
@@ -3882,8 +4058,8 @@ pub fn runSlice(fiber: *Fiber) MachineError!RunStatus {
     return status;
 }
 
-/// Makes the next fiber entry observe cancellation before executing a
-/// ready fiber's first form.
+/// Makes the next entry into the fiber check for cancellation before it runs
+/// a ready fiber's first form.
 pub fn armCancellationBeforeDispatch(fiber: *Fiber) void {
     fiber.fuel = 0;
 }
@@ -3904,19 +4080,21 @@ pub fn run(fiber: *Fiber, code: *Header) MachineError!void {
 fn loop(self: *Fiber) MachineError!RunStatus {
     var first_step = true;
     while (true) {
-        // Completion and output delivery may spend the last unit too. Never
-        // enter another driver, continuation, or Eval with an empty allowance.
+        // Completion and output delivery may also spend the last unit. The
+        // loop must never enter another driver, continuation, or Eval with an
+        // empty work budget.
         if (!turn_core.mayDispatch(self.kernel_budget)) return .exhausted;
-        // Admission reserves progress, not a whole instruction quantum of
-        // allocation after pressure rises. Complete at least one transition
-        // before yielding so a granted waiter cannot repeatedly lose its turn.
-        // Cancellation must continue through failure and terminal cleanup.
+        // Admission reserves progress, not a whole quantum of allocation
+        // after memory pressure rises. The fiber completes at least one
+        // transition before it yields, so a waiter that was granted admission
+        // cannot repeatedly lose its turn. Cancellation must continue through
+        // failure and terminal cleanup.
         if (!first_step and !self.cancelled.load(.acquire) and
             self.releases.evaluationBackpressured()) return .yielded;
         first_step = false;
         switch (self.native) {
-            // Nothing native is pending: no cleanup, resumption, park
-            // request, or work driver precedes the next evaluation step.
+            // Nothing native is pending, so no cleanup, resumption, park
+            // request, or work driver comes before the next evaluation step.
             .idle => {},
             else => {
                 if (self.native == .park_resume or self.native == .work_park_resume) {
@@ -3934,8 +4112,9 @@ fn loop(self: *Fiber) MachineError!RunStatus {
                     if (comptime root_execution_metrics_enabled)
                         self.root_execution_metrics.driver_resumes += 1;
                     const progress = driver.advance(self) catch |err| {
-                        // `setFailureSite`'s rule, spelled inline: calling it
-                        // here grew the run loop's frame (fannkuch +0.08%).
+                        // This is `setFailureSite`'s rule, written inline,
+                        // because calling the function here made the run loop's
+                        // stack frame larger.
                         if (err == error.Ecl and self.pendingFailure().site == null) {
                             if (driver.site) |site| self.pendingFailure().site = .{ .token = site };
                         }
@@ -3989,8 +4168,8 @@ fn loop(self: *Fiber) MachineError!RunStatus {
                             destination.pushOwned(reserved.value);
                             continue;
                         },
-                        // The driver destroyed and detached itself before invoking a
-                        // continuation which may have installed its successor.
+                        // The driver destroyed and detached itself before calling a
+                        // continuation, which may have installed its successor.
                         .detached => continue,
                         .failed => {
                             clearWorkDriver(self);
@@ -4013,9 +4192,9 @@ fn loop(self: *Fiber) MachineError!RunStatus {
             };
             if (!resumed) return .completed;
         }
-        // Exhaustion is checked before another continuation, an owned driver,
-        // or an exhausted Eval runs. A body that dispatched nothing spent its
-        // fuel in its continuation.
+        // Fuel exhaustion is checked before another continuation, an owned
+        // driver, or an exhausted Eval runs. A body that dispatched nothing
+        // spent its fuel in its continuation.
         if (self.fuel == 0) {
             self.polls += 1;
             self.fuel = fuel_quantum;
@@ -4028,8 +4207,8 @@ fn loop(self: *Fiber) MachineError!RunStatus {
             return .exhausted;
         }
         // A frame continuation may replace its native-stack tail with an
-        // owned driver. Let that driver run before dispatching the parent
-        // Eval which resumeFrames may also have restored.
+        // owned driver. That driver must run before the loop dispatches the
+        // parent Eval, which `resumeFrames` may also have restored.
         if (self.hasWorkDriver()) continue;
         const current = &self.current.?;
         const index = current.takeInstruction() orelse {
@@ -4047,14 +4226,15 @@ fn loop(self: *Fiber) MachineError!RunStatus {
         self.active_index = index;
         if (comptime root_execution_metrics_enabled)
             self.root_execution_metrics.logical_transitions += 1;
-        // A word whose cell is filled runs what the cell answers; a quoted
-        // or lowered occurrence is a form, as is everything else, and a word
-        // with an empty cell or none resolves when dispatched. The turn
-        // keeps the definition read here alive until what runs holds it.
+        // A word whose cell is filled runs the definition in the cell. A
+        // quoted or lowered occurrence is dispatched as a form, as is every
+        // other value, and a word with an empty cell or no cell is resolved
+        // when it is dispatched. The turn keeps the definition read here
+        // alive until the code that runs it holds its own reference.
         const dispatched = resolved: {
             const form = formAt(current.code, index);
-            if (form == .symbol and env.isCell(form.symbol.slot)) {
-                const cell = self.cells.of(form.symbol.slot);
+            if (form == .symbol and env.isCell(form.symbol.link)) {
+                const cell = self.cells.of(form.symbol.link);
                 if (cell.primitive.load(.seq_cst)) |primitive|
                     break :resolved invokeBuiltin(self, .plain(form.symbol.name), primitive);
                 if (cell.definition.load(.seq_cst)) |definition|
@@ -4077,10 +4257,11 @@ fn clearWorkDriver(fiber: *Fiber) void {
     const driver = fiber.takeWorkDriver() orelse return;
     const inline_storage = fiber.ownsInlineDriver(driver.context);
     driver.deinit(fiber.releases, fiber.allocator);
-    // A driver that finishes by handing back a result is torn down here rather
-    // than retiring itself, so this is the other place the slot comes free.
-    // Without it an inline driver that completed this way would hold the slot
-    // for the rest of the fiber's life and every later driver would allocate.
+    // A driver that finishes by returning a result is torn down here rather
+    // than retiring itself, so this is the other place where the inline
+    // driver storage is freed. Without this, an inline driver that completed this way would
+    // hold the storage for the rest of the fiber's life, and every later driver
+    // would allocate.
     if (inline_storage) fiber.releaseInlineDriver();
 }
 
@@ -4089,13 +4270,14 @@ fn resumePark(self: *Fiber) MachineError!void {
     switch (delivery) {
         .task_wait => |wait| return resumeTaskWait(self, wait),
         .sleep => |sleep| {
-            // Successful timer waits resume the driver that requested them,
-            // just as successful external readiness waits do.
+            // A successful timer wait resumes the driver that requested it, as a
+            // successful wait for external readiness does.
             if (sleep == .elapsed) return;
-            // A work-driver park owns backend state across the wait. Move its
-            // cleanup through the ordinary driver destructor before raising;
-            // the failure unwinder requires that no native continuation still
-            // owns the operands or external registration it is abandoning.
+            // A work driver's park owns backend state across the wait. Its
+            // cleanup must go through the ordinary driver destructor before the
+            // failure is raised, because the failure unwinder requires that no
+            // native continuation still owns the operands or the external
+            // registration that the unwinder is abandoning.
             clearWorkDriver(self);
             return switch (sleep) {
                 .elapsed => unreachable,
@@ -4191,8 +4373,8 @@ fn resumeTaskWait(self: *Fiber, wait: TaskWaitResume) MachineError!void {
     }
 }
 
-/// The form at `index`. Code is nearly always a spine of forms; any other
-/// list runs too.
+/// Returns the form at `index`. Code is nearly always a generic spine of
+/// forms, but a list with any other representation also runs.
 fn formAt(code: *Header, index: u32) Value {
     return if (code.kind() == .generic_spine)
         heap.valuesConst(code)[index]
@@ -4208,15 +4390,15 @@ inline fn dispatch(self: *Fiber, form: Value) MachineError!void {
         .symbol => |reference| reference,
         .int, .float, .char, .list, .dict, .task, .port, .address => return self.pushBorrowed(form),
     };
-    // A quoted occurrence pushes its symbol, linked as written and unmarked:
-    // the value `(x) first` pushes.
-    if (env.isQuoted(word.slot))
-        return self.pushBorrowed(.{ .symbol = .{ .name = word.name, .slot = env.unquoted(word.slot) } });
+    // A quoted occurrence pushes its symbol, linked as written and without
+    // the quote flag. This is the value that `(x) first` pushes.
+    if (env.isQuoted(word.link))
+        return self.pushBorrowed(.{ .symbol = .{ .name = word.name, .link = env.unquoted(word.link) } });
     try self.executeWord(word);
 }
 
-/// Runs a builtin under `trace_word`, translating its failure payload the one
-/// way resolved execution does.
+/// Runs a builtin under `trace_word`, and translates its failure payload in
+/// the same way as every other resolved execution.
 fn invokeBuiltin(self: *Fiber, trace_word: intern.TraceWord, primitive: env.PrimitiveImpl) MachineError!void {
     self.active_word = trace_word;
     primitive(self) catch |err| switch (err) {
@@ -4231,18 +4413,21 @@ fn invokeBuiltin(self: *Fiber, trace_word: intern.TraceWord, primitive: env.Prim
         return self.installPrimitiveFailure(failure_value);
     }
 }
-/// Resolves one word that has a cell against the current view, in bounded
-/// steps, and invokes what it finds.
+/// The work driver that resolves one word that has a cell against the
+/// current view, in bounded steps, and invokes the definition that it
+/// finds.
 const LookupDispatchDriver = struct {
     word: value.Symbol,
     site: ?ErrorSite,
     lookup: heap.Owned(ExplicitLookup),
 
-    /// Started once per explicitly looked-up word, so it uses the inline slot.
+    /// The driver is started once per explicitly looked-up word, so it uses
+    /// the inline driver storage.
     pub const inline_driver = true;
     pub const ownership: heap.DriverOwnership = .fields;
 
-    /// Resolves and invokes one word without a cancellation point of its own.
+    /// The driver resolves and invokes one word without a cancellation
+    /// check of its own.
     pub const cancellation: DriverCancellation = .own;
 
     fn advance(fiber: *Fiber, self: *LookupDispatchDriver) MachineError!WorkProgress {
@@ -4253,13 +4438,14 @@ const LookupDispatchDriver = struct {
                 const word = self.word;
                 switch (outcome) {
                     .resolved => |definition| {
-                        // The turn keeps the definition alive once the view
-                        // is released; the invocation retains what it keeps.
+                        // The turn keeps the definition alive after the view
+                        // is released, and the invocation retains what it keeps.
                         const site = self.site;
                         fiber.retireDriver(self);
                         // A module load ran other code in between, so the
-                        // form being dispatched is the one this lookup began
-                        // at, which the entered word records as its call site.
+                        // form being dispatched is the form at which this
+                        // lookup began. The entered word records that form
+                        // as its call site.
                         if (site) |at| if (fiber.current) |current| if (current.code == at.code) {
                             fiber.active_index = at.index;
                         };
@@ -4271,8 +4457,8 @@ const LookupDispatchDriver = struct {
                         fiber.retireDriver(self);
                         fiber.active_word = .plain(word.name);
                         switch (miss) {
-                            // A load may make the word resolvable: dispatch
-                            // it again once the module is registered.
+                            // A load may make the word resolvable, so the word
+                            // is dispatched again once the module is registered.
                             .unregistered_module => |module| try fiber.autoLoadModule(module.name, .{
                                 .qualified = word.name,
                                 .continuation = .{ .dispatch = .{ .word = word, .site = site } },
@@ -4289,11 +4475,12 @@ const LookupDispatchDriver = struct {
     }
 };
 
-/// One explicit lookup of a word: what its cell answers, or, when the cell
-/// is empty, what a resolution against the current view finds, which the
-/// registry is then asked to keep in the cell. Dispatch of an empty cell,
-/// `execute`, and reflection ask this way. What it answers is borrowed for
-/// the turn that answered.
+/// A cursor for one explicit lookup of a word. The result is the definition
+/// that the word's cell holds, or, when the cell is empty, the definition
+/// that a resolution against the current view finds, which the registry is
+/// then asked to store in the cell. Dispatch of a word with an empty cell,
+/// `execute`, and reflection look words up this way. The result is borrowed
+/// for the turn that produced it.
 pub const ExplicitLookup = struct {
     cell: env.CellId,
     resolution: ?struct {
@@ -4333,14 +4520,15 @@ pub const ExplicitLookup = struct {
     }
 };
 
-/// A definition an explicit lookup selected, held while reflection reads it.
+/// A definition that an explicit lookup selected, held while reflection
+/// reads it.
 pub const Reflected = struct {
     definition: *env.Definition,
     trace_word: intern.TraceWord,
     releases: *heap.ReleaseDomain,
 
-    /// Holds, across turns, a definition the turn that resolved it kept
-    /// alive.
+    /// Retains a definition across turns. Until this call, only the turn
+    /// that resolved the definition kept it alive.
     pub fn hold(fiber: *Fiber, definition: *env.Definition, name: u32) Reflected {
         definition.retain();
         return .{
@@ -4356,10 +4544,10 @@ pub const Reflected = struct {
     }
 };
 
-/// One word as a stack summary reads it.
+/// What a stack summary reads of one word.
 pub const SummaryTarget = union(enum) {
-    /// Nothing a summary can read: unresolved, native, or behind a checked
-    /// module boundary.
+    /// A word that a summary cannot read: unresolved, native, or behind a
+    /// checked module boundary.
     none,
     builtin: struct { primitive: env.PrimitiveImpl, effect: ?env.ValidatedEffect },
     source: Source,
@@ -4367,11 +4555,12 @@ pub const SummaryTarget = union(enum) {
     pub const Source = struct {
         definition: *const env.Definition,
         code: *Header,
-        /// The word's module, which its body runs as; null for a word that
-        /// runs where its caller does.
-        home: ?modules.ModuleRoot,
-        /// What an activation of the word is traced under, and whose
-        /// failure a failure in it is.
+        /// The word's module, whose root its body runs in, or null for a
+        /// word that runs in its caller's root.
+        root: ?modules.ModuleRoot,
+        /// The trace word that an activation of the word is traced
+        /// under, which also identifies the word that a failure inside it
+        /// is reported for.
         trace_word: intern.TraceWord,
         attribution: env.Attribution,
     };
@@ -4381,63 +4570,68 @@ pub const SummaryTarget = union(enum) {
 inline fn ofStandardLibrary(definition: *const env.Definition) bool {
     return switch (definition.root) {
         .core, .session => false,
-        .module => |module| module.home.provenance == .standard_library,
+        .module => |module| module.root.registrant == .standard_library,
     };
 }
 
-/// Whether a call by `word` of a definition whose module is `home` crosses
-/// into that module under a check of the definition's declared effect: when
-/// the word was written anywhere but that module, wherever it runs. A
-/// standard-library word's effects are reflective metadata, and its arity
-/// failures are those of the code it runs.
-inline fn crossesChecked(environment: *const env.Env, home: ?modules.ModuleRoot, word: value.Symbol) bool {
-    const owner = home orelse return false;
-    if (owner.provenance == .standard_library) return false;
-    const written: env.ScopeId = switch (env.wordTarget(word.slot)) {
+/// Whether a call by `word` of a definition whose module root is `root` enters
+/// that module under a check of the definition's declared effect. That is
+/// the case when the word was written anywhere other than that module,
+/// wherever the word runs. A standard-library word is never checked, because
+/// its effect is reflective metadata, and its arity failures are those of
+/// the code that it runs.
+inline fn crossesChecked(environment: *const env.Env, root: ?modules.ModuleRoot, word: value.Symbol) bool {
+    const owner = root orelse return false;
+    if (owner.registrant == .standard_library) return false;
+    const written: env.RootId = switch (env.wordTarget(word.link)) {
         .cell => |id| environment.place(id).root,
-        .unlinked, .local => environment.coreScopeId(),
+        .unlinked, .local => environment.coreRootId(),
     };
-    return written != owner.scope;
+    return written != owner.id;
 }
 
-/// How a trace identifies a called definition: a module's by its module's
-/// name and its own there, during construction as well as after, and
-/// anything else by the name the call used.
+/// Returns the trace word that identifies a called definition. A module's
+/// definition is identified by the module's name and the definition's own
+/// name there, during construction as well as after. Any other definition
+/// is identified by the name that the call used.
 fn definitionTraceWord(definition: *const env.Definition, name: u32) intern.TraceWord {
     return switch (definition.root) {
         .core, .session => .plain(name),
-        .module => |module| .moduleLocal(module.home.name(), module.name),
+        .module => |module| .moduleLocal(module.root.name(), module.name),
     };
 }
 
-/// Invokes one fixed target. A module word's declared effect is a contract
-/// checked where `crossesChecked` says the call crosses into its module.
+/// Invokes one definition. A module word's declared effect is a contract,
+/// which is checked when `crossesChecked` reports that the call enters its
+/// module.
 fn invokeDefinition(self: *Fiber, definition: *env.Definition, word: value.Symbol) MachineError!void {
     const name = word.name;
-    // One read of the root says both where the word runs and what it is
-    // traced as; `definitionTraceWord` is the same rule for other readers.
-    var home: ?modules.ModuleRoot = null;
+    // One read of the root determines both where the word runs and what
+    // it is traced as. `definitionTraceWord` applies the same rule for
+    // other readers.
+    var root: ?modules.ModuleRoot = null;
     var trace_word: intern.TraceWord = .plain(name);
     switch (definition.root) {
-        // A builtin of no module has no effect boundary: the common case,
-        // run directly.
+        // A builtin that belongs to no module has no effect boundary. This
+        // is the common case, and the builtin runs directly.
         .core, .session => switch (definition.code()) {
             .builtin => |primitive| return invokeBuiltin(self, trace_word, primitive),
             else => {},
         },
         .module => |module| {
-            home = module.home;
-            trace_word = .moduleLocal(module.home.name(), module.name);
+            root = module.root;
+            trace_word = .moduleLocal(module.root.name(), module.name);
         },
     }
     self.active_word = trace_word;
-    const checked = crossesChecked(self.environment, home, word);
+    const checked = crossesChecked(self.environment, root, word);
     const cross_home_effect = if (checked) definition.effect else null;
     switch (definition.code()) {
-        .source => |executable| try enterBody(self, executable, .{ .word = trace_word, .attribution = definition.attribution }, home, cross_home_effect),
+        .source => |executable| try enterBody(self, executable, .{ .word = trace_word, .attribution = definition.attribution }, root, cross_home_effect),
         .builtin => |primitive| {
             // A declared effect is the called word's contract, so its check
-            // reports that word; a failure inside the builtin reports it too.
+            // reports that word, and a failure inside the builtin reports that
+            // word too.
             if (cross_home_effect) |effect| try self.beginInvocation(effect, trace_word);
             try invokeBuiltin(self, trace_word, primitive);
         },
@@ -4453,12 +4647,11 @@ fn invokeDefinition(self: *Fiber, definition: *env.Definition, word: value.Symbo
 }
 
 pub const LookupChain = enum {
-    /// The activation's own lexical chain over core.
+    /// The session's directory, then core.
     session,
-    /// A module image's own definitions over core.
+    /// A module image's own definitions, then core.
     module,
-    /// Core alone, which is what a primitive or embedded prelude definition
-    /// resolves against.
+    /// Core alone, which is what a word written in core resolves against.
     core,
     /// A registered module's exports, reached through a dotted name.
     qualified,
@@ -4478,41 +4671,44 @@ pub const ResolutionPlan = resolution_plan.ResolutionPlan;
 pub const HeldModuleLookup = module_lookup.HeldModuleLookup;
 
 /// Suspends the caller and makes `executable` the running evaluation, under
-/// a check of `effect` if it has one. The callee's owner is secured before
-/// the caller can retire: in tail position the caller's executable may hold
-/// the callee's last reference.
+/// a check of `effect` when one is given. The callee's owner is retained
+/// before the caller can retire, because in tail position the caller's
+/// executable may hold the callee's last reference.
 fn enterBody(
     self: *Fiber,
     executable: *const env.Executable,
     word: EnteredWord,
-    resolved_home: ?modules.ModuleRoot,
+    resolved_root: ?modules.ModuleRoot,
     effect: ?env.Effect,
 ) MachineError!void {
-    // A module word runs as its module; any other word runs at its caller's
-    // site.
-    const site: ExecutionSite = if (resolved_home) |home| home.scope else self.current.?.site;
-    // Beside `effect` rather than an optional of its own, which is copied
-    // whole on every call that has none.
+    // A module word runs in its module's root, and any other word runs at
+    // its caller's execution site.
+    const site: ExecutionSite = if (resolved_root) |root| root.id else self.current.?.site;
+    // This variable is separate from `effect`, rather than an optional of
+    // its own, because an optional would be copied whole on every call that
+    // has no effect.
     // SAFETY: read only when `effect` is present, which sets it first.
     var effect_check: EffectCheck = undefined;
     if (effect) |declared| effect_check = try prepareEffectCheck(self, declared, word.word);
-    // Held before the turn can end: a definition read from a word's cell
-    // is kept by the turn alone, and the evaluation outlives the turn.
+    // The owner is retained before the turn can end, because a definition
+    // read from a word's cell is kept alive only by the turn, and the
+    // evaluation outlives the turn.
     executable.owner().retain();
     var entered = false;
     defer if (!entered) executable.owner().release(self.releases);
-    // A body under an effect check is found by its own code when the check
-    // fails, so it runs as written.
+    // A body under an effect check is found through its own code when the
+    // check fails, so it runs as written.
     const flattened = if (effect == null) try flatten.of(self, site, executable.code()) else null;
     if (flattened) |record| record.hold(executable.owner());
     var effect_tail = self.replaceTailEffectCandidate(executable.code());
     const application_tail = self.tailApplicationIndex();
     const call_index = self.active_index;
     const suspension = self.suspendCaller() catch return error.OutOfMemory;
-    // The word's own activation replaces any a retired quotation passed on:
-    // a tail call does not keep its caller's frame. Leaving a helper's body
-    // that way, the word takes the helper's call site in place of its own,
-    // which lay inside the body whose failures belong to the helper's caller.
+    // The word's own activation replaces any activation that a retired
+    // quotation passed on, because a tail call does not keep its caller's
+    // frame. When the tail call leaves a helper's body, the word takes the
+    // helper's call site in place of its own, because its own call site is
+    // inside the body whose failures belong to the helper's caller.
     const activation = if (suspension.inherited.attribution == .caller and suspension.inherited.site() != null) inherited: {
         suspension.caller.release(self.releases);
         var moved = suspension.inherited;
@@ -4538,7 +4734,7 @@ fn enterBody(
     installed = true;
     if (flattened) |record| {
         // The record holds the definition for as long as its list can run,
-        // so the evaluation holds only the list: `entered` stays false and
+        // so the evaluation holds only the list. `entered` stays false, and
         // the retain above is released.
         heap.incRef(record.code);
         record.enter(self.frames.items.len + 1);
@@ -4570,7 +4766,7 @@ fn prepareEffectCheck(
     declared: env.Effect,
     word: intern.TraceWord,
 ) MachineError!EffectCheck {
-    // Inputs beneath a soft floor count: the word admits them as
+    // Inputs beneath a soft floor count, because the word admits them as
     // originals, like any operand check across the floor.
     if (self.available() < declared.inputs) _ = try floor_api.cover(self, declared.inputs);
     const available: u32 = @intCast(self.available());
@@ -4611,8 +4807,8 @@ fn resumeFrames(self: *Fiber) MachineError!bool {
             const continuation = self.popFrame(.application);
             var application_selection = continuation.selection;
             defer application_selection.deinit(self.releases);
-            // The popped frame's activation: moved into the next frame when
-            // the application continues, and released on every other path.
+            // The popped frame's activation. It is moved into the next frame
+            // when the application continues, and released on every other path.
             const activation = continuation.activation;
             const launch: Launch, const base: StackWindow = switch (continuation.mode) {
                 .in_place => |window| .{ .in_place, window },
@@ -4622,8 +4818,8 @@ fn resumeFrames(self: *Fiber) MachineError!bool {
                     break :blk .{ .isolated, window };
                 },
                 .measured => |floor| blk: {
-                    // The window is the region above the lowered floor; the
-                    // driver's finalize reads it with the floor beneath active.
+                    // The window is the region above the lowered floor. The
+                    // driver's finalize reads it while the floor beneath is active.
                     const window: StackWindow = @fromBackingInt(@intCast(@as(u32, @intCast(floor.floor))));
                     self.floor.restore(floor.beneath);
                     break :blk .{ .{ .measured = floor }, window };
@@ -4659,9 +4855,9 @@ fn resumeFrames(self: *Fiber) MachineError!bool {
                         driver.deinit(self.releases, self.allocator);
                         return self.fail(.domain, "application suspension has no installed work");
                     };
-                    // A frame resumed over a soft floor suspends in place:
-                    // the floor beneath is active again, and the frame determines
-                    // the launch of whatever it applies next.
+                    // A frame resumed over a soft floor suspends in place. The
+                    // floor beneath is active again, and the frame determines how
+                    // whatever it applies next is launched.
                     if (launch == .isolated or
                         @intFromPtr(suspension) != @intFromPtr(installed.context))
                     {
@@ -4686,18 +4882,18 @@ fn resumeFrames(self: *Fiber) MachineError!bool {
             activation.release(self.releases);
             driver.deinit(self.releases, self.allocator);
             // Native work installed by an application continuation is the
-            // continuation's tail. Do not cross later continuation frames until
-            // that owned work has produced its stack result. A continuation
-            // that installed nothing has charged its fuel; the next frame is
-            // resumed only while fuel remains.
+            // continuation's tail. The loop does not resume later continuation
+            // frames until that owned work has produced its stack result. A
+            // continuation that installed nothing has charged its fuel, and the
+            // next frame is resumed only while fuel remains.
             if (self.hasWorkDriver()) return true;
         },
         .qualified_after_load => {
             const continuation = self.popFrame(.qualified_after_load);
             self.registrant = continuation.outer;
             // Source loading temporarily replaces the caller's evaluation.
-            // Replay requests resume at their restored primitive operands;
-            // dispatch requests resume the exact stored word without replay.
+            // A replay request resumes at its restored primitive operands, and
+            // a dispatch request resumes the exact stored word without replay.
             if (continuation.request.preservesCaller()) {
                 const caller = self.frames.pop().?;
                 self.current = switch (caller) {
@@ -4731,8 +4927,8 @@ fn resumeFrames(self: *Fiber) MachineError!bool {
             }
         },
     };
-    // Even if this was the last frame, the fiber must poll cancellation
-    // and yield before reporting completion.
+    // Even if this was the last frame, the fiber must check for
+    // cancellation and yield before it reports completion.
     return true;
 }
 fn finishEffectCheck(self: *Fiber, check: *EffectCheck) MachineError!void {
@@ -4766,7 +4962,8 @@ fn finishEffectCheck(self: *Fiber, check: *EffectCheck) MachineError!void {
     return failure;
 }
 /// Finishes one `@load` boundary. Like a module body, a loaded file defines
-/// and keeps no stack state, so a residual operand window is refused.
+/// words and keeps no stack state, so this function fails when operands
+/// remain in the boundary's window.
 fn finishLoad(self: *Fiber, base: u32) MachineError!void {
     const observed = self.stack.items.len - base;
     if (observed != 0) return self.failFmt(
@@ -4777,7 +4974,8 @@ fn finishLoad(self: *Fiber, base: u32) MachineError!void {
 }
 fn finishAttempt(self: *Fiber, base: u32) MachineError!void {
     // The attempt's stack becomes the outcome's list, so each value enters
-    // as data (`value.datum`); the operands are released once materialized.
+    // the list as data (`value.datum`). The operands are released once they
+    // are materialized.
     for (self.stack.items[base..]) |*item| item.* = value.datum(item.*);
     try self.startDriver(AttemptResultDriver.init(
         self.allocator,
@@ -4845,15 +5043,15 @@ pub fn outcomeDict(
 }
 fn startFailure(self: *Fiber) error{OutOfMemory}!void {
     std.debug.assert(self.hasPendingFailure());
-    // Failure entry owns the native tail too: it must be detached before the
-    // frame unwinder can replace it with the failure driver.
+    // Failure entry also owns the native tail, so the tail must be detached
+    // before the frame unwinder can replace it with the failure driver.
     clearWorkDriver(self);
     return failure_driver.start(.of(self));
 }
 
-/// The fiber as module construction sees it, plus the
-/// construction boundary that holds the image being built. Minted only by the
-/// machine, like `Loading`.
+/// The view of the fiber that module construction uses. It adds access to
+/// the construction boundary that holds the image being built. Only the
+/// machine creates it, as with `Loading`.
 pub const Construction = opaque {
     fn of(target: *Fiber) *Construction {
         return @ptrCast(target);
@@ -4863,43 +5061,44 @@ pub const Construction = opaque {
         return @ptrCast(@alignCast(self));
     }
 
-    /// `Fiber.startDriver` for a driver that asks for this view.
+    /// Performs `Fiber.startDriver` for a driver that requests this view.
     pub fn startDriver(self: *Construction, initial: anytype) error{OutOfMemory}!void {
         return self.fiber().startDriverAs(*Construction, initial);
     }
 
-    /// `Fiber.adoptDriver` for a driver that asks for this view.
+    /// Performs `Fiber.adoptDriver` for a driver that requests this view.
     pub fn adoptDriver(self: *Construction, context: anytype) void {
         self.fiber().adoptDriverAs(*Construction, context);
     }
 
-    /// Opens one construction boundary. Consuming: the body is owned by the
-    /// boundary on success and released on every failure, and the image is
-    /// consumed only once the boundary owns it.
+    /// Opens one construction boundary and takes ownership of the body. On
+    /// success the boundary owns the body, and on every failure the body is
+    /// released. The image is consumed only once the boundary owns it.
     pub fn openImageBoundary(self: *Construction, candidate: *modules.OwnedImage, word: intern.TraceWord, body: *Header) MachineError!void {
         return self.fiber().openImageBoundary(candidate, word, body);
     }
 
-    /// Closes the construction boundary on top once its body has run, and
-    /// returns the image it held. A module body defines words and keeps no
-    /// state, so a residual operand window closes the boundary and fails.
+    /// Closes the construction boundary on top after its body has run, and
+    /// returns the image that it held. A module body defines words and keeps
+    /// no stack state, so when operands remain in the boundary's window, this
+    /// function closes the boundary and fails.
     pub fn closeBoundary(self: *Construction) MachineError!modules.OwnedImage {
         return self.fiber().closeModuleBoundary();
     }
 };
 
-/// One activation as a failure's trace sees it: the word, where it was
-/// called, and where its failures are reported. The site borrows code the
-/// fiber's frames keep alive until the unwind.
+/// One activation as a failure's trace records it: the word, where it was
+/// called, and where its failures are reported. The site is borrowed from
+/// code that the fiber's frames keep alive until the unwind.
 pub const TraceEntry = struct {
     word: intern.TraceWord,
     site: ?ErrorSite,
     attribution: env.Attribution,
 };
-/// The fiber as its failure driver sees it, plus what building
-/// and delivering an error value needs of the continuation — the activation
-/// trace, the pending failure, and the unwind itself. Minted only by the
-/// machine, like `Loading`.
+/// The view of the fiber that its failure driver uses. It adds what
+/// building and delivering an error value needs from the continuation: the
+/// activation trace, the pending failure, and the unwind itself. Only the
+/// machine creates it, as with `Loading`.
 pub const Unwinding = opaque {
     fn of(target: *Fiber) *Unwinding {
         return @ptrCast(target);
@@ -4909,25 +5108,26 @@ pub const Unwinding = opaque {
         return @ptrCast(@alignCast(self));
     }
 
-    /// `Fiber.adoptDriver` for a driver that asks for this view.
+    /// Performs `Fiber.adoptDriver` for a driver that requests this view.
     pub fn adoptDriver(self: *Unwinding, context: anytype) void {
         self.fiber().adoptDriverAs(*Unwinding, context);
     }
 
-    /// Moves the pending failure out; the fiber is unwinding from here.
+    /// Moves the pending failure out. From this point the fiber is
+    /// unwinding.
     pub fn takeFailure(self: *Unwinding) EclErr {
         return self.fiber().takePendingForUnwind();
     }
 
-    /// The `nth` word the running evaluation is traced under, innermost
-    /// first, or null past the last.
+    /// Returns the `nth` word that the running evaluation is traced under,
+    /// innermost first, or null past the last.
     pub fn currentTrace(self: *Unwinding, nth: usize) ?TraceEntry {
         const current = if (self.fiber().current) |*running| running else return null;
         return self.fiber().tracedUnder(current, self.fiber().active_index, false, nth);
     }
 
-    /// The `nth` word saved frame `index` is traced under, if it is a traced
-    /// evaluation, or null past the last.
+    /// Returns the `nth` word that saved frame `index` is traced under, when
+    /// the frame is a traced evaluation, or null past the last.
     pub fn frameTrace(self: *Unwinding, index: usize, nth: usize) ?TraceEntry {
         return switch (self.fiber().frames.items[index]) {
             .eval => |*frame| trace: {
@@ -4946,15 +5146,15 @@ pub const Unwinding = opaque {
         };
     }
 
-    /// Where a failure is reported: the failing token, or the call site a
-    /// helper's failure is attributed to.
+    /// Returns a cursor that locates where a failure is reported: the failing
+    /// token, or the call site that a helper's failure is attributed to.
     pub fn locateSite(self: *Unwinding, site: ErrorSite) spans.SpanArchive.LocateCursor {
         const origin = self.fiber().written(site.code, site.index);
         return self.fiber().archive.locateCursor(origin.code, origin.index);
     }
 
-    /// Where the failure happened: already known, or a cursor that finds it
-    /// in the archive.
+    /// Returns where the failure happened: either the location, when it is
+    /// already known, or a cursor that finds it in the archive.
     pub fn locate(self: *Unwinding, failure: *const EclErr) union(enum) {
         locating: spans.SpanArchive.LocateCursor,
         located: ?spans.LocatedSpan,
@@ -4978,22 +5178,23 @@ pub const Unwinding = opaque {
         return .{ .phase = .{ .nearest = self.fiber().boundary_index } };
     }
 
-    /// Ends an uncaught unwind: the fiber has failed with `error_value`,
+    /// Ends an uncaught unwind. The fiber has failed with `error_value`,
     /// which it now owns.
     pub fn finishFailed(self: *Unwinding, error_value: Value) void {
         self.fiber().finishUnwindFailed(error_value);
     }
 
-    /// Ends a caught unwind: the fiber evaluates again.
+    /// Ends a caught unwind, after which the fiber evaluates again.
     pub fn finishCaught(self: *Unwinding) void {
         self.fiber().finishUnwindCaught();
     }
 };
 
-/// Resumable unwinding of a fiber to the boundary that catches its failure,
-/// or to its entry: the running evaluation, then saved frames, locals, and
-/// operands, one per step, and last the floor and boundary beneath. It owns
-/// nothing; what it removes, the fiber owned.
+/// A cursor that unwinds a fiber to the boundary that catches its failure, or
+/// to the fiber's entry. It releases the running evaluation first, then the
+/// saved frames, locals, and operands, one per step, and last the floor and
+/// the boundary beneath. The cursor owns nothing, because the fiber owned
+/// everything that it removes.
 pub const Unwind = struct {
     const Target = union(enum) {
         uncaught: struct { stack_base: usize },
@@ -5040,7 +5241,8 @@ pub const Unwind = struct {
     const Progress = enum { pending, uncaught, caught };
 
     phase: union(enum) {
-        /// The boundary being asked whether it catches.
+        /// The boundary that is being examined to decide whether it
+        /// catches the failure.
         nearest: ?FrameIndex,
         current: Target,
         frames: Target,
@@ -5049,8 +5251,8 @@ pub const Unwind = struct {
         stack: Target,
     },
 
-    /// One step: one boundary examined, or one frame, local, or operand
-    /// released.
+    /// Advances one step: examines one boundary, or releases one frame,
+    /// local, or operand.
     pub fn advance(self: *Unwind, via: *Unwinding) Progress {
         const fiber = via.fiber();
         switch (self.phase) {

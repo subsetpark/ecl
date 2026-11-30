@@ -1,9 +1,10 @@
 //! Loopback HTTP fixture for the `http` module's tests.
 //!
-//! The 0.16 `std.Io` network API exposes no way to read back an ephemeral
-//! port, so this takes a starting port, walks upward until one binds, and
-//! prints `port <n>` as its readiness handshake — the same sentinel pattern
-//! `test/repl.exp` uses. It serves 127.0.0.1 only and runs until killed.
+//! The 0.16 `std.Io` network API provides no way to read back an ephemeral
+//! port. Therefore the fixture takes a starting port, tries each higher port
+//! until one binds, and prints `port <n>` to signal that it is ready. This is
+//! the same sentinel pattern that `test/repl.exp` uses. The fixture serves
+//! 127.0.0.1 only, and it runs until it is killed.
 const std = @import("std");
 
 const attempts: u16 = 64;
@@ -117,11 +118,12 @@ fn serve(request: *std.http.Server.Request, allocator: std.mem.Allocator) !void 
         });
     }
     if (std.mem.eql(u8, target, "/echo")) {
-        // Echo the request body and one caller header, so a POST test can see
-        // that both actually crossed the wire.
-        // Headers must be read before the body reader is initialized; doing
-        // it the other way round trips the same head-invalidation assertion
-        // the client side documents.
+        // Echo the request body and one caller header, so that a POST test can
+        // check that the server received both.
+        // The headers must be read before the body reader is initialized.
+        // In the other order, initializing the body reader invalidates the
+        // request head, and the same assertion fails that the client side
+        // documents.
         var echoed: std.ArrayList(u8) = .empty;
         var probe_count: usize = 0;
         var iterator = request.iterateHeaders();

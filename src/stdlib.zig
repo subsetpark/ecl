@@ -1,13 +1,15 @@
-//! The embedded standard library manifest.
+//! The manifest of the embedded standard library.
 //!
-//! Every standard-library module ships inside the binary, so the auto-load driver
-//! consults this table before it ever touches the filesystem. That order is
-//! required behavior: a stray `csv.ecl` on `ECL_PATH` must not
-//! silently replace the stdlib, and `import` of a stdlib word must work with no
-//! `ECL_PATH` and no readable working directory at all.
+//! Every standard-library module is compiled into the binary. Therefore the
+//! automatic module loader checks this table before it reads the filesystem.
+//! That order is required behavior for two reasons. First, a file such as
+//! `csv.ecl` on `ECL_PATH` must not silently replace a standard-library
+//! module. Second, `import` of a standard-library word must work when
+//! `ECL_PATH` is unset and the working directory cannot be read.
 //!
-//! These names are reserved: user registration and removal under one are
-//! `'domain` (Fiber.refuseReservedModule).
+//! These module names are reserved. An attempt by a user program to register
+//! a module under one of them fails with `'domain`
+//! (`Fiber.refuseReservedModule`).
 const std = @import("std");
 const abi = @import("native-abi");
 const env = @import("env.zig");
@@ -29,24 +31,29 @@ const stream_core = @import("stdlib/stream.zig");
 const host_module = @import("stdlib/host.zig");
 const source_module = @import("stdlib/source.zig");
 
-/// One complete transport for one embedded module. Each arm carries
-//  everything its publication path needs, so no loader has to repair a
+/// The form in which one embedded module is stored. Each variant contains
+/// everything that its publication path needs, so no loader has to complete a
 /// partial entry.
 pub const Entry = union(enum) {
-    /// ECL source evaluated through the ordinary reader and module path.
+    /// ECL source, which is read and evaluated in the same way as a module
+    /// file.
     source: Source,
-    /// A first-party native module linked into this image, published through
-    /// the same descriptor and capability contract as an external one. Only
-    /// the image pin differs: there is nothing to open or close.
+    /// A first-party native module linked into the interpreter binary. It is
+    /// published through the same descriptor and capability contract as an
+    /// external native module. The only difference is the library pin: the
+    /// module is part of the binary, so there is no shared library to open or
+    /// close.
     native: *const abi.Descriptor,
-    /// Host primitives published under a module name. Reserved for authority
-    /// the SDK deliberately withholds — an allocator, sockets, TLS — which no
-    /// external module may hold and no ECL program can express.
+    /// Builtin primitives published under a module name. This form is used
+    /// only for authority that the native-extension SDK deliberately does not
+    /// provide, such as an allocator, sockets, or TLS. No external module may
+    /// hold that authority, and no ECL program can express it.
     builtin: env.BuiltinModule,
 };
 
-/// Embedded ECL source plus the provenance name errors raised inside it
-/// report. The name is angle-bracketed because it is not a readable path.
+/// Embedded ECL source, together with the provenance name that errors raised
+/// inside it report. The name is enclosed in angle brackets because it is not
+/// a path that can be read.
 pub const Source = struct {
     name: []const u8,
     text: []const u8,
@@ -176,8 +183,9 @@ comptime {
     }
 }
 
-/// The table is a fixed comptime list of at most a handful of names, so this
-/// scan is bounded by construction rather than by a polled budget.
+/// Returns the embedded module whose name is `name`, or null if there is
+/// none. The table is a fixed list built at compile time, so this scan is
+/// bounded by its length and does not charge a work budget.
 pub fn find(name: []const u8) ?Entry {
     for (modules) |module| {
         if (std.mem.eql(u8, module.name, name)) return module.entry;
@@ -185,10 +193,11 @@ pub fn find(name: []const u8) ?Entry {
     return null;
 }
 
-/// Every embedded module name, in manifest order. Reflection and tests
-/// enumerate the stdlib through this rather than repeating the list.
+/// Returns every embedded module name, in manifest order. Reflection and
+/// tests list the standard library through this function instead of
+/// repeating the list.
 pub fn names() [modules.len][]const u8 {
     var result: [modules.len][]const u8 = undefined;
-    for (modules, &result) |module, *slot| slot.* = module.name;
+    for (modules, &result) |module, *target| target.* = module.name;
     return result;
 }

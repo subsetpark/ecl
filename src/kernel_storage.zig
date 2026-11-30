@@ -1,4 +1,6 @@
-//! Poll-aware text conversion for kernel-owned traversals.
+//! Resumable text conversions for the traversals that kernels run. Each
+//! conversion charges its work to the caller's work budget, so it can stop
+//! when the budget runs out and continue on a later call.
 
 const std = @import("std");
 const value = @import("value.zig");
@@ -12,8 +14,9 @@ pub const MaterializeResult = poll.Progress(Value);
 
 pub const Utf8MaterializeResult = poll.Progress(Value);
 
-/// Exact-size resumable UTF-8 decoding. The first pass fixes both codepoint
-/// count and leaf width; the second fills the published representation.
+/// A resumable UTF-8 decoder that builds a list of exactly the right size.
+/// The first pass computes the codepoint count and the leaf width that holds
+/// every codepoint. The second pass fills a list with that representation.
 pub const Utf8Materializer = struct {
     pub const owned_disposal: heap.OwnedDisposal = .retire;
 
@@ -38,10 +41,11 @@ pub const Utf8Materializer = struct {
         if (self.builder) |*builder| builder.retirePartial(releases);
     }
 
-    /// Each pass charges one unit per input byte, a block at a time. Within
-    /// a block an ASCII run is counted or copied whole; only the bytes that
-    /// begin a multibyte sequence go through the decoder. A sequence that
-    /// straddles the block end is decoded with it.
+    /// Decodes as much input as the budget allows. Each pass charges one unit
+    /// per input byte, one block at a time. Within a block, an ASCII run is
+    /// counted or copied as a whole, and only the bytes that begin a multibyte
+    /// sequence go through the decoder. A sequence that crosses the end of a
+    /// block is decoded together with that block.
     pub fn advance(
         self: *Utf8Materializer,
         work: *poll.WorkBudget,
@@ -196,8 +200,9 @@ pub const ByteStringMaterializer = struct {
     }
 };
 
-/// Resumable equivalent of the language's text convention: valid UTF-8 is
-/// decoded to scalars, while opaque host bytes map one-to-one to characters.
+/// A resumable form of the language's text convention. Valid UTF-8 is decoded
+/// to Unicode scalar values. When the bytes are not valid UTF-8, the
+/// materializer starts again and maps each byte to one character.
 pub const TextMaterializer = struct {
     pub const owned_disposal: heap.OwnedDisposal = .retire;
 
@@ -243,10 +248,11 @@ pub const TextMaterializer = struct {
 
 pub const StringEncodeResult = poll.Progress([]u8);
 
-/// An exact byte view over an ordinary ECL integer list. Packed byte leaves
-/// stay borrowed through a retained typed reader; equivalent list
-/// representations use an owned validated copy. Consumers never branch on the
-/// representation that produced the bytes.
+/// An exact byte view of an ordinary ECL integer list. A packed byte leaf is
+/// borrowed through a retained typed reader. Any other list representation
+/// that holds the same values is copied into an owned, validated buffer. As a
+/// result, a consumer never depends on the representation that produced the
+/// bytes.
 pub const ByteVector = union(enum) {
     borrowed: heap.LeafReader(.leaf_u8),
     allocated: []u8,
@@ -269,17 +275,18 @@ pub const ByteVector = union(enum) {
             .borrowed => |*reader| reader.release(releases),
             .allocated => |bytes_value| allocator.free(bytes_value),
         }
-        // SAFETY: retirement has released the union's active owned resource;
-        // poisoning prevents an accidental second disposal through this value.
+        // SAFETY: The switch above has released the union's active resource.
+        // Setting the value to undefined prevents an accidental second
+        // disposal through it.
         self.* = undefined;
     }
 };
 
 pub const ByteVectorEncodeResult = poll.Progress(ByteVector);
 
-/// Resumably validates an ordinary integer list as bytes. A packed list
-/// completes without allocation; every other representation is checked and
-/// copied one item per charged step.
+/// A resumable converter that validates an ordinary integer list as bytes. A
+/// packed byte list completes without allocation. Every other representation
+/// is checked and copied one item per charged step.
 pub const ByteVectorEncoder = struct {
     pub const owned_disposal: heap.OwnedDisposal = .deinit;
 
@@ -330,11 +337,12 @@ pub const ByteVectorEncoder = struct {
     }
 };
 
-/// Exact-size resumable encoding for language strings. The first pass counts
-/// bytes and validates scalars; the second writes one codepoint per step.
-/// Each codepoint of each pass draws one unit from the caller's allowance;
-/// phase transitions draw nothing. Completion transfers the buffer to the
-/// caller, while deinit frees any unfinished buffer.
+/// A resumable UTF-8 encoder for language strings that allocates a buffer of
+/// exactly the right size. The first pass counts the bytes and validates the
+/// scalar values, and the second pass writes the bytes. Each codepoint of each
+/// pass takes one unit from the caller's work budget, and moving from one pass
+/// to the next takes nothing. On completion, the buffer moves to the caller.
+/// `deinit` frees an unfinished buffer.
 pub const StringEncoder = struct {
     allocator: std.mem.Allocator,
     string: Value,
@@ -364,9 +372,11 @@ pub const StringEncoder = struct {
         };
     }
 
-    /// Each pass charges one unit per character, a block at a time. A string
-    /// stored one byte per character has its ASCII runs counted or copied
-    /// whole; every other character is encoded on its own.
+    /// Encodes as much of the string as the budget allows, and fails with
+    /// `error.Overflow` when the byte count exceeds `limit`. Each pass charges
+    /// one unit per character, one block at a time. When the string stores one
+    /// byte per character, its ASCII runs are counted or copied as a whole.
+    /// Every other character is encoded separately.
     pub fn advanceLimited(self: *StringEncoder, work: *poll.WorkBudget, limit: usize) (error{ OutOfMemory, InvalidCodepoint, Overflow })!StringEncodeResult {
         std.debug.assert(self.phase != .complete);
         if (self.byte_count > limit) return error.Overflow;
@@ -435,8 +445,9 @@ pub const StringEncoder = struct {
     }
 };
 
-/// The length of the ASCII run at the front of `bytes`: every byte before the
-/// first one at or above 0x80. Sixteen bytes are tested at a time.
+/// Returns the length of the ASCII run at the start of `bytes`, which is the
+/// number of bytes before the first byte at or above 0x80. The function tests
+/// sixteen bytes at a time.
 pub fn asciiPrefix(bytes: []const u8) usize {
     const lanes = 16;
     const Lane = @Vector(lanes, u8);

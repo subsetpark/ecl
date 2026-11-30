@@ -1,5 +1,5 @@
-# DoD-27: a valid table stays an ordinary dict under every core interface,
-# while the table words preserve the ordered equal-length-column convention.
+# A valid table stays an ordinary dict under every core interface, while the
+# table words preserve the convention of ordered columns of equal length.
 `table
 (table? from-rows from-header-rows
  from-records rows header-rows records select rename
@@ -9,7 +9,8 @@ import
 ### set sales
 {"id" [1 2 3] "city" ["Oslo" "Lima" "Oslo"]} `sales set
 
-# Core reflection is honest: a table is a dict and behaves as one.
+# Core reflection reports a table accurately: a table is a dict and behaves as
+# one.
 sales type io.pp
 sales table? io.pp
 sales dict.keys io.pp
@@ -28,7 +29,7 @@ sales json.emit io.pp
 [["id" "city"]] from-header-rows io.pp
 ["id" "city"] [] from-rows rows len io.pp
 
-# Conversions round-trip, and header-rows carries the schema even at zero rows.
+# Conversions round-trip, and header-rows keeps the schema even at zero rows.
 sales dup dict.keys swap rows from-rows sales match? io.pp
 sales rows io.pp
 sales header-rows io.pp

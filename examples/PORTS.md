@@ -1,24 +1,29 @@
 # Common ports
 
-`net`, `proc`, and ABI v5 extensions use the same port capabilities and
-controller lifecycle. Libraries supply factories, operations, and endpoint
-selectors as ordinary module bindings. The runtime owns admission, scope
-publication, cancellation settlement, transport pressure, and joined cleanup.
-The network and process adapters call their typed backends directly; extension
-adapters translate the SDK's opaque views and builders at the ABI boundary.
+`net`, `proc`, and ABI v5 extensions use the same port capabilities and the
+same controller lifecycle. Libraries provide factories, operations, and
+endpoint selectors as ordinary module bindings. The runtime is responsible for
+admission, publication into task scopes, completion of cancellation, transport
+backpressure, and joining cleanup. The network and process
+adapters call their typed backends directly. Extension adapters instead
+translate the SDK's opaque views and builders at the ABI boundary.
 
 Use `port.call` for an operation whose result needs no additional streaming.
-For streams, use `port.begin`, borrow the declared endpoints, and run input and
-independent output consumers concurrently. `port.await` observes completion;
-`port.result` claims one result. Neither drains output. `port.finish` ends one
+For streams, use `port.begin`, obtain the declared endpoints with
+`port.endpoint`, and run the input side and each independent output consumer
+concurrently. `port.await` waits for completion, and `port.result`
+claims the one result. Neither word drains output. `port.finish` ends one
 direction, `port.shutdown` invokes a registered graceful shutdown, and
-`port.close` aborts and joins cleanup.
+`port.close` aborts the resource or exchange and joins its cleanup.
 
-Retaining a capability shares its permitted use. `@give` transfers ownership
-of resources and exchanges, while endpoints remain borrowed uses. New child
-resources carried by results or messages stay provisional until atomic receipt.
-Parent dependencies survive scope transfer; accepted TCP connections are
-independent of their listeners.
+Retaining or sending a capability shares the use that the capability
+permits, and it does not move ownership. `@give` transfers ownership of
+resources and exchanges, but an endpoint remains a borrowed use of its
+source. A new child
+resource contained in a result or a message stays provisional until a receive
+or claim takes it atomically. A child's dependency on its parent survives a
+transfer between task scopes. An accepted TCP connection does not depend on
+its listener.
 
 The observable contracts and limits are in [STDLIB.md](../design/STDLIB.md#port).
 Native loading and SDK ownership contracts are in
@@ -26,9 +31,10 @@ Native loading and SDK ownership contracts are in
 
 ## Authoring a port
 
-The [authoring tutorial](port-authoring/README.md) supplies a complete small Zig
-extension and ECL clients for a scalar result and a concurrent byte stream.
-Its declarations generate the selector bindings used by both clients.
+The [authoring tutorial](port-authoring/README.md) contains a complete small
+Zig extension, and ECL clients for a scalar result and for a concurrent byte
+stream. The extension's declarations generate the selector bindings that both
+clients use.
 
 ## Executable examples
 
@@ -46,8 +52,8 @@ Each directory includes build instructions and an exact output transcript.
 - [Multiplexing](port-multiplex/README.md): independent child channels and
   parent failure propagation.
 
-These fixtures demonstrate protocols; they are not production database,
-network broker, GUI, or accelerator integrations.
+These fixtures demonstrate protocols. They are not production integrations
+with a database, a network broker, a GUI, or an accelerator.
 
 ## Conformance evidence
 

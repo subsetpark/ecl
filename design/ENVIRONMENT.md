@@ -15,24 +15,24 @@ ECL calls Zig extensions through `ecl-native`.
 
 ### Embedded standard library
 
-Every module listed in `STDLIB.md` ships inside the `ecl` binary. Embedded
-modules load lazily, when a qualified or imported word of one is first
-reached. Loading needs no filesystem access and works with no `ECL_PATH`, and
-it is not observable: an embedded module means the same thing before and after
-it loads.
+Every module listed in `STDLIB.md` ships inside the `ecl` binary. An embedded
+module is loaded lazily, when execution first reaches one of its qualified or
+imported words. Loading needs no filesystem access and works with no
+`ECL_PATH`. A program cannot detect the load, because an embedded module means
+the same thing before and after it loads.
 
-Embedded modules use ECL source, linked native descriptors, builtin word
-tables, or registered built-in capabilities. The transport is an implementation
-property. Each publishes
-ordinary module images, reached by qualified names, imports, and reflection
-through the same language operations as any module.
+An embedded module is implemented as ECL source, a linked native descriptor, a
+builtin word table, or a set of registered built-in capabilities. Which of
+these a module uses is an implementation property. Each one publishes ordinary
+module images, which programs reach through qualified names, imports, and
+reflection, with the same language operations as any other module.
 
-The bundled `net.core` and `proc.core` modules expose ordinary native factories
-and selectors. Their public `net` and `proc` APIs are ECL compositions over
-those capabilities and `port.*`. Both backends
-compile against `std`, the public SDK, and native dependencies, including in
-builds without maintained applications. ABI v24 uses the same descriptors and
-instance lifecycle for static and dynamic registration.
+The bundled `net.core` and `proc.core` modules expose ordinary native
+factories and selectors. Their public `net` and `proc` APIs are ECL
+compositions over those capabilities and `port.*`. Both backends compile
+against `std`, the public SDK, and native dependencies, including in builds
+without maintained applications. The native ABI (version 26) uses the same
+descriptors and instance lifecycle for static and dynamic registration.
 The `fs` and `tar` modules use direct runtime primitives with the shared
 scope-owned port lifecycle, bounded work, and joined cleanup.
 
@@ -60,36 +60,39 @@ may declare several modules. The scan happens once per Session: files added
 later appear in new Sessions. A missing entry supplies nothing, and a file that
 cannot be read, exceeds 16 MiB, or does not parse declares nothing.
 
-A module that one file declares loads by running that file once, and loading
-requires every module the file declares to be registered when it completes. A
-module that two or more files declare is `` `domain `` when it is requested,
-naming the first two; a declaration nobody requests is never checked. A module
-no file declares loads from the first entry holding `<name>.eclmod`, whose
-first existing candidate is authoritative, including any error raised while
-loading it. Loading a found file registers only the modules it declares; any
-other registration while it loads, such as a computed or nested one, is
-`` `domain ``. Registrations a failing file made before it failed remain, and
-a later request for a module it has not registered runs it again.
+A module that one file declares is loaded by running that file once, and the
+load requires every module that the file declares to be registered when the
+file completes. A request for a module that two or more files declare raises
+`` `domain ``, and the error identifies the first two files. A duplicate
+declaration that no program requests is never checked. A module that no file
+declares is loaded from the first search path entry that holds
+`<name>.eclmod`. That first candidate is authoritative, including any error
+raised while it loads. Loading a found file registers only the modules that
+the file declares, and any other registration while the file loads, such as a
+computed or nested one, raises `` `domain ``. Registrations that a failing
+file made before it failed remain, and a later request for a module that the
+file has not registered runs the file again.
 
-The scan is bounded: 64 MiB of source read in all, 4,096 files, 65,536
-declarations, and one million directory entries inspected. Passing a bound
-fails the lookup that started the scan, and every later lookup that needs it,
-with the reason.
+The scan is bounded: 64 MiB of source read in total, 4,096 files, 65,536
+declarations, and one million directory entries inspected. Exceeding a bound
+fails the lookup that started the scan, and every later lookup that needs the
+scan, with the reason.
 
 ### Native modules
 
-A `<name>.eclmod` file is a target-specific shared library containing one
-module. Its descriptor declares the same module name requested by the
-loader. The complete word table validates before publication, and publication
-is atomic.
+A `<name>.eclmod` file is a target-specific shared library that contains one
+module. Its descriptor must declare the same module name that the loader
+requested. The complete word table is validated before publication, and
+publication is atomic.
 
 The current pre-release native ABI is version 26, with entry symbol
 `ecl_module_abi_v24`. Resource authors choose `ecl.Port(.{ .controller = Spec })`
 or `ecl.Port(.{ .cooperative = Spec })`. Cooperative callbacks receive bounded
 work accounting, read-only Session-relative `monotonicMilliseconds`, and
-cancellable timer parking. Clock observation follows the host clock policy and
-grants no manual advancement authority. Their persistent builder begins
-aggregate construction and advances it explicitly; it has no blocking endpoints.
+cancellable timer parking. Clock readings follow the host clock policy and
+grant no authority to advance a manual clock. A cooperative callback's
+persistent builder begins aggregate construction and advances it explicitly,
+and it has no blocking endpoints.
 A cooperative operation whose typed handler accepts `*ecl.Finalizer` seals its
 resource when admitted. Earlier admitted work and dependent children settle before
 the callback runs. It constructs and advances its result, then calls `beginCommit`
@@ -99,11 +102,12 @@ after commit preserves the terminal result and joins the remaining bounded work.
 Success or failure leaves admission sealed until the caller closes the resource.
 A finalizer cannot create child resources or acquire streaming endpoints.
 
-Controller ports may declare up to four named `activities`, each carrying a
-handler and its resource byte endpoints. Each endpoint belongs to at most one
-activity. An activity receives `*ecl.Activity`, can use only its declared
-endpoints, and runs independently of operation calls. Returning finishes its
-outputs and rejects subsequent input writes; failures propagate to those streams.
+Controller ports may declare up to four named `activities`, and each activity
+declares a handler and its resource byte endpoints. Each endpoint belongs to
+at most one activity. An activity receives `*ecl.Activity`, can use only its
+declared endpoints, and runs independently of operation calls. When the activity
+returns, its outputs are finished and later input writes are rejected. When
+the activity fails, the failure propagates to those streams.
 `Activity.finishInput` closes producer admission to a resource byte input while
 accepted writer turns and bytes drain. `Activity.stopOutput` immediately stops
 producers on a resource byte output, including admitted blocked writes; readers
@@ -142,7 +146,7 @@ resource-budget rejection using its own input validation and error data. The
 specification supplies typed state, initialization, a bounded `step`, and bounded
 `retire`. Its `RejectedOpen` context exposes input, instance state, work accounting,
 and diagnostics; it cannot create resources, use streams, park, or commit. The
-rejected opening consumes no resource slot and starts no controller. A normal
+rejected opening consumes no resource capacity and starts no controller. A normal
 failure joins its private retirement before returning the error; abandonment
 reserves bounded retirement and retains the instance until that work completes.
 Returning without a reported failure preserves the default capacity error.
@@ -156,8 +160,8 @@ native call restores its operand stack. Native code may raise `` `type ``,
 `` `shape ``, `` `conform ``, `` `overflow ``, `` `domain ``, `` `parse ``, `` `io ``, `` `user ``, or `` `contract ``;
 other error kinds remain reserved to the runtime.
 
-A loaded native module remains loaded for the session. Repeated resolution
-uses its existing registration.
+A loaded native module remains loaded for the rest of the session, and
+repeated resolution uses its existing registration.
 
 Hosts may supply `RuntimeInputs.native_instances` entries containing a module
 name, immutable configuration bytes, a native-memory ceiling, and optional
@@ -184,15 +188,17 @@ retain their host defaults; factory arguments cannot change the policy.
 
 An SDK module can declare `.instance = ecl.Instance(Lifecycle)`. The lifecycle
 provides `State`, `init()`, `initialize(*State, *ecl.InstanceContext)`, and
-`retire(*State, *ecl.InstanceContext)`. Initialization returns `ecl.InstanceResult`
-(`complete`, `pending`, `OutOfMemory`, or `Failed`); retirement returns whether cleanup is complete.
-Each slice obeys `context.consume()`. Initialization may yield before publication;
+`retire(*State, *ecl.InstanceContext)`. Initialization returns
+`ecl.InstanceResult` (`complete`, `pending`, `OutOfMemory`, or `Failed`), and
+retirement returns whether cleanup is complete. Each slice obeys
+`context.consume()`. Initialization may yield before publication, and
 retirement runs even after failed initialization. `context.configuration()`
 borrows immutable bytes until instance retirement. `context.memory()` returns
 an opaque, retainable native-storage authority with allocation and consuming
 release operations. Its `allocator()` adapts that same accounted storage to
-`std.mem.Allocator` for native dependencies, with alignment up to 64 bytes;
-it does not expose the interpreter's allocator or permit heap-value construction. Allocations must be released through their issuing authority
+`std.mem.Allocator` for native dependencies, with alignment up to 64 bytes.
+It does not expose the interpreter's allocator or permit heap-value
+construction. Allocations must be released through their issuing authority
 before final retirement. Callback and controller `instance(Instance)` access
 checks the declared type's identity and returns only that module's state.
 Concurrent callbacks must synchronize their shared extension state.
@@ -201,7 +207,7 @@ must release its existing storage without allocating.
 
 Native modules may declare typed port kinds with persistent private state.
 The SDK's `Port` spec declares named endpoints and operations. Each operation
-carries its handler, documentation, lane, and enabled exchange endpoints.
+declares its handler, documentation, lane, and enabled exchange endpoints.
 Adding a kind to `module.ports` exports its declared selector bindings; factories
 are exported explicitly with `ecl.factory`. A declaration's optional `name`
 overrides its public spelling. Bindings are ordinary opaque ECL values with
@@ -249,7 +255,7 @@ dictionaries, and copies permitted input capabilities without exposing ECL
 storage. Builder methods settle construction and validation in bounded host
 steps before returning; authors use ordinary `try` expressions.
 `byteList` constructs a list of integer bytes from a copied chunk of at most
-64 KiB, occupying one construction slot. Larger symbols use `beginSymbol` with
+64 KiB, occupying one construction stack position. Larger symbols use `beginSymbol` with
 the total UTF-8 byte count, `symbolChunk` with at most 256 bytes per call, and
 `endSymbol`. Chunks may split a UTF-8 sequence; completion validates the complete
 symbol. Until completion, only further chunks or `clear` are accepted. Partial
@@ -322,24 +328,27 @@ resource failure.
 Cancelling queued work removes only that operation. Active cancellation closes
 the resource by default. A kind may instead support recovery: its interrupted
 controller must acknowledge reusable state and finish before the lane executes
-more work. Missing acknowledgement closes the resource and cancels all lanes. Explicit close is
-idempotent and waits for cleanup. Scope closure also waits for cleanup, and
+more work. Missing acknowledgement closes the resource and cancels all lanes.
+Explicit close is idempotent and waits for cleanup. Closing the owning task
+scope also waits for cleanup, and
 `@give` transfers ownership atomically without interrupting active work.
 
 Kinds belong to a loaded module instance, not to a textual name. A mismatched
-kind raises `` `type ``; operations on closed ports raise `` `io ``. Retained closed
-ports remain opaque identities. Tasks and modules are unsupported native inputs.
+kind raises `` `type ``, and an operation on a closed port raises `` `io ``.
+A retained closed port remains an opaque identity. Tasks and modules are not
+supported as native inputs.
 
 The default Session limits are 64 live native ports, 16 admitted operations per
 port (including the active one), and 64 KiB for each request and response ring.
 The runtime validates native port limits at construction:
 live capacity is 1–4096, operation capacity is 1–256,
 and ring capacity is 1 byte–16 MiB. Invalid limits reject Session initialization.
-Creation beyond live capacity raises `` `domain ``; operations wait for admission
-when their lane is full. The operation budget is partitioned across lanes,
-reserving at least one slot for each; creation fails with `` `domain `` when the
-budget cannot cover the declared lanes. Idle capacity is not borrowed across
-lanes. Forced close interrupts all lanes and waits for terminal cleanup.
+Creation beyond live capacity raises `` `domain ``, and operations wait for
+admission when their lane is full. The operation budget is partitioned across
+lanes, with at least one operation reserved for each lane, and creation fails with
+`` `domain `` when the budget cannot cover the declared lanes. A lane never
+uses another lane's idle capacity. Forced close interrupts all lanes and waits
+for terminal cleanup.
 A kind may register an optional `shutdown` callback. `port.shutdown` invokes it
 once on an independent control lane and waits for all callbacks and cleanup.
 It may overlap operation callbacks; `cancel` must interrupt its backend waits.
@@ -364,10 +373,10 @@ mutating values. Tokens expire with their invocation and cannot select failures
 in another invocation. Ordinary callbacks cannot prepare or select alternatives.
 
 Instance port policy also bounds structured message bytes and nodes separately
-from builder stack slots. Factory and operation requests and native results use
+from builder stack positions. Factory and operation requests and native results use
 that instance's immutable grant. Copying a validated aggregate uses one stack
-slot regardless of its node count. Defaults remain 64 KiB, 4096 nodes, and 4096
-construction slots for ordinary extensions. ECL requests cannot replace a grant.
+position regardless of its node count. Defaults remain 64 KiB, 4096 nodes, and 4096
+construction stack positions for ordinary extensions. ECL requests cannot replace a grant.
 These resource limits do not sandbox native code.
 
 Opening a shared library executes machine code before ECL validates its
@@ -375,8 +384,8 @@ descriptor. Every directory used for native loading is a trusted-code
 boundary.
 
 A configured module is still found and loaded like any other native module,
-when it is first called; the configuration applies to the instance that load
-initializes.
+when it is first called. The configuration applies to the instance that this
+load initializes.
 
 ## Process execution
 
@@ -455,7 +464,7 @@ can then be bound again, as can a port that a closed connection left in
 Accepting connections, reading, and writing are inside the contract.
 `net.accept` parks until a peer connects and returns a connection port owned
 by the accepting unit's task scope; a connection is taken from the kernel
-backlog only while an accept is outstanding and a live-connection slot is
+backlog only while an accept is outstanding and a live-connection permit is
 free. `net.read` and `net.write` exchange exact byte lists through bounded
 queues of the host capacities, parking on readiness without holding a worker;
 `net.peer-address` and `net.local-address` report both ends. `net.close` on a
@@ -467,12 +476,13 @@ connection remains provisionally owned by its exchange until result publication
 and is independent of the listener after acceptance.
 
 The live-connection maximum bounds descriptors and backend controllers per
-Session: at the maximum `net.accept` waits, leaving
-the peer in the kernel backlog, and proceeds when a connection closes; a
-waiting accept holds no slot. The listener maximum is refused as `` `domain ``.
-Controller failures use the common port error contract. Zero for any limit is a Session construction
-error. TLS and protocol framing remain outside this contract; they belong to
-the protocol modules built over a connection.
+Session. At the maximum, `net.accept` waits and leaves the peer in the kernel
+backlog, and it proceeds when a connection closes. A waiting accept holds no
+permit. A listener beyond the listener maximum is refused with `` `domain ``.
+Controller failures use the common port error contract. A zero value for any
+limit makes Session construction fail. TLS and protocol framing remain
+outside this contract, because they belong to the protocol modules built over
+a connection.
 
 ## Clocks
 
@@ -481,20 +491,20 @@ from pure conversion. `time` is pure and available everywhere. `clock` reads
 the scheduler's monotonic clock and the process realtime clock.
 
 Monotonic time belongs to the scheduler and always exists. Ordinary execution
-uses the process's awake clock. Internal tests can select a
-manual clock that starts at zero and moves only when the test advances it
-through the Session by whole milliseconds. An advance that would carry the
-reading past the int range is refused and leaves the reading unchanged, so
-the manual clock never wraps or runs backwards. Every deadline —
-`clock.sleep`, `task.await-for`, and any future timed wait — captures its absolute
-instant on that one clock before registering any timer state; an instant the
-clock could never report is refused with `` `overflow `` instead of being
-registered, and the timer thread reconsiders its heap on every advance. Under a manual clock no wait, wake, or `clock.now` sample
-touches host time, so a test can drive sleeping programs to exact
-instants; a sleeping unit is never woken early, and one is never woken at all
-unless the clock reaches its deadline or it is cancelled. Evaluated code
-cannot advance a clock or discover which source it runs on beyond observing
-the readings.
+uses the process's awake clock. Internal tests can select a manual clock,
+which starts at zero and moves only when the test advances it through the
+Session by whole milliseconds. An advance that would move the reading past
+the int range is refused and leaves the reading unchanged, so the manual
+clock never wraps or runs backwards. Every deadline (`clock.sleep`,
+`task.await-for`, and any future timed wait) captures its absolute instant on
+that one clock before it registers any timer state. A deadline at an instant
+that the clock could never report is refused with `` `overflow `` instead of
+being registered, and the timer thread checks its heap again on every
+advance. Under a manual clock, no wait, wake, or `clock.now` sample reads host
+time, so a test can drive sleeping programs to exact instants. A sleeping unit
+is never woken early, and it is never woken at all unless the clock reaches
+its deadline or the unit is cancelled. Evaluated code cannot advance a clock,
+and it can learn nothing about the clock's source beyond the readings.
 
 Wall-clock time always exists. `clock.unix` reads the process realtime clock.
 Internal tests may fix it at one Unix millisecond value or anchor a base value
@@ -503,7 +513,7 @@ verification time or permissions; they have no CLI options.
 
 Time zones, locale-sensitive formatting, leap-second tables, timers that run
 callbacks, and periodic scheduling are outside this contract. Process
-deadlines ( timeout-ms ) use the same scheduler clock through `task.await-for`.
+deadlines (`timeout-ms`) use the same scheduler clock through `task.await-for`.
 
 ## Host-backed data contracts
 
@@ -589,8 +599,8 @@ decoded response octets as a byte list, which `chars` decodes as UTF-8 text.
 Transfer framing and compressed wire bytes are not exposed.
 
 Request fields set the method, headers, exact body bytes, and redirect policy
-without changing the Session's network authority. POST, PUT, and PATCH admit
-bodies; a nonempty body with another method is `` `domain ``. The optional
+without changing the Session's network authority. POST, PUT, and PATCH accept
+bodies, and a nonempty body with another method raises `` `domain ``. The optional
 `` `follow-redirects `` flag (1 by default) replays a bodiless request at a 3xx
 location, other than for a 304, up to three times and switches to GET after a
 303; with 0 the 3xx response is returned. A request with a body is never
@@ -690,15 +700,17 @@ The command reads these environment variables at startup:
 
 ### Standard input
 
-Standard input is the device `stream.in`, available in `-e` and script-file
-modes: `stream.read` returns what the host has, `stream.read-all` the rest of the
-stream as bytes, and `io.read` or `io.lines` the same as text. An exhausted
-stream reads as `[]` or `""` on every later read. There is no ambient file
-access: file words live in `fs` and act beneath the selected named root or
-directory resource. Standard input carries program source in `ecl -` and in
-non-terminal invocation with no arguments, so `stream.in` raises `` `io `` in those
-modes. `io.stdin` remains as `stream.in io.read`. Standard output and error are
-`stream.out` and `stream.err`; `io.print` and `io.eprint` write text through them.
+Standard input is the device `stream.in`, which is available in `-e` and
+script-file modes. `stream.read` returns the bytes that the host has
+available, `stream.read-all` returns the rest of the stream as bytes, and
+`io.read` or `io.lines` returns the same data as text. After the stream is
+exhausted, every later read returns `[]` or `""`. There is no ambient file
+access: file words belong to `fs` and act beneath the selected named root or
+directory resource. In `ecl -`, and in a non-terminal invocation with no
+arguments, standard input contains the program source, so `stream.in` raises
+`` `io `` in those modes. `io.stdin` is equivalent to `stream.in io.read`.
+Standard output and standard error are `stream.out` and `stream.err`, and
+`io.print` and `io.eprint` write text through them.
 
 ### REPL
 

@@ -1,5 +1,6 @@
 ### module pkg.resolution
-# Portable project locks. Generations retain these same resolution bytes.
+# Portable project locks. Ordinary synchronization keeps an existing lock's
+# exact bytes.
 (
  ### defp require
  (condition -- : "Reject inconsistent portable resolution data.")

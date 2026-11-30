@@ -1,4 +1,5 @@
-//! Typed native resource declarations and host-owned controller exchanges.
+//! The SDK's typed declarations of native ports, and the controller
+//! interface that a port's handlers use. The host owns every exchange.
 const abi = @import("ecl-native-abi");
 const capability = @import("capability.zig");
 
@@ -51,9 +52,11 @@ fn require(status: abi.ControllerStatus) ControllerError!void {
     };
 }
 
-/// A borrowed controller endpoint has a statically fixed issuer, owner and
-/// direction. Its opaque context expires when the invoking controller returns.
-/// Acquiring it validates the issuing resource and operation endpoint set.
+/// Returns the type of a borrowed controller endpoint. The endpoint's issuer,
+/// owner, and direction are fixed at compile time. Its opaque context becomes
+/// invalid when the invoking controller returns. `Controller.endpoint` checks
+/// the issuing resource and the operation's endpoint set before it returns
+/// one.
 pub fn Endpoint(comptime P: type, comptime endpoint_name: P.Endpoints.Name) type {
     const spec = P.Endpoints.get(endpoint_name);
     const id = P.Endpoints.id(endpoint_name);
@@ -83,8 +86,9 @@ pub fn Endpoint(comptime P: type, comptime endpoint_name: P.Endpoints.Name) type
                 }
             },
             .output => opaque {
-                /// Success accepts the complete slice. Failure may leave an
-                /// accepted prefix; callers must not automatically retry it.
+                /// Writes `bytes`. On success, the host has accepted the whole
+                /// slice. On failure, the host may have accepted a prefix, so
+                /// the caller must not retry the write automatically.
                 pub fn write(self: *@This(), bytes: []const u8) ControllerError!void {
                     const owned = Access.state(self);
                     try require(owned.table.write_bytes(owned.context, owner, id, bytes.ptr, bytes.len));
@@ -97,14 +101,17 @@ pub fn Endpoint(comptime P: type, comptime endpoint_name: P.Endpoints.Name) type
     }
     return switch (spec.direction) {
         .input => opaque {
-            /// Append a reply sender to the current builder. The capability
-            /// cannot grant output or completion authority.
+            /// Appends a reply sender for this endpoint to the current
+            /// builder. The sender grants no authority to write output or to
+            /// complete the operation.
             pub fn reply(self: *@This()) ControllerError!void {
                 const controller: *Controller = @ptrCast(self);
                 try controller.builder().apply(.{ .action = .reply_endpoint, .owner = owner, .endpoint = id });
             }
-            /// Success owns one message in the controller's received slot;
-            /// null is stable EOF. An unconsumed message rejects another read.
+            /// Receives one message, which the controller then holds, and
+            /// returns a view of it, or null at end of file. After end of file,
+            /// every later call also returns null. While a received message has
+            /// not been consumed, another receive fails.
             pub fn receive(self: *@This()) ControllerError!?*const MessageView {
                 const owned = Access.state(self);
                 const result = owned.table.receive_event(owned.context, owner, id);
@@ -115,13 +122,15 @@ pub fn Endpoint(comptime P: type, comptime endpoint_name: P.Endpoints.Name) type
             }
         },
         .output => opaque {
-            /// Consumes this controller's completed builder only on success.
+            /// Sends the controller's completed message. The builder's message
+            /// is consumed only on success.
             pub fn send(self: *@This()) ControllerError!void {
                 const controller: *Controller = @ptrCast(self);
                 const builder = controller.builder();
                 try builder.apply(.{ .action = .send, .owner = owner, .endpoint = id });
             }
-            /// Consumes the current received message only on success.
+            /// Forwards the current received message. The message is consumed
+            /// only on success.
             pub fn forward(self: *@This()) ControllerError!void {
                 const owned = Access.state(self);
                 if (!owned.table.forward_message(owned.context, owner, id))
@@ -134,8 +143,9 @@ pub fn Endpoint(comptime P: type, comptime endpoint_name: P.Endpoints.Name) type
     };
 }
 
-/// Controller-local read-only view. Borrowed text and this view last until the
-/// next view lookup or controller return. Port values expose only their kind.
+/// A read-only view of a value, local to the controller. The view and any text
+/// it returns stay valid until the next view lookup or until the controller
+/// returns. A port value exposes only its kind.
 pub const MessageView = opaque {
     fn wire(self: *const MessageView) *const abi.ValueView {
         return @ptrCast(@alignCast(self));
@@ -167,11 +177,14 @@ pub const MessageView = opaque {
     }
 };
 
-/// A controller-local construction stack. Scalars append values; list and
-/// dictionary replace the last values with one aggregate. Methods finish their
-/// bounded host steps without entering ECL. Borrowed input/text lasts through
-/// the method call. A failed send/result retains the finished message; success
-/// consumes it and leaves the builder empty. Controller return discards it.
+/// A stack for constructing a message, local to the controller. The scalar
+/// methods push values, and `list` and `dictionary` replace the last values
+/// with one aggregate. Each method finishes its bounded host steps before it
+/// returns, and never runs ECL code. Input and text passed to a method are
+/// used only during that call. When `send` or `result` fails, the builder
+/// keeps the finished message. When it succeeds, it consumes the message and
+/// leaves the builder empty. When the controller returns, the host discards
+/// the builder's contents.
 pub const MessageBuilder = opaque {
     fn state(self: *MessageBuilder) *ControllerState {
         return @ptrCast(@alignCast(self));
@@ -192,15 +205,17 @@ pub const MessageBuilder = opaque {
     pub fn symbol(self: *MessageBuilder, bytes: []const u8) ControllerError!void {
         return self.apply(.{ .action = .scalar, .scalar = capability.Scalar.symbol(bytes).wire });
     }
-    /// Copy at most 65536 bytes into one integer-byte list. The host owns
-    /// the copy before return; message footprint limits still apply.
+    /// Pushes a list of byte integers copied from `source`, which may hold at
+    /// most 65536 bytes. The host owns the copy before this function returns.
+    /// The message's size limits still apply.
     pub fn byteList(self: *MessageBuilder, source: []const u8) ControllerError!void {
         return self.apply(.{ .action = .bytes, .scalar = .{ .kind = .list, .bytes_ptr = source.ptr, .bytes_len = source.len } });
     }
     pub fn beginSymbol(self: *MessageBuilder, byte_count: usize) ControllerError!void {
         return self.apply(.{ .action = .symbol_start, .scalar = .{ .kind = .int, .bits = byte_count } });
     }
-    /// Append at most 256 bytes. UTF-8 sequences may cross chunk boundaries.
+    /// Appends at most 256 bytes to the symbol that `beginSymbol` started. A
+    /// UTF-8 sequence may cross a chunk boundary.
     pub fn symbolChunk(self: *MessageBuilder, source: []const u8) ControllerError!void {
         return self.apply(.{ .action = .symbol_chunk, .scalar = capability.Scalar.symbol(source).wire });
     }
@@ -215,12 +230,13 @@ pub const MessageBuilder = opaque {
         if (path.len > abi.max_read_path_depth) return error.InvalidValue;
         return self.apply(.{ .action = .copy_received, .path = path.ptr, .depth = @intCast(path.len) });
     }
-    /// Consume the completed configuration and replace it with a new resource.
-    /// Success leaves that child provisionally owned by this exchange until
-    /// ECL claims its result/message. Failure retains the configuration and
-    /// the host cleans up any failed child. Dependent children close and join
-    /// before their issuing parent's backend is destroyed; scope transfer
-    /// never detaches that dependency.
+    /// Replaces the completed configuration at the top of the stack with a new
+    /// child resource of port type `P`. On success, this exchange owns the child
+    /// provisionally until ECL code claims the result or the message that
+    /// contains it. On failure, the builder keeps the configuration, and the
+    /// host cleans up any child that failed. A dependent child closes and
+    /// finishes before its parent's backend is destroyed, and transferring the
+    /// child to another task scope never removes that dependency.
     pub fn child(self: *MessageBuilder, comptime P: type, dependency: ChildDependency) ControllerError!void {
         return self.apply(childRequest(P, dependency));
     }
@@ -238,8 +254,10 @@ pub const MessageBuilder = opaque {
     }
 };
 
-/// Available only on the controller. Streams may block this private thread;
-/// cancellation interrupts host stream waits. No ECL values are accessible.
+/// The interface that a controller handler receives. It is available only on
+/// the controller thread. A stream operation may block that private thread,
+/// and cancellation interrupts the host's stream waits. No ECL values are
+/// accessible through it.
 pub const Controller = opaque {
     pub fn instance(self: *Controller, comptime I: type) ?*I.State {
         const owned = self.state();
@@ -270,56 +288,65 @@ pub const Controller = opaque {
             return error.InvalidValue;
         return @ptrCast(self);
     }
-    /// Borrow the issuing parent's native state when this resource was
-    /// created as its dependent child. A root, independent child, or wrong
-    /// parent kind returns null. The borrow lasts through child cleanup;
-    /// native code must synchronize shared access across controller lanes.
-    /// No ECL value, heap, allocator, or interpreter authority is exposed.
+    /// Returns the parent's native state, borrowed, when this resource was
+    /// created as a dependent child of a resource of port type `P`. For a
+    /// resource with no parent, an independent child, or a parent of another
+    /// kind, it returns null. The pointer stays valid until the child's
+    /// cleanup has finished. Native code must synchronize its own shared
+    /// access across controller lanes. The function exposes no ECL value,
+    /// heap, allocator, or interpreter authority.
     pub fn parent(self: *Controller, comptime P: type) ?*P.StateType {
         comptime if (!@hasDecl(P, "ecl_port_marker")) @compileError("ecl-native: parent requires a declared Port type");
         const owned = self.state();
         const pointer = owned.table.parent_state(owned.context, P.kindIdentity()) orelse return null;
         return @ptrCast(@alignCast(pointer));
     }
-    /// Initialization-only borrow of a same-instance input resource. The host
-    /// owns the lease until initialization completes or this resource retires,
-    /// as selected. Closure stops new loans and joins admitted ones. Neither
-    /// the input value nor its native state may escape the selected lifetime.
+    /// Borrows an input resource of port type `P` from the same instance; it
+    /// may be called only during initialization. The host holds the lease
+    /// until initialization completes or until this resource retires,
+    /// according to `lifetime`. Closing the input resource stops new leases and
+    /// waits for the admitted ones. Neither the input value nor its native state
+    /// may be used after the selected lifetime ends.
     pub fn initializationResource(self: *Controller, comptime P: type, path: []const u64, lifetime: ResourceLeaseLifetime) ResourceLeaseError!*P.StateType {
         const owned = self.state();
         return acquireInitializationResource(P, owned.table.initialization_resource, owned.context, path, lifetime);
     }
-    /// Borrow the issuing parent's state only during initialization. This
-    /// also permits an independent child to take independently owned native
-    /// storage from its parent. Never retain this pointer after initialization;
-    /// use parent() when the child requires a lifetime dependency instead.
+    /// Returns the parent's native state, borrowed only for initialization.
+    /// This also lets an independent child take native storage that the
+    /// parent owns separately. The pointer must not be kept after
+    /// initialization; a child that depends on the parent's lifetime must use
+    /// `parent()` instead.
     pub fn initializationParent(self: *Controller, comptime P: type) ?*P.StateType {
         comptime if (!@hasDecl(P, "ecl_port_marker")) @compileError("ecl-native: parent requires a declared Port type");
         const owned = self.state();
         return @ptrCast(@alignCast(owned.table.initialization_parent(owned.context, P.kindIdentity()) orelse return null));
     }
-    /// Borrowed view of the owned received message; the next view lookup
-    /// invalidates this view. Message ownership is unchanged.
+    /// Returns a borrowed view into the received message that the controller
+    /// owns, or null. The next view lookup invalidates this view. The call does
+    /// not change who owns the message.
     pub fn received(self: *Controller, path: []const u64) ?*const MessageView {
         if (path.len > abi.max_read_path_depth) return null;
         const owned = self.state();
         if (!owned.table.received_message(owned.context, path.ptr, @intCast(path.len), &owned.input_view)) return null;
         return @ptrCast(&owned.input_view);
     }
-    /// Success consumes the received message into the terminal result; failure
-    /// retains it. Completion is still determined by controller return.
+    /// Makes the received message the final result. On success, the result
+    /// takes ownership of the message. On failure, the controller keeps it. The
+    /// operation still completes only when the controller returns.
     pub fn resultMessage(self: *Controller) ControllerError!void {
         const owned = self.state();
         if (!owned.table.result_message(owned.context)) return if (self.cancelled()) error.Cancelled else error.Failed;
     }
-    /// Success consumes the received message and expires its borrowed views.
-    /// InvalidValue means no message was held. Builder copies retain their own values.
+    /// Discards the received message and invalidates its borrowed views. It
+    /// returns `InvalidValue` when no message was held. Values that the builder
+    /// copied from the message keep their own references.
     pub fn discardMessage(self: *Controller) ControllerError!void {
         const owned = self.state();
         if (!owned.table.discard_message(owned.context)) return error.InvalidValue;
     }
-    /// Read configuration during open, or structured parameters during run.
-    /// Dictionary positions alternate key/value. Paths have at most 64 entries.
+    /// Returns a view of the configuration during `open`, or of the structured
+    /// parameters during `run`. In a dictionary, positions alternate between
+    /// key and value. A path has at most 64 steps.
     pub fn input(self: *Controller, path: []const u64) ?*const MessageView {
         if (path.len > abi.max_read_path_depth) return null;
         const owned = self.state();
@@ -329,15 +356,17 @@ pub const Controller = opaque {
     pub fn cancelled(self: *Controller) bool {
         return self.state().table.cancelled(self.state().context);
     }
-    /// Acknowledge that an interrupted operation has restored reusable backend
-    /// state. The lane remains occupied until its handler returns. False means the
-    /// resource is closing, or this invocation has no recoverable cancellation.
+    /// Acknowledges that an interrupted operation has restored the backend to
+    /// a reusable state. The lane stays occupied until its handler returns. It
+    /// returns false when the resource is closing, or when this invocation has
+    /// no cancellation to recover from.
     pub fn acknowledgeCancellation(self: *Controller) bool {
         const value = self.state();
         return value.table.acknowledge_cancellation(value.context);
     }
-    /// Report allocation exhaustion as the runtime OOM outcome. It remains
-    /// observable through completion and endpoints, and cleanup still joins.
+    /// Reports allocation failure as the runtime's out-of-memory outcome. The
+    /// outcome stays visible through completion and through the endpoints, and
+    /// cleanup still waits for every lane.
     pub fn failOutOfMemory(self: *Controller) void {
         const owned = self.state();
         owned.table.fail_allocation(owned.context);
@@ -346,11 +375,12 @@ pub const Controller = opaque {
         const bounded = capability.boundedErrorMessage(message);
         self.state().table.fail(self.state().context, kind, bounded.ptr, @intCast(bounded.len));
     }
-    /// Fail this invocation and retire its resource after controller return.
-    /// The failed exchange retains its accepted output and terminal error;
-    /// outstanding operations and dependent children are then interrupted.
-    /// Native backend work must still be joined before returning. This does
-    /// not synchronously join the resource from its own controller.
+    /// Fails this invocation, and retires its resource after the controller
+    /// returns. The failed exchange keeps the output that was already accepted
+    /// and its final error. Outstanding operations and dependent children are
+    /// then interrupted. The handler must still wait for its native backend
+    /// work before it returns. This function does not wait for the resource
+    /// synchronously, because it runs on the resource's own controller.
     pub fn failResource(self: *Controller, kind: capability.ErrorKind, message: []const u8) void {
         const bounded = capability.boundedErrorMessage(message);
         const owned = self.state();
@@ -358,15 +388,25 @@ pub const Controller = opaque {
     }
 };
 
-/// `init` constructs bounded initial state before publication. `open` precedes
-/// all lane runs, and `deinit` follows their completion. Runs in distinct lanes
-/// may overlap; same-lane runs are FIFO. `cancel` may run concurrently
-/// with `open` or an operation handler: it must be bounded, thread-safe, and interrupt backend
-/// waits. Optional `shutdown` runs independently of operation lanes, stops new
-/// admission, and is joined before `deinit`. It may race operation handlers and `cancel`;
-/// cancellation must interrupt its waits too. Cleanup runs even when `open` fails.
-/// Execution is an exhaustive author choice; neither mode can obtain the
-/// other mode's execution authority through its borrowed context.
+/// Returns the declaration of a native port. The author chooses one of two
+/// execution modes, controller or cooperative, and neither mode can obtain the
+/// other mode's authority through its borrowed context. For a controller
+/// port, the callbacks run in this order:
+///
+/// 1. `init` constructs bounded initial state before the resource is
+///    published.
+/// 2. `open` runs before any lane runs.
+/// 3. Operation handlers run in lanes. Runs in different lanes may overlap,
+///    and runs in the same lane are FIFO.
+/// 4. `deinit` runs after every lane run has completed. Cleanup runs even
+///    when `open` fails.
+///
+/// `cancel` may run concurrently with `open` or with an operation handler, so
+/// it must be bounded and thread-safe, and it must interrupt backend waits.
+/// The optional `shutdown` runs independently of the operation lanes, stops
+/// new admission, and finishes before `deinit`. It may run concurrently with
+/// operation handlers and with `cancel`, so cancellation must interrupt its
+/// waits too.
 pub fn Port(comptime execution: union(enum) { controller: type, cooperative: type }) type {
     return switch (execution) {
         .controller => |Spec| ControllerPort(Spec),
@@ -430,8 +470,9 @@ fn ControllerPort(comptime Spec: type) type {
             return .ordinary;
         }
         pub const name = Spec.name;
-        // A mutable object's address supplies nominal identity even when two
-        // specs have identical names or the linker folds identical callbacks.
+        // The address of a mutable object identifies the port kind. It stays
+        // distinct even when two specs have identical names, or when the
+        // linker merges identical callbacks.
         var kind_identity: u8 = 0;
         const activities = activity_definitions;
         fn kindIdentity() *const anyopaque {
@@ -489,7 +530,8 @@ fn ControllerPort(comptime Spec: type) type {
     };
 }
 
-/// Graceful shutdown controls producer admission without acquiring stream data.
+/// The interface that a graceful `shutdown` callback receives. It can stop
+/// producers from being admitted, but it cannot read or write stream data.
 pub const Shutdown = opaque {
     fn controller(self: *Shutdown) *Controller {
         return @ptrCast(self);
@@ -509,8 +551,9 @@ pub const Shutdown = opaque {
     pub fn failOutOfMemory(self: *Shutdown) void {
         self.controller().failOutOfMemory();
     }
-    /// Stop producer admission while allowing the resource activity to drain
-    /// every accepted byte. This grants no reader or writer endpoint authority.
+    /// Stops admitting producers to the input endpoint `name`, and lets the
+    /// resource activity drain every byte that was already accepted. This
+    /// grants no authority to read or write through an endpoint.
     pub fn finishInput(self: *Shutdown, comptime P: type, comptime name: P.Endpoints.Name) ControllerError!void {
         const spec = comptime P.Endpoints.get(name);
         comptime if (spec.owner != .resource or spec.transport != .bytes or spec.direction != .input)
@@ -520,8 +563,10 @@ pub const Shutdown = opaque {
     }
 };
 
-/// A joined resource activity owns only its declared byte-stream endpoints.
-/// It can supervise native I/O without borrowing an initialization callback.
+/// The interface that a resource activity receives. The resource waits for its
+/// activities to finish before cleanup. An activity owns only the byte-stream
+/// endpoints that it declared, and it can supervise native I/O without
+/// borrowing an initialization callback.
 pub const Activity = opaque {
     fn controller(self: *Activity) *Controller {
         return @ptrCast(self);
@@ -535,15 +580,17 @@ pub const Activity = opaque {
     pub fn fail(self: *Activity, kind: capability.ErrorKind, message: []const u8) void {
         self.controller().fail(kind, message);
     }
-    /// Fail every resource stream while retaining resource operation admission.
-    /// Accepted output precedes the failure; stranded input is discarded.
+    /// Fails every stream of the resource, but the resource still admits
+    /// operations. Readers receive the output that was already accepted before
+    /// they receive the failure. Input that was not yet consumed is discarded.
     pub fn failStreams(self: *Activity, kind: capability.ErrorKind, message: []const u8) void {
         const bounded = capability.boundedErrorMessage(message);
         const owned = self.controller().state();
         owned.table.fail_streams(owned.context, kind, bounded.ptr, @intCast(bounded.len));
     }
-    /// Stop new input writers and let accepted writer turns and bytes drain.
-    /// This grants no access to another activity's stream contents.
+    /// Stops admitting new writers to the input endpoint `name`, and lets the
+    /// writers and bytes that were already accepted drain. This grants no
+    /// access to another activity's stream contents.
     pub fn finishInput(self: *Activity, comptime P: type, comptime name: P.Endpoints.Name) ControllerError!void {
         const spec = comptime P.Endpoints.get(name);
         comptime if (spec.owner != .resource or spec.transport != .bytes or spec.direction != .input)
@@ -551,8 +598,10 @@ pub const Activity = opaque {
         const owned = self.controller().state();
         if (!owned.table.finish_input(owned.context, P.kindIdentity(), P.Endpoints.id(name))) return if (self.cancelled()) error.Cancelled else error.InvalidValue;
     }
-    /// Stop producers immediately, preserving accepted output followed by EOF.
-    /// An admitted blocked write is interrupted; this grants no data access.
+    /// Stops every producer of the output endpoint `name` at once. Readers then
+    /// receive the output that was already accepted, followed by end of file. A
+    /// write that was admitted and is blocked is interrupted. This grants no
+    /// access to stream data.
     pub fn stopOutput(self: *Activity, comptime P: type, comptime name: P.Endpoints.Name) ControllerError!void {
         const spec = comptime P.Endpoints.get(name);
         comptime if (spec.owner != .resource or spec.transport != .bytes or spec.direction != .output)
@@ -606,8 +655,9 @@ fn activityDefinition(comptime State: type, comptime EndpointSet: type, comptime
 pub const CooperativeProgress = enum { completed, yielded, parked };
 const CooperativeState = struct { table: *const abi.CooperativeTable, context: *anyopaque, input_view: abi.ValueView = .{ .kind = .list } };
 
-/// Invocation-local cooperative authority. The ABI table itself withholds
-/// blocking streams, sends, and synchronous child initialization.
+/// The interface that a cooperative callback receives, valid only during one
+/// invocation. The ABI table that backs it has no blocking streams, no
+/// sends, and no synchronous child initialization.
 pub const Cooperative = opaque {
     fn state(self: *Cooperative) *CooperativeState {
         return @ptrCast(@alignCast(self));
@@ -616,15 +666,18 @@ pub const Cooperative = opaque {
         const owned = self.state();
         return owned.table.consume(owned.context, units);
     }
-    /// Session-relative time from the same clock used by park, including
-    /// a host-configured manual clock. This grants no clock mutation authority.
+    /// Returns the Session's monotonic time in milliseconds, from the same
+    /// clock that `park` uses, which may be a manual clock that the host
+    /// configured. This grants no authority to change the clock.
     pub fn monotonicMilliseconds(self: *Cooperative) ControllerError!i64 {
         const owned = self.state();
         const query = owned.table.monotonic_milliseconds orelse return error.InvalidValue;
         return query(owned.context);
     }
-    /// Capture a timer deadline now. Return parked only after this succeeds.
-    /// Cancellation wakes the parked invocation so its private unwind can join.
+    /// Sets a timer deadline `milliseconds` from now, and returns whether it
+    /// succeeded. The callback may return `parked` only after this function
+    /// succeeds. Cancellation wakes the parked invocation, so that its own
+    /// unwinding can finish.
     pub fn park(self: *Cooperative, milliseconds: u63) bool {
         const owned = self.state();
         return owned.table.park(owned.context, milliseconds);
@@ -644,17 +697,20 @@ pub const Cooperative = opaque {
         const owned = self.state();
         return @ptrCast(@alignCast(owned.table.parent_state(owned.context, P.kindIdentity()) orelse return null));
     }
-    /// Initialization-only borrow of a same-instance input resource. The host
-    /// owns the lease until initialization completes or this resource retires,
-    /// as selected. Closure stops new loans and joins admitted ones. Neither
-    /// the input value nor its native state may escape the selected lifetime.
+    /// Borrows an input resource of port type `P` from the same instance; it
+    /// may be called only during initialization. The host holds the lease
+    /// until initialization completes or until this resource retires,
+    /// according to `lifetime`. Closing the input resource stops new leases and
+    /// waits for the admitted ones. Neither the input value nor its native state
+    /// may be used after the selected lifetime ends.
     pub fn initializationResource(self: *Cooperative, comptime P: type, path: []const u64, lifetime: ResourceLeaseLifetime) ResourceLeaseError!*P.StateType {
         const owned = self.state();
         return acquireInitializationResource(P, owned.table.initialization_resource, owned.context, path, lifetime);
     }
-    /// Initialization-only parent borrow, including independently owned
-    /// children. It expires when initialization completes, fails, or is
-    /// cancelled, and must not be retained by operations or cleanup.
+    /// Returns the parent's native state, borrowed only for initialization. An
+    /// independent child may also use it. The pointer becomes invalid when
+    /// initialization completes, fails, or is cancelled, so operations and
+    /// cleanup must not keep it.
     pub fn initializationParent(self: *Cooperative, comptime P: type) ?*P.StateType {
         comptime if (!@hasDecl(P, "ecl_port_marker")) @compileError("ecl-native: parent requires a declared Port type");
         const owned = self.state();
@@ -681,10 +737,12 @@ pub const Cooperative = opaque {
     }
 };
 
-/// Scalar writes complete immediately. Symbol, copy, and aggregate commands
-/// begin bounded construction; advance must finish them before another command.
-/// Symbols contain at most 256 bytes. Construction survives callback yields and
-/// its owner retires it on every completion or cancellation path.
+/// A message builder for cooperative callbacks. A scalar method completes at
+/// once. A symbol, copy, or aggregate method only begins bounded construction,
+/// and `advance` must finish that construction before the next method call.
+/// A symbol passed to `symbol` holds at most 256 bytes. Construction survives
+/// callback yields, and its owner retires it on every path that completes or
+/// cancels the operation.
 pub const CooperativeBuilder = opaque {
     fn state(self: *CooperativeBuilder) *CooperativeState {
         return @ptrCast(@alignCast(self));
@@ -705,15 +763,17 @@ pub const CooperativeBuilder = opaque {
     pub fn symbol(self: *CooperativeBuilder, bytes: []const u8) ControllerError!void {
         return self.apply(.{ .action = .scalar, .scalar = capability.Scalar.symbol(bytes).wire });
     }
-    /// Copy at most 65536 bytes into one integer-byte list. The host owns
-    /// the copy before return; message footprint limits still apply.
+    /// Pushes a list of byte integers copied from `source`, which may hold at
+    /// most 65536 bytes. The host owns the copy before this function returns.
+    /// The message's size limits still apply.
     pub fn byteList(self: *CooperativeBuilder, source: []const u8) ControllerError!void {
         return self.apply(.{ .action = .bytes, .scalar = .{ .kind = .list, .bytes_ptr = source.ptr, .bytes_len = source.len } });
     }
     pub fn beginSymbol(self: *CooperativeBuilder, byte_count: usize) ControllerError!void {
         return self.apply(.{ .action = .symbol_start, .scalar = .{ .kind = .int, .bits = byte_count } });
     }
-    /// Append at most 256 bytes. UTF-8 sequences may cross chunk boundaries.
+    /// Appends at most 256 bytes to the symbol that `beginSymbol` started. A
+    /// UTF-8 sequence may cross a chunk boundary.
     pub fn symbolChunk(self: *CooperativeBuilder, source: []const u8) ControllerError!void {
         return self.apply(.{ .action = .symbol_chunk, .scalar = capability.Scalar.symbol(source).wire });
     }
@@ -730,22 +790,27 @@ pub const CooperativeBuilder = opaque {
     pub fn dictionary(self: *CooperativeBuilder, pairs: u32) ControllerError!void {
         return self.apply(.{ .action = .dictionary, .count = pairs });
     }
-    /// Operation completion also advances pending result publication.
+    /// Makes the finished message the operation's result. When the operation
+    /// completes, the host also advances any pending publication of the result.
     pub fn result(self: *CooperativeBuilder) ControllerError!void {
         return self.apply(.{ .action = .result });
     }
     pub fn clear(self: *CooperativeBuilder) ControllerError!void {
         return self.apply(.{ .action = .clear });
     }
-    /// Begin replacing the top configuration with a provisionally owned child.
-    /// Advance validates, initializes, and waits without blocking a controller.
-    /// Failure retains private construction for joined cleanup.
+    /// Begins replacing the configuration at the top of the stack with a child
+    /// resource of port type `P`, which this exchange owns provisionally.
+    /// `advance` then validates and initializes the child, and waits for it,
+    /// without blocking a controller thread. On failure, the builder keeps its
+    /// private construction state until cleanup.
     pub fn child(self: *CooperativeBuilder, comptime P: type, dependency: ChildDependency) ControllerError!void {
         return self.apply(childRequest(P, dependency));
     }
-    /// Propagate yielded or parked progress from the callback. Only completed
-    /// permits the next construction command. Child parking owns a registered
-    /// readiness wait and does not poll or require a timer.
+    /// Advances the construction that the last method began. The callback must
+    /// return `yielded` or `parked` when this function does. Only `completed`
+    /// allows the next construction method. While a child is being
+    /// initialized, parking uses a registered readiness wait, so it neither
+    /// polls nor needs a timer.
     pub fn advance(self: *CooperativeBuilder) ControllerError!CooperativeProgress {
         const owned = self.state();
         return switch (owned.table.build_message(owned.context, &.{ .action = .advance })) {
@@ -766,11 +831,13 @@ fn applyBuild(table: anytype, context: *anyopaque, request: *const abi.MessageBu
     };
 }
 
-/// A sealing callback runs only after earlier work and dependent children join.
-/// Prepare and advance the complete result before requesting commit authority.
-/// Immutable failure alternative owned by one finalizer invocation. The token
-/// may be retained only until that operation's joined retirement completes.
+/// A token for a failure that one finalizer invocation prepared in advance.
+/// The failure cannot change after it is prepared. The token may be kept only
+/// until the operation's retirement completes.
 pub const PreparedFailure = opaque {};
+/// The interface that a finalizer callback receives. A finalizer runs only
+/// after earlier work and dependent children have finished. It must prepare
+/// and advance the complete result before it calls `beginCommit`.
 pub const Finalizer = opaque {
     fn cooperative(self: *Finalizer) *Cooperative {
         return @ptrCast(self);
@@ -802,9 +869,10 @@ pub const Finalizer = opaque {
     pub fn builder(self: *Finalizer) *FinalizerBuilder {
         return @ptrCast(self);
     }
-    /// Consume the diagnostic dictionary at the builder top into a prepared
-    /// failure alternative. Advance construction before obtaining its token.
-    /// At most 32 alternatives may be prepared by one finalizer invocation.
+    /// Turns the diagnostic dictionary at the top of the builder into a
+    /// prepared failure. The finalizer must advance construction before it
+    /// obtains the failure's token with `preparedFailure`. One finalizer
+    /// invocation may prepare at most 32 failures.
     pub fn prepareFailure(self: *Finalizer, kind: capability.ErrorKind, message: []const u8) ControllerError!void {
         const bounded = capability.boundedErrorMessage(message);
         return self.cooperative().builder().apply(.{ .action = .prepare_failure, .count = @backingInt(kind), .scalar = capability.Scalar.symbol(bounded).wire });
@@ -814,8 +882,9 @@ pub const Finalizer = opaque {
         const query = owned.table.prepared_failure orelse return error.InvalidValue;
         return @ptrCast(query(owned.context) orelse return error.InvalidValue);
     }
-    /// Select an already prepared failure after beginCommit. This performs no
-    /// allocation and accepts only a token issued by this invocation.
+    /// Selects a failure that was already prepared, after `beginCommit`. This
+    /// does not allocate, and it accepts only a token that this invocation
+    /// issued.
     pub fn failPrepared(self: *Finalizer, failure: *const PreparedFailure) ControllerError!void {
         const owned = self.cooperative().state();
         const select = owned.table.select_failure orelse return error.InvalidValue;
@@ -827,8 +896,10 @@ pub const Finalizer = opaque {
     }
 };
 
-/// Capability-free result construction. Finalizers cannot create descendants or
-/// transport endpoints; committing freezes further result mutation at the host.
+/// The result builder for a finalizer. It can build only values that contain
+/// no ports: a finalizer cannot create descendants or transport endpoints.
+/// After the commit begins, the host refuses every further change to the
+/// result.
 pub const FinalizerBuilder = opaque {
     fn builder(self: *FinalizerBuilder) *CooperativeBuilder {
         return @ptrCast(self);
@@ -983,7 +1054,8 @@ fn validateCooperativeHandler(comptime State: type, comptime handler: anytype) v
         @compileError("ecl-native: cooperative handler requires resource state and cooperative context");
 }
 
-/// Bounded, capability-free diagnostic construction. Seal before failing.
+/// A builder for diagnostic data, with bounded size and no ports. The
+/// controller must call `seal` before it reports the failure.
 pub const ErrorDataBuilder = opaque {
     fn builder(self: *ErrorDataBuilder) *MessageBuilder {
         return @ptrCast(self);
@@ -1029,7 +1101,8 @@ pub const ErrorDataBuilder = opaque {
     }
 };
 
-/// Bounded, capability-free diagnostic construction. Seal before failing.
+/// A builder for diagnostic data, with bounded size and no ports. The callback
+/// must call `seal` before it reports the failure.
 pub const CooperativeErrorDataBuilder = opaque {
     fn builder(self: *CooperativeErrorDataBuilder) *CooperativeBuilder {
         return @ptrCast(self);
@@ -1081,8 +1154,9 @@ pub const CooperativeErrorDataBuilder = opaque {
 pub const RejectionProgress = enum { yielded, completed };
 pub const RejectionResult = ControllerError!RejectionProgress;
 
-/// An already rejected opening may report module-specific validation and
-/// admission diagnostics. This capability cannot create or acquire resources.
+/// The interface for an opening that was already rejected. Through it, the
+/// module may report its own validation and admission diagnostics. It cannot
+/// create or acquire resources.
 pub const RejectedOpen = opaque {
     fn cooperative(self: *RejectedOpen) *Cooperative {
         return @ptrCast(self);

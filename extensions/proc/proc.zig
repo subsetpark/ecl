@@ -1,6 +1,38 @@
 // zlint-disable homeless-try suppressed-errors -- zlint 0.9.1 cannot resolve SDK error unions or scope suppression to individual lines.
 // Zig validates callback signatures. Teardown deliberately ignores endpoint/wait errors to join the child and drain activities.
-//! Bundled subprocess service authored only against the public native SDK.
+//! The bundled subprocess port. It uses only the public native SDK.
+//!
+//! Each child is spawned as the leader of a new process group, and its
+//! environment is exactly the one that the process specification supplies.
+//! Four activities run beside the controller. `input`, `output`, and `errors`
+//! each move one pipe through its bounded endpoint, so a full endpoint pauses
+//! only the pipe that feeds it. `supervisor` (handler `supervise`) owns the
+//! process group.
+//!
+//! The supervisor ends the group in this order, which `GroupPhase` records:
+//!
+//! 1. It detects that the leader has exited with `waitid(..., WNOWAIT)`, which
+//!    leaves the leader unreaped (`running`).
+//! 2. It sends SIGTERM to the whole group and starts a grace period (`grace`).
+//! 3. When the grace period ends, it sends SIGKILL to the group (`killed`).
+//! 4. Only then does it reap the leader (`reaping`, then `reaped`).
+//!
+//! A `terminate` request starts step 2 early, and a `kill` request sends
+//! SIGKILL at once. In both cases the leader is still reaped only after step 1.
+//!
+//! An unreaped leader keeps its PID reserved, so the group id cannot be reused
+//! by an unrelated process while the supervisor still sends signals to it.
+//! Reaping the leader therefore never cuts short the cleanup of its
+//! descendants.
+//!
+//! A stop request comes from cancellation (`kill`), from shutdown
+//! (`terminate`), or from the `terminate` and `kill` operations. After a stop
+//! request, the output activities discard what they read, and the supervisor
+//! finishes the input endpoint and stops both output endpoints. The `wait`
+//! operation returns once the leader is reaped and the input activity has
+//! finished, without waiting for output readers, so a write failure on the
+//! child's stdin is still reported after the exit status is known. Shutdown
+//! waits until the supervisor has joined.
 const std = @import("std");
 const builtin = @import("builtin");
 const ecl = @import("ecl-native");
@@ -23,10 +55,12 @@ pub const Limits = struct {
     }
 };
 
-/// Serializes immutable startup inputs before a Session can observe subsequent
-/// host mutations. The returned bytes belong to the caller on success; failure
-/// retains every input. A child's environment is never part of this
-/// configuration: each specification supplies its child's complete environment.
+/// The port's startup configuration. `encode` serializes the startup inputs
+/// while the Session is being created, before the Session can observe any
+/// later change to the host's state. On success, the caller owns the returned bytes. On failure,
+/// the caller keeps every input. A child's environment is never part of this
+/// configuration, because each process specification supplies its child's
+/// complete environment.
 pub const Configuration = struct {
     const header_bytes = 8 * 8;
     const format = 2;
@@ -148,9 +182,10 @@ const Text = struct {
 };
 const EnvironmentEntry = struct { name: Text, value: Text };
 
-/// The same resumable parser serves controller initialization and rejected
-/// admission. Every partial string and collection is owned until retirement;
-/// no scratch MessageView survives another SDK lookup.
+/// A resumable parser for a process specification. Both controller
+/// initialization and the diagnostics of a rejected admission use it. The
+/// parser owns every partially built string and collection until it is
+/// retired. No temporary `MessageView` is used after a later SDK lookup.
 const RequestParser = struct {
     memory: *const ecl.NativeMemory,
     executable: ?Text = null,
@@ -211,8 +246,9 @@ const RequestParser = struct {
             .continuation = continuation,
         } };
     }
-    /// One bounded structural step. Semantic validation intentionally follows
-    /// admission, matching the original process factory's precedence.
+    /// Performs one bounded step of structural parsing. Semantic validation
+    /// deliberately happens after admission, so an admission failure is
+    /// reported before a semantic error.
     fn step(self: *RequestParser, context: anytype) ecl.ControllerError!Progress {
         if (context.cancelled()) return error.Cancelled;
         switch (self.phase) {
@@ -271,7 +307,8 @@ const RequestParser = struct {
                     text.index += 1;
                     return .pending;
                 }
-                // Copy every payload needed after replacing this union arm.
+                // Copy every payload that is needed after this union variant
+                // is replaced.
                 const output = text.output;
                 const continuation = text.continuation;
                 switch (continuation) {
@@ -301,8 +338,10 @@ const RequestParser = struct {
         }
         return .pending;
     }
-    /// Each call consumes at most two string allocations or one collection.
-    /// The caller keeps the instance pin until this returns true.
+    /// Frees part of the parser's storage, and returns whether it is all
+    /// freed. Each call frees at most two string allocations or one
+    /// collection. The caller must keep its reference to the instance until
+    /// this function returns true.
     fn retire(self: *RequestParser) bool {
         const memory = self.allocator();
         if (self.phase != .retiring) {
@@ -362,12 +401,14 @@ fn lock(mutex: *std.Io.Mutex) void {
 fn unlock(mutex: *std.Io.Mutex) void {
     std.Io.Threaded.mutexUnlock(mutex);
 }
-// Pipe writes must not depend on the process-wide SIGPIPE
-// disposition. Where the descriptor can opt out (Darwin, FreeBSD), no SIGPIPE
-// is generated at all: there a broken-pipe signal may be delivered to any
-// thread, so a per-thread mask cannot contain it. Elsewhere the signal is
-// thread-directed, so mask only the activity thread and consume only newly
-// pending SIGPIPE before restoring the original mask.
+// Pipe writes must not depend on the process-wide SIGPIPE disposition. On a
+// system where a descriptor can opt out (Darwin, FreeBSD), the descriptor is
+// set so that no SIGPIPE is generated at all. This is necessary there because
+// a broken-pipe signal may be delivered to any thread, so a per-thread mask
+// cannot contain it. On other systems the signal is sent to the writing
+// thread, so only the activity thread masks it, and it consumes only a
+// SIGPIPE that became pending during the write before it restores the
+// original mask.
 fn suppressPipeSignal(file: std.Io.File) error{Failed}!void {
     if (!@hasDecl(std.c.F, "SETNOSIGPIPE")) return;
     if (std.c.fcntl(file.handle, std.c.F.SETNOSIGPIPE, @as(c_int, 1)) == -1) return error.Failed;
@@ -436,8 +477,10 @@ const ProcessState = struct {
         };
         return true;
     }
-    /// The same mutex protects the last group signal and the transition that
-    /// authorizes reaping. A waitable leader pins the numeric group identity.
+    /// Sends SIGTERM to the process group and starts the grace period. The same
+    /// mutex protects the last signal sent to the group and the transition that
+    /// permits reaping. While the group leader can still be waited on, the
+    /// numeric group id cannot be reused.
     fn startGrace(self: *ProcessState, group: *Group) void {
         if (group.phase != .running) return;
         if (self.signal(group, .TERM)) {
@@ -484,10 +527,10 @@ const Process = ecl.Port(.{
             .supervisor = .{ .handler = supervise, .endpoints = .{} },
         };
         pub const operations = .{
-            .wait = .{ .doc = "Wait for termination; request [].", .handler = wait, .lane = .wait, .endpoints = .{} },
-            .terminate = .{ .doc = "Request process-group termination; request [].", .handler = terminate, .lane = .control, .endpoints = .{} },
-            .kill = .{ .doc = "Kill the process group; request [].", .handler = kill, .lane = .control, .endpoints = .{} },
-            .capture_limits = .{ .name = "capture-limits", .doc = "Read configured capture limits; request [].", .handler = captureLimits, .lane = .control, .endpoints = .{} },
+            .wait = .{ .doc = "Wait for the process to terminate. The request must be `[]`.", .handler = wait, .lane = .wait, .endpoints = .{} },
+            .terminate = .{ .doc = "Ask the process group to terminate. The request must be `[]`.", .handler = terminate, .lane = .control, .endpoints = .{} },
+            .kill = .{ .doc = "Kill the process group. The request must be `[]`.", .handler = kill, .lane = .control, .endpoints = .{} },
+            .capture_limits = .{ .name = "capture-limits", .doc = "Return the configured capture limits. The request must be `[]`.", .handler = captureLimits, .lane = .control, .endpoints = .{} },
         };
         pub fn init() State {
             return .{};
@@ -580,8 +623,9 @@ const Process = ecl.Port(.{
         }
         pub fn deinit(state: *State) void {
             if (state.group) |group| {
-                // Startup failure can prevent any activity from running. Destruction
-                // owns the same child and consumes unclaimed pipe handles after join.
+                // A startup failure can prevent every activity from running.
+                // Destruction therefore owns the same child, and after the
+                // join it closes the pipe handles that no activity claimed.
                 if (group.phase != .reaped) {
                     _ = state.signal(group, .KILL);
                     group.child.kill(io());
@@ -682,7 +726,8 @@ const Process = ecl.Port(.{
                 const done = state.stdin_done and state.stdout_done and state.stderr_done;
                 unlock(&state.mutex);
                 if (stopping and !stopped_outputs) {
-                    // Cancellation may have closed the endpoint; still join the child.
+                    // Cancellation may have closed the endpoint, so errors are
+                    // ignored, but the child must still be joined.
                     context.finishInput(Process, .stdin) catch {};
                     context.stopOutput(Process, .stdout) catch {};
                     context.stopOutput(Process, .stderr) catch {};
@@ -717,11 +762,13 @@ const Process = ecl.Port(.{
                         group.phase = .{ .reaped = term };
                         state.notify();
                         unlock(&state.mutex);
-                        // A cancelled endpoint needs no further finish, but activities must drain.
+                        // A cancelled endpoint needs no further finish, so the
+                        // error is ignored, but the activities must still drain.
                         context.finishInput(Process, .stdin) catch {};
                     }
                 }
-                // Timeout and cancellation both require another child/stream status check.
+                // After a timeout or a cancellation, the loop checks the
+                // child's status and the streams' status again.
                 state.wake.waitTimeout(io(), .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch {};
             }
         }

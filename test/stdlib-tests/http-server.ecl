@@ -156,7 +156,7 @@
  `render-response test
 
  ### test route
- (-- : "Dispatch on method and pattern, bind :name segments, and answer 405 or 404 otherwise.")
+ (-- : "Dispatch on method and pattern, bind :name segments, and return 405 or 404 otherwise.")
  ({method "GET" path "/users/42"}
   [["GET" "/users/:id" (`params at "id" at)] ["POST" "/users" (pop "posted")]]
   http.server.route

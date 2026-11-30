@@ -1,4 +1,5 @@
-# The child scope owns the resource and exchange, including on failure.
+# The spawned task's scope owns the resource and the exchange, including on
+# failure.
 (
  portprobe.factory [] port.open `resource set
  resource portprobe.rpc [] port.begin `exchange set

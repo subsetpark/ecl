@@ -1,4 +1,6 @@
-//! Session-lifetime ownership and direct lookup for reader provenance tables.
+//! The span archive: it owns the provenance tables that the reader produces,
+//! for the life of the Session, and finds the source span of a code list
+//! by direct lookup.
 const std = @import("std");
 const env = @import("env.zig");
 const value = @import("value.zig");
@@ -41,36 +43,37 @@ const IndexedSpan = struct {
     token_entry: *const reader.SpanTable.Entry,
     source_entry: ?*const reader.SpanTable.Entry,
     container_entry: ?*const reader.SpanTable.Entry,
-    /// `helper` marked this quotation: a word defined with it as its body
-    /// reports its failures at its caller. The mark belongs to the header's
-    /// slot, so it retires with the header and a rebuilt list does not carry
-    /// it.
+    /// Whether `helper` marked this quotation. A word whose body is a marked
+    /// quotation reports its failures at its caller. The mark is stored in
+    /// the header's index entry, so it is retired with the header, and a
+    /// rebuilt list does not have it.
     helper: bool = false,
 };
 
-/// A three-level direct directory keyed by the 24 provenance bits in a heap
-/// header. Each publication allocates at most the fixed pages its exact ID
-/// range touches; lookup is three array reads, independent of source history
-/// and pointer-hash collisions.
+/// A three-level direct index, keyed by the 24 provenance bits in a heap
+/// header. Each publication allocates at most the fixed-size pages that its
+/// range of ids touches. A lookup is three array reads, whatever the history
+/// of sources, and with no hash collisions.
 const HeaderIndex = struct {
     const radix = 256;
     const Leaf = struct {
         headers: [radix]?*value.ListHandle = @splat(null),
         entries: [radix]IndexedSpan,
-        /// Intrusive free list over recycled identities. Retirement is
-        /// allocation-free by construction — it runs on release-domain workers,
-        /// where a failed allocation has no caller to report to — so the link
-        /// lives in the page the identity already occupies rather than in a
-        /// side container.
+        /// The intrusive free list of recycled identities. Retirement must
+        /// not allocate, because it runs on release-domain workers, where a
+        /// failed allocation has no caller to report to. Therefore the link
+        /// is stored in the page that the identity already occupies, instead
+        /// of in a separate container.
         free_next: [radix]u32 = @splat(0),
     };
     const Branch = struct { leaves: [radix]?*Leaf = @splat(null) };
 
     branches: [radix]?*Branch = @splat(null),
     next_identity: u32 = 1,
-    /// Head of the recycled-identity list, or zero. Identities are pushed only
-    /// once their header is destroyed and its slot cleared, so nothing live can
-    /// present a recycled number: the ABA case needs a header that no longer
+    /// The head of the list of recycled identities, or zero. An identity is
+    /// pushed only after its header is destroyed and its entry is cleared.
+    /// Therefore no live header can have a recycled identity, and the ABA
+    /// problem cannot occur, because it would need a header that no longer
     /// exists.
     free_head: u32 = 0,
 
@@ -84,23 +87,25 @@ const HeaderIndex = struct {
         };
     }
 
-    /// The identity a claim would take next, without taking it. Backing pages
-    /// are prepared for this candidate before anything is committed, so a
-    /// rollback never depends on a page that a failure prevented from existing.
+    /// Returns the identity that a claim would take next, without taking it.
+    /// The pages for this candidate are prepared before anything is
+    /// committed, so a rollback never depends on a page that a failure
+    /// prevented from being allocated.
     fn candidate(self: *const HeaderIndex) error{OutOfMemory}!heap.CodeIdentity {
         if (self.free_head != 0) return @fromBackingInt(@intCast(self.free_head));
         if (self.next_identity > heap.max_code_identity) return error.OutOfMemory;
         return @fromBackingInt(@intCast(self.next_identity));
     }
 
-    /// Takes `wanted` if it is still what `candidate` would return. A racing
-    /// claim makes this false, and the owning cursor yields before asking on a
-    /// later advance — losing consumes no identity.
+    /// Takes `wanted` if `candidate` would still return it, and returns
+    /// whether it did. If a concurrent claim took it first, this returns
+    /// false, and the owning cursor yields and asks again on a later advance.
+    /// A failed claim consumes no identity.
     fn claim(self: *HeaderIndex, wanted: heap.CodeIdentity) bool {
         const raw = @backingInt(wanted);
         if (self.free_head == raw) {
-            // Recycled: its page exists by construction, because a slot reaches
-            // the free list only after having been installed.
+            // The identity is recycled. Its page must exist, because an entry
+            // reaches the free list only after it has been installed.
             const branch_index, const leaf_index, const entry_index = coordinates(wanted);
             const leaf = self.branches[branch_index].?.leaves[leaf_index].?;
             std.debug.assert(leaf.headers[entry_index] == null);
@@ -115,9 +120,11 @@ const HeaderIndex = struct {
         return false;
     }
 
-    /// Offers a claimed but uninstalled identity for reuse. Its page exists —
-    /// `candidate` prepared one before the claim — so the free list can always
-    /// take it, with no range arithmetic and no dependence on the frontier.
+    /// Puts a claimed identity that was never installed back on the free
+    /// list.
+    /// Its page exists, because `candidate` prepared it before the claim.
+    /// Therefore the free list can always take the identity, without range
+    /// arithmetic and without depending on `next_identity`.
     fn unclaim(self: *HeaderIndex, identity: heap.CodeIdentity) void {
         const branch_index, const leaf_index, const entry_index = coordinates(identity);
         const leaf = self.branches[branch_index].?.leaves[leaf_index].?;
@@ -126,17 +133,19 @@ const HeaderIndex = struct {
         self.free_head = @backingInt(identity);
     }
 
-    /// Clears one destroyed header's slot and offers its identity for reuse.
-    /// The exact-header check is what makes this safe against a slot that was
-    /// already replaced or never installed.
+    /// Clears the entry of one destroyed header and puts its identity on the
+    /// free list. The function checks that the entry holds this exact
+    /// header, which makes it safe for an entry that was already replaced or
+    /// never installed.
     fn release(self: *HeaderIndex, identity: heap.CodeIdentity, header: *value.ListHandle) void {
         const branch_index, const leaf_index, const entry_index = coordinates(identity);
         const branch = self.branches[branch_index] orelse return;
         const leaf = branch.leaves[leaf_index] orelse return;
         if (leaf.headers[entry_index] != header) return;
         leaf.headers[entry_index] = null;
-        // SAFETY: a null header makes its parallel entry unreachable, and the
-        // slot is initialized again by `set` before that header is republished.
+        // SAFETY: a null header makes its parallel entry unreachable, and
+        // `set` initializes the entry again before a header is published in
+        // it.
         leaf.entries[entry_index] = undefined;
         leaf.free_next[entry_index] = self.free_head;
         self.free_head = @backingInt(identity);
@@ -167,8 +176,8 @@ const HeaderIndex = struct {
         return leaf.entries[entry_index];
     }
 
-    /// Marks the exact header's slot as a helper body, or answers false when
-    /// the header is not indexed.
+    /// Marks the entry of this exact header as a helper body. Returns false
+    /// if the header is not indexed.
     fn markHelper(
         self: *HeaderIndex,
         identity: heap.CodeIdentity,
@@ -192,13 +201,15 @@ const HeaderIndex = struct {
     }
 };
 
-/// Span tables retain their source code roots. Besides keeping definitions'
-/// identity alive, this keeps every header's direct identity valid for the
-/// complete lifetime of its directory entry.
+/// The state of the archive's host-side owner. The span tables hold
+/// references to the outermost code lists of their sources. This keeps the
+/// definitions' identities alive, and it also keeps every header's identity
+/// valid for the whole lifetime of its index entry.
 const SpanArchiveOwnerState = struct {
     host_owner: *heap.HostOwner,
-    /// The receipt belongs to the host-side owner, never to the worker runtime
-    /// that the archive view can reach.
+    /// The receipt of the code retirement registration. It belongs to the
+    /// host-side owner, never to the runtime state that workers reach through
+    /// the archive view.
     code_retirement: heap.HostOwner.CodeRetirementRegistration = .released,
     runtime: *SpanArchiveState,
 };
@@ -210,10 +221,10 @@ const SpanArchiveState = struct {
     first: ?*Entry = null,
     last: ?*Entry = null,
     index: HeaderIndex = .{},
-    /// One identity, held until it is committed to an exact header or given
-    /// back. Abandoning it is the default: the destructor returns it, so no
-    /// path out of a publication can consume identity capacity without
-    /// installing something.
+    /// One identity, held until it is committed to one header or given back.
+    /// By default the identity is given back: `deinit` returns it to the free
+    /// list. Therefore no way out of a publication can use up an identity
+    /// without installing something.
     const IdentityTransaction = struct {
         state: *SpanArchiveState,
         held: ?heap.CodeIdentity,
@@ -246,11 +257,12 @@ const SpanArchiveState = struct {
         }
     };
 
-    /// Acquires one identity whose directory page already exists. Preparation
-    /// happens before the claim and mutates nothing on failure, so a failure
-    /// here leaves the identity space exactly as it found it — there is no
-    /// reserved suffix to lose and no page-dependent rollback. Exactly one
-    /// claim is attempted; a racing loss is `null`, never a local retry loop.
+    /// Acquires one identity whose index page already exists. The page is
+    /// prepared before the claim, and preparation changes nothing on
+    /// failure. Therefore a failure here leaves the identities exactly as
+    /// they were: no reserved identities are lost, and no rollback depends
+    /// on a page. The function attempts exactly one claim. If a concurrent
+    /// claim wins, it returns null; it never retries in a loop.
     fn beginIdentity(
         self: *SpanArchiveState,
         allocator: std.mem.Allocator,
@@ -260,17 +272,19 @@ const SpanArchiveState = struct {
             defer std.Io.Threaded.mutexUnlock(&self.mutex);
             break :wanted try self.index.candidate();
         };
-        try self.ensureIndexSlot(allocator, wanted);
+        try self.ensureIndexPages(allocator, wanted);
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
         if (!self.index.claim(wanted)) return null;
         return .{ .state = self, .held = wanted };
     }
 
-    /// Installs fixed index pages without allocating while the publication
-    /// mutex is held. Concurrent absorbers may race to prepare the same page;
-    /// the loser destroys its unused candidate after the lock is released.
-    fn ensureIndexSlot(
+    /// Ensures that the index pages for `identity` exist. The pages are
+    /// allocated outside the publication mutex and installed while the mutex
+    /// is held, so nothing allocates under the mutex. Concurrent callers may
+    /// both prepare the same page. The caller whose page was not installed
+    /// destroys it after it releases the lock.
+    fn ensureIndexPages(
         self: *SpanArchiveState,
         allocator: std.mem.Allocator,
         identity: heap.CodeIdentity,
@@ -296,8 +310,8 @@ const SpanArchiveState = struct {
             branch_candidate = candidate;
         }
         var leaf_candidate: ?*HeaderIndex.Leaf = try allocator.create(HeaderIndex.Leaf);
-        // SAFETY: a null header makes its parallel entry unreachable, and set
-        // initializes the entry before publishing that exact header.
+        // SAFETY: a null header makes its parallel entry unreachable, and
+        // `set` initializes the entry before it publishes a header there.
         leaf_candidate.?.* = .{ .entries = undefined };
         defer if (leaf_candidate) |candidate| allocator.destroy(candidate);
 
@@ -322,9 +336,10 @@ const SpanArchiveState = struct {
         self.last = entry;
     }
 
-    /// The release domain's O(1) notice that one indexed header is gone. A
-    /// foreign namespace is ignored: a header another archive read is none of
-    /// this one's business, and its identity means nothing here.
+    /// Clears the index entry of one destroyed header. The release domain
+    /// calls it, and it takes constant time. A header from another namespace
+    /// is ignored, because another archive read it, and its identity has no
+    /// meaning in this archive.
     pub fn retireCodeIdentity(
         self: *SpanArchiveState,
         namespace: heap.CodeProvenanceNamespace,
@@ -351,14 +366,15 @@ const SpanArchiveState = struct {
         return self.index.get(identity, header);
     }
 
-    /// Registers `rewritten` under a fresh identity carrying `original`'s span
-    /// record, so a code value that was rebuilt keeps reporting the source it
-    /// was read from. The span entries are archive-owned and shared rather than
-    /// copied; only the identity is new, which keeps the index's one-header-per
-    /// -identity invariant intact.
-    /// `rewritten` is a header the re-scope cursor just built in this
-    /// archive's own namespace and has not published, and `identity` was just
-    /// claimed from this issuer, so the assignment cannot refuse.
+    /// Registers `rewritten` under a new identity, with the span record of
+    /// `existing`. As a result, a code list that was rebuilt still reports
+    /// the source it was read from. The archive owns the span entries, and
+    /// they are shared instead of copied. Only the identity is new, which
+    /// keeps the index's invariant that each identity has one header.
+    ///
+    /// `rewritten` is a header that the relink cursor has just built in this
+    /// archive's own namespace and has not published, and `identity` was
+    /// just claimed from this issuer. Therefore the assignment cannot fail.
     fn aliasIndexed(
         self: *SpanArchiveState,
         identity: heap.CodeIdentity,
@@ -371,9 +387,11 @@ const SpanArchiveState = struct {
         self.index.set(identity, rewritten, existing);
     }
 
-    /// Validation precedes identity reservation and every header/index write.
-    /// Existing identities are accepted only when this exact archive already
-    /// indexes the exact header under that identity.
+    /// Whether `header` may be absorbed into this archive. This validation
+    /// runs before an identity is reserved and before any write to a header
+    /// or to the index. A header that already has an identity is accepted
+    /// only if this archive already indexes this exact header under that
+    /// identity.
     fn validateAbsorptionHeader(
         self: *SpanArchiveState,
         header: *value.ListHandle,
@@ -387,9 +405,11 @@ const SpanArchiveState = struct {
         };
     }
 
-    /// Commits one already-validated span in O(1) under the publication lock.
-    /// Assignment and exact-header membership become visible atomically to
-    /// other absorbers and diagnostic readers.
+    /// Commits one span that has already been validated, in constant time,
+    /// under the publication lock. The identity assignment and the index
+    /// entry become visible together to other absorbers and to diagnostic
+    /// readers. Returns true if the held identity was used, and false if the
+    /// header already had an identity.
     fn commitSpan(
         self: *SpanArchiveState,
         identity: heap.CodeIdentity,
@@ -424,8 +444,8 @@ const SpanArchiveState = struct {
     }
 };
 
-/// Host-side ownership of one archive. Only this capability can register the
-/// retirement callback or tear the archive down; execution receives the
+/// The host-side owner of one archive. Only this owner can register the
+/// retirement callback or tear the archive down. Execution receives the
 /// separate `SpanArchive` view below.
 pub const SpanArchiveOwner = enum(usize) {
     consumed = 0,
@@ -436,8 +456,9 @@ pub const SpanArchiveOwner = enum(usize) {
         return @ptrFromInt(@backingInt(self.*));
     }
 
-    /// One reclamation root has one code provenance owner: a second archive on
-    /// the same host is refused rather than silently replacing the first.
+    /// The errors of `init`. One host owner has one code provenance owner, so
+    /// a second archive on the same host owner is refused
+    /// (`CodeProvenanceTaken`) instead of silently replacing the first.
     pub const InitError = error{ OutOfMemory, CodeProvenanceTaken };
 
     pub fn init(host_owner: *heap.HostOwner) InitError!SpanArchiveOwner {
@@ -465,8 +486,9 @@ pub const SpanArchiveOwner = enum(usize) {
         return @fromBackingInt(@intCast(@intFromPtr(self.privateState().runtime)));
     }
 
-    /// Host-driven synchronous reading returns a host-owned parsed value whose
-    /// blocking teardown needs the same cleanup authority as this owner.
+    /// Reads source synchronously for the host. The host owns the parsed
+    /// result, and tearing it down blocks and needs the same cleanup
+    /// authority as this owner.
     pub fn read(
         self: *const SpanArchiveOwner,
         source_name: []const u8,
@@ -489,9 +511,9 @@ pub const SpanArchiveOwner = enum(usize) {
         const backing = self.privateState();
         const owner_allocator = backing.host_owner.domain().allocator;
         const runtime = backing.runtime;
-        // Nothing may reach the directory once it is being torn down; whatever
-        // retires from here on keeps its slot, which is about to be freed with
-        // the rest of the pages.
+        // Nothing may reach the index while it is being torn down. A header
+        // retired after this point keeps its entry, which is freed with the
+        // rest of the pages.
         backing.host_owner.detachCodeRetirement(&backing.code_retirement);
         std.Io.Threaded.mutexLockUncancelable(&runtime.mutex);
         var current = runtime.first;
@@ -515,8 +537,9 @@ pub const SpanArchiveOwner = enum(usize) {
     }
 };
 
-/// Copyable execution/observation facade. It can read, absorb, locate, and
-/// re-scope, but has no registration, detachment, drain, or destruction API.
+/// A copyable view of the archive for execution. It can read, absorb, find
+/// spans, and relink, but it has no operations to register, detach, drain,
+/// or destroy the archive.
 pub const SpanArchive = enum(usize) {
     invalid = 0,
     _,
@@ -538,10 +561,11 @@ pub const SpanArchive = enum(usize) {
         return self.privateState().identity_issuer.constructionNamespace();
     }
 
-    /// Records that `rewritten` is a re-scoped copy of `existing`'s source
-    /// text, so an error raised inside a module body still reports where it
-    /// was read from. Private: the only caller is `RescopeCursor`, and the
-    /// header is the one it just built.
+    /// Records that `rewritten` is a relinked copy of the source text of
+    /// `existing`, so that an error raised inside a module body still reports
+    /// where the body was read from. The function is private because its only
+    /// caller is `RelinkCursor`, and the header is the one that the cursor
+    /// just built.
     fn publishSpans(
         self: *SpanArchive,
         existing: IndexedSpan,
@@ -554,45 +578,54 @@ pub const SpanArchive = enum(usize) {
         return .published;
     }
 
-    /// The source spans recorded for `header`, when the reader wrote it or it
-    /// is a re-scoped copy of text the reader wrote.
+    /// Returns the source spans recorded for `header`, if the reader built it
+    /// or it is a relinked copy of a list that the reader built.
     fn projection(self: *const SpanArchive, header: *value.ListHandle) ?IndexedSpan {
         return self.privateState().indexed(header);
     }
 
-    /// Re-scopes a module construction body into the image `linker` designates.
-    /// Consuming on success and failure alike: the cursor owns `body` from
-    /// here on, and a failure releases it.
-    pub fn rescopeCursor(
+    /// Creates a cursor that relinks a module construction body into the
+    /// module root that `linker` refers to. Takes ownership of `body` on
+    /// success and on failure: the cursor owns `body` from here on, and a
+    /// failure releases it.
+    pub fn relinkCursor(
         self: *const SpanArchive,
         body: *value.ListHandle,
         linker: env.SymbolLinker,
-    ) error{OutOfMemory}!RescopeCursor {
-        var cursor: RescopeCursor = .{ .archive = self.*, .source = .init(body), .linker = linker };
+    ) error{OutOfMemory}!RelinkCursor {
+        var cursor: RelinkCursor = .{ .archive = self.*, .source = .init(body), .linker = linker };
         errdefer cursor.deinit();
         try cursor.pushCode(body);
         return cursor;
     }
 
-    pub const RescopeProgress = poll.Progress(*value.ListHandle);
+    pub const RelinkProgress = poll.Progress(*value.ListHandle);
 
-    /// A resumable, non-recursive re-scoping of one module body: a copy with
-    /// the image's scope on every symbol occurrence in it, through every
-    /// nested list and dict.
+    /// A resumable, non-recursive relink of one module body. It builds a copy
+    /// in which every word occurrence, in every nested list and dict, is
+    /// linked in the module's root.
     ///
-    /// Two properties are structural rather than reviewed. The frame stack is
-    /// the recursion, so depth costs no native stack; and every frame owns its
-    /// destination builder from the first element, so there is no bulk
-    /// finalizer — publishing a finished container is O(1). Both traversal and
-    /// a dict's index copy draw from one caller-supplied `WorkBudget`, so a
-    /// step cannot spend its slice and then start a second pass.
-    pub const RescopeCursor = struct {
-        /// One in-progress code container. `builder`'s length *is* the
-        /// initialized prefix: retiring it releases exactly the elements
-        /// written so far, so abandonment needs no separate bookkeeping.
+    /// The structure of the cursor guarantees two properties, so they do not
+    /// depend on review:
+    ///
+    /// 1. The frame stack replaces recursion, so nesting depth uses no native
+    ///    stack.
+    /// 2. Every frame owns its destination builder from the first element, so
+    ///    no bulk finishing pass is needed, and publishing a finished
+    ///    container takes constant time.
+    ///
+    /// The traversal and a dict's index copy both charge one `WorkBudget`
+    /// that the caller supplies. Therefore a step cannot spend its budget and
+    /// then start a second pass.
+    pub const RelinkCursor = struct {
+        /// One code list that is being copied. The builder's length is the
+        /// number of initialized elements, so retiring the builder releases
+        /// exactly the elements written so far, and abandoning the frame
+        /// needs no separate bookkeeping.
         const CodeFrame = struct {
             source: *value.ListHandle,
-            /// The source's spans, carried onto the copy for diagnostics.
+            /// The source's spans, which are recorded for the copy so that
+            /// diagnostics can use them.
             spans: ?IndexedSpan,
             output: union(enum) {
                 building: heap.ListBuilder(.generic_spine),
@@ -601,19 +634,20 @@ pub const SpanArchive = enum(usize) {
             position: usize = 0,
         };
 
-        /// One in-progress dict container.
+        /// One dict that is being copied.
         ///
-        /// Re-scoping changes only a symbol's resolution metadata, and neither
-        /// equality nor hashing looks at it, so the copy's hashes are the
-        /// source's hashes: the header is shared and nothing is rehashed or
-        /// compared. A keys or vals list that is not a generic spine cannot
-        /// hold a symbol or a container either, so it is shared too and its half
-        /// of the traversal has nothing to write.
+        /// Relinking changes only a symbol's link, and neither equality nor
+        /// hashing reads the link. Therefore the copy's hashes are the same as
+        /// the source's hashes: the hashes list is shared, and nothing is
+        /// hashed or compared again. A keys list or a values list that is not
+        /// a generic spine cannot hold a symbol or a container either, so it
+        /// is also shared, and that half of the traversal writes nothing.
         const DictFrame = struct {
             source: *value.DictHandle,
             keys: ?heap.ListBuilder(.generic_spine),
             vals: ?heap.ListBuilder(.generic_spine),
-            /// The source's lookup index, copied a budgeted slice at a time.
+            /// The copy of the source's lookup index. It is copied in slices
+            /// that the work budget limits.
             index: ?[]u32 = null,
             copied: usize = 0,
             position: usize = 0,
@@ -641,13 +675,15 @@ pub const SpanArchive = enum(usize) {
 
         archive: SpanArchive,
         source: heap.Owned(*value.ListHandle),
-        /// Links each symbol to its slot in the image the body is becoming.
+        /// The linker that links each word to its cell in the module's
+        /// root.
         linker: env.SymbolLinker,
         frames: std.ArrayList(Frame) = .empty,
 
-        /// Abandons an unfinished re-scope. Every element any frame wrote goes
-        /// back through the release domain, and the sources are untouched.
-        pub fn deinit(self: *RescopeCursor) void {
+        /// Abandons an unfinished relink. Every element that any frame wrote
+        /// is released through the release domain, and the sources are not
+        /// changed.
+        pub fn deinit(self: *RelinkCursor) void {
             const scratch = self.archive.allocator();
             const releases = self.archive.releaseDomain();
             for (self.frames.items) |*frame| frame.retire(scratch, releases);
@@ -657,14 +693,14 @@ pub const SpanArchive = enum(usize) {
         }
 
         pub fn advance(
-            self: *RescopeCursor,
+            self: *RelinkCursor,
             work: *poll.WorkBudget,
-        ) error{OutOfMemory}!RescopeProgress {
+        ) error{OutOfMemory}!RelinkProgress {
             const scratch = self.archive.allocator();
-            // Each step charges the budget for exactly the work it does, so a
-            // budget of one unit performs one element — and an index slice gets
-            // the whole remaining allowance rather than what is left after the
-            // loop has already spent it.
+            // Each step charges the budget for exactly the work it does. As a
+            // result, a budget of one unit processes one element, and an index
+            // slice receives the whole remaining budget, instead of what is
+            // left after the loop has already spent some of it.
             while (!work.exhausted()) {
                 const top = &self.frames.items[self.frames.items.len - 1];
                 const finished = switch (top.*) {
@@ -674,9 +710,9 @@ pub const SpanArchive = enum(usize) {
                 self.frames.items.len -= 1;
                 if (self.frames.items.len == 0) {
                     std.debug.assert(finished == .list);
-                    // Left in a finished state rather than invalidated, so an
-                    // owner still holding the cursor disposes of it exactly as
-                    // it would have on cancellation.
+                    // The cursor is left in a finished state instead of being
+                    // invalidated, so that an owner that still holds the cursor
+                    // disposes of it in the same way as on cancellation.
                     self.frames.deinit(scratch);
                     self.frames = .empty;
                     return .{ .complete = finished.list };
@@ -686,9 +722,10 @@ pub const SpanArchive = enum(usize) {
             return .pending;
         }
 
-        /// One element of a code container, or its O(1) publication.
+        /// Processes one element of a code list, or publishes the finished
+        /// copy in constant time. Returns the copy when it is published.
         fn stepCode(
-            self: *RescopeCursor,
+            self: *RelinkCursor,
             frame: *CodeFrame,
             work: *poll.WorkBudget,
         ) error{OutOfMemory}!?value.Value {
@@ -715,9 +752,11 @@ pub const SpanArchive = enum(usize) {
             return .{ .list = rewritten };
         }
 
-        /// One key, one value, one slice of the index, or the O(1) publication.
+        /// Processes one key, one value, or one slice of the index, or
+        /// publishes the finished dict in constant time. Returns the copy when
+        /// it is published.
         fn stepDictionary(
-            self: *RescopeCursor,
+            self: *RelinkCursor,
             frame: *DictFrame,
             work: *poll.WorkBudget,
         ) error{OutOfMemory}!?value.Value {
@@ -734,8 +773,9 @@ pub const SpanArchive = enum(usize) {
                     const on_key = frame.position % 2 == 0;
                     const builder = if (on_key) &frame.keys else &frame.vals;
                     if (builder.* == null) {
-                        // A shared half has nothing to write; the position still
-                        // costs a unit, so skipping cannot outrun the budget.
+                        // A shared half has nothing to write. The position
+                        // still costs one unit, so that skipping cannot exceed
+                        // the budget.
                         frame.position += 1;
                         return null;
                     }
@@ -766,8 +806,9 @@ pub const SpanArchive = enum(usize) {
                     charge(work);
                     const payload = heap.dictStorageConst(frame.source).payload();
                     var builder = try heap.DictBuilder.init(scratch, entries);
-                    // Past this point nothing can fail, so the shared headers
-                    // are retained here rather than at push time: abandonment
+                    // Nothing can fail after this point, so the references
+                    // to the shared lists are taken here instead of when the
+                    // frame was pushed. As a result, abandoning the frame
                     // before publication has nothing extra to release.
                     const keys = if (frame.keys) |*owned| owned.finish() else share: {
                         heap.incRef(payload.keys);
@@ -788,21 +829,22 @@ pub const SpanArchive = enum(usize) {
             }
         }
 
-        /// The rewritten form of one element, or null when a nested container
-        /// was pushed instead and the parent must wait for it.
+        /// Returns the rewritten form of one element, or null if a frame for
+        /// a nested container was pushed instead, so that the parent must
+        /// wait for it.
         fn rewrite(
-            self: *RescopeCursor,
+            self: *RelinkCursor,
             item: value.Value,
         ) error{OutOfMemory}!?value.Value {
             shared: switch (item) {
-                // The one rewrite: a symbol occurrence inside the body refers to
-                // the image the body is becoming. A lowered locals
-                // operation refers to no slot and keeps its operand; a quoted
-                // occurrence stays quoted under its new link.
-                .symbol => |reference| return if (env.localOperand(reference.slot) != null) item else .{
+                // This is the only rewrite: a word occurrence inside the body
+                // is linked in the module's root. A lowered locals operation
+                // refers to no cell, so it keeps its operand. A quoted
+                // occurrence stays quoted with its new link.
+                .symbol => |reference| return if (env.localOperand(reference.link) != null) item else .{
                     .symbol = .{
                         .name = reference.name,
-                        .slot = (try self.linker.link(reference.name)) | (reference.slot & if (env.isQuoted(reference.slot)) env.quote_flag else 0),
+                        .link = (try self.linker.link(reference.name)) | (reference.link & if (env.isQuoted(reference.link)) env.quote_flag else 0),
                     },
                 },
                 .list => |nested| {
@@ -811,9 +853,10 @@ pub const SpanArchive = enum(usize) {
                     return null;
                 },
                 .dict => |nested| {
-                    // A dict inside the body is body too, which is what makes
-                    // `{'a (k)} 'd setp` behave like `[(k)] 'd setp`. When
-                    // neither half can hold a symbol there is nothing to copy.
+                    // A dict inside the body is also part of the body. This is
+                    // what makes `{'a (k)} 'd setp` behave like
+                    // `[(k)] 'd setp`. If neither half can hold a symbol, there
+                    // is nothing to copy.
                     const payload = heap.dictStorageConst(nested).payload();
                     const rewrite_keys = payload.keys.kind() == .generic_spine;
                     const rewrite_vals = payload.vals.kind() == .generic_spine;
@@ -827,7 +870,7 @@ pub const SpanArchive = enum(usize) {
             return item;
         }
 
-        fn place(self: *RescopeCursor, parent: *Frame, item: value.Value) void {
+        fn place(self: *RelinkCursor, parent: *Frame, item: value.Value) void {
             _ = self;
             switch (parent.*) {
                 .code => |*frame| {
@@ -843,7 +886,7 @@ pub const SpanArchive = enum(usize) {
         }
 
         fn pushCode(
-            self: *RescopeCursor,
+            self: *RelinkCursor,
             source: *value.ListHandle,
         ) error{OutOfMemory}!void {
             const scratch = self.archive.allocator();
@@ -862,7 +905,7 @@ pub const SpanArchive = enum(usize) {
         }
 
         fn pushDictionary(
-            self: *RescopeCursor,
+            self: *RelinkCursor,
             source: *value.DictHandle,
             rewrite_keys: bool,
             rewrite_vals: bool,
@@ -887,10 +930,11 @@ pub const SpanArchive = enum(usize) {
         }
     };
 
-    /// Reader-built lists receive this archive's namespace while still under
-    /// their construction capabilities. The opaque assignment issuer never
-    /// leaves the archive. Worker callers retain this cursor and advance it in
-    /// bounded slices; synchronous host reading belongs to `SpanArchiveOwner`.
+    /// Returns a cursor that reads source into code lists. The reader stores
+    /// this archive's namespace in each list while the list is still being
+    /// constructed. The opaque issuer that assigns identities never leaves
+    /// the archive. Workers keep this cursor and advance it in bounded steps.
+    /// Synchronous reading for the host is done by `SpanArchiveOwner.read`.
     pub fn readCursor(
         self: *const SpanArchive,
         source_name: []const u8,
@@ -916,10 +960,11 @@ pub const SpanArchive = enum(usize) {
         return .initCode(self.allocator(), values, self.provenanceNamespace());
     }
 
-    /// Moves `parsed`'s provenance and source name into the archive and takes
-    /// ownership of `root` at the cursor's explicit adoption transition.
+    /// The errors of an `AbsorbCursor`.
     pub const AbsorbError = error{ OutOfMemory, InvalidProvenance };
     pub const AbsorbProgress = poll.Progress(void);
+    /// Moves the provenance and the source name of `parsed` into the archive,
+    /// and takes ownership of `root` in its explicit `adopt` phase.
     pub const AbsorbCursor = struct {
         pub const ArtifactOwnership = enum { caller_owned, archive_owned };
         const Artifacts = union(enum) {
@@ -952,9 +997,10 @@ pub const SpanArchive = enum(usize) {
             };
         }
 
-        /// Ends the cursor and reports the root/provenance ownership state.
-        /// Before adoption the caller still owns both inputs; after adoption
-        /// the archive keeps their stable storage even if indexing was partial.
+        /// Ends the cursor and returns who owns the outermost list and the
+        /// provenance. Before adoption, the caller still owns both inputs.
+        /// After adoption, the archive keeps their storage, even if indexing
+        /// was not finished.
         pub fn deinit(self: *AbsorbCursor) ArtifactOwnership {
             if (self.phase == .spans) self.writer.deinit();
             const ownership: ArtifactOwnership = switch (self.artifacts) {
@@ -1006,11 +1052,11 @@ pub const SpanArchive = enum(usize) {
                     break :result .pending;
                 },
                 .reserve => result: {
-                    // Nothing is reserved ahead any more: each entry that needs
-                    // an identity takes exactly one, at the moment it commits.
-                    // A range reserved here would be lost to a failure later, to
-                    // cancellation, and to every entry that turns out to be
-                    // indexed already.
+                    // No identities are reserved in advance. Each entry that
+                    // needs an identity takes exactly one, when it commits. A
+                    // range reserved here would be lost after a later failure,
+                    // after cancellation, and for every entry that is already
+                    // indexed.
                     self.index_entries = self.parsed.spans.entries.iterator();
                     self.phase = .adopt;
                     break :result .pending;
@@ -1036,8 +1082,9 @@ pub const SpanArchive = enum(usize) {
                     var transaction = (try backing.beginIdentity(self.archive.allocator())) orelse
                         break :result .pending;
                     defer transaction.deinit();
-                    // A header this archive already indexes needs no identity,
-                    // and the transaction gives the unused one straight back.
+                    // A header that this archive already indexes needs no
+                    // identity, and the transaction returns the unused one
+                    // immediately.
                     transaction.publishSpan(
                         self.artifacts.archive,
                         self.pending_identity_entry.?,
@@ -1058,16 +1105,19 @@ pub const SpanArchive = enum(usize) {
         return .init(self, parsed, root);
     }
 
-    /// The complete bounded source-ingestion pipeline. It borrows the input
-    /// bytes for its lifetime and owns every reader, materialization, and
-    /// absorption artifact until the archive adopts the finished root. Both
-    /// synchronous bootstrap and scheduler drivers advance this same cursor.
+    /// The result of source ingestion: the outermost code list, or an
+    /// incomplete read.
     pub const SourceIngestResult = union(enum) {
         complete: *value.ListHandle,
         incomplete: reader.Incomplete,
     };
     pub const SourceIngestProgress = poll.Progress(SourceIngestResult);
     pub const SourceIngestError = error{ OutOfMemory, Parse, InvalidProvenance };
+    /// The state of the complete source-ingestion pipeline, which runs in
+    /// bounded steps. It borrows the input bytes for its lifetime. It owns
+    /// every reader, materializer, and absorption result until the archive
+    /// adopts the finished outermost list. Synchronous bootstrap and
+    /// scheduler drivers both advance this same pipeline.
     const SourceIngestBacking = struct {
         const ReadOutcome = union(enum) {
             parsed: reader.Parsed,
@@ -1158,9 +1208,9 @@ pub const SpanArchive = enum(usize) {
             } };
         }
 
-        /// Performs one bounded ingestion operation. Completion means the
-        /// archive owns the returned root and all temporary parsed ownership
-        /// has already entered bounded retirement.
+        /// Performs one bounded ingestion step. When it completes, the
+        /// archive owns the returned outermost list, and every temporary
+        /// parsed result has already been handed to bounded retirement.
         fn advance(self: *SourceIngestBacking, work: *poll.WorkBudget) SourceIngestError!SourceIngestProgress {
             return switch (self.state) {
                 .reading => |cursor| switch (try cursor.advance(work)) {
@@ -1235,9 +1285,11 @@ pub const SpanArchive = enum(usize) {
             };
         }
 
-        /// Bounded abandonment. The absorber is the ownership authority: an
-        /// error after adoption clears the local root before any local release,
-        /// while an earlier error leaves that release with this cursor.
+        /// Abandons ingestion in bounded steps. Returns true when nothing is
+        /// left to release. The absorber decides who owns the outermost list.
+        /// After an error that follows adoption, the local reference to the
+        /// list is cleared before anything local is released. After an
+        /// earlier error, this cursor releases the list.
         fn advanceRetirement(self: *SourceIngestBacking) bool {
             return switch (self.state) {
                 .reading => |cursor| result: {
@@ -1293,9 +1345,10 @@ pub const SpanArchive = enum(usize) {
         }
     };
 
-    /// Movable ownership handle for heap-stable ingestion state. `take` is the
-    /// only relocation operation: it consumes the old handle so cursor backing
-    /// still has one destroyer while internal cursors safely borrow it.
+    /// A movable handle that owns the ingestion state, which is stored on the
+    /// heap and never moves. `take` is the only way to move the handle. It
+    /// consumes the old handle, so the state still has exactly one owner that
+    /// destroys it, while internal cursors hold borrowed pointers into it.
     pub const SourceIngestCursor = enum(usize) {
         consumed = 0,
         _,
@@ -1313,8 +1366,8 @@ pub const SpanArchive = enum(usize) {
             self.* = .consumed;
             return moved;
         }
-        /// Reading draws from `work` one unit per transition; every other
-        /// phase is one transition per call.
+        /// Advances ingestion. The reading phase charges `work` one unit per
+        /// step. Every other phase performs one step per call.
         pub fn advance(self: *SourceIngestCursor, work: *poll.WorkBudget) SourceIngestError!SourceIngestProgress {
             const state = self.backing();
             const progress = try state.advance(work);
@@ -1380,8 +1433,9 @@ pub const SpanArchive = enum(usize) {
         } };
     }
 
-    /// Marks a quotation read from source as a helper body. False when the
-    /// quotation was built at run time, which carries no source to mark.
+    /// Marks a quotation read from source as a helper body. Returns false if
+    /// the quotation was built at run time, because such a quotation has no
+    /// source entry to mark.
     pub fn markHelper(self: *const SpanArchive, header: *value.ListHandle) bool {
         return self.privateState().markHelper(header);
     }
@@ -1425,16 +1479,17 @@ pub const SpanArchive = enum(usize) {
     }
 };
 
-/// Charges one unit for a transition the enclosing loop has already confirmed
-/// the budget can pay for. Separate from the assert so the charge is never a
-/// side effect inside one.
+/// Charges one unit for a step that the enclosing loop has already checked
+/// the budget can pay for. The charge is kept outside the assert, so that it
+/// is never a side effect inside an assert.
 fn charge(work: *poll.WorkBudget) void {
     const paid = work.spend();
     std.debug.assert(paid);
 }
 
-/// Writes one element into a builder whose length is its initialized prefix,
-/// so the builder's own retirement releases exactly what was written.
+/// Writes one element into a builder whose length counts its initialized
+/// elements, so that retiring the builder releases exactly what was
+/// written.
 fn appendOwned(builder: *heap.ListBuilder(.generic_spine), item: value.Value) void {
     const written = builder.len();
     std.debug.assert(written < builder.capacity());
@@ -1447,14 +1502,15 @@ comptime {
     heap.requireOpaqueWorkerFacade(SpanArchive, SpanArchiveState);
 }
 
-/// One archive with its own reclamation root, so a test can hold two at once
-/// and ask each view about the other's headers. The owner stays address-stable
-/// for the complete lifetime of the view it issued.
+/// One archive with its own host owner, so that a test can hold two archives
+/// at once and ask each view about the other's headers. The owner does not
+/// move during the whole lifetime of the view that it created.
 const ArchiveFixture = struct {
     owner: heap.HostOwner,
     archive_owner: SpanArchiveOwner,
     archive: SpanArchive,
-    /// Links re-scoped symbols into core, a root that never retires.
+    /// The environment whose core root the relinked symbols are linked in.
+    /// Core is never retired.
     environment: env.Env,
 
     fn init(self: *ArchiveFixture, allocator: std.mem.Allocator) !void {
@@ -1477,10 +1533,11 @@ const ArchiveFixture = struct {
     }
 
     fn linker(self: *ArchiveFixture) env.SymbolLinker {
-        return self.environment.linker(self.environment.coreScopeId());
+        return self.environment.linker(self.environment.coreRootId());
     }
 
-    /// Reads one source and absorbs it, returning the archive-owned root.
+    /// Reads one source and absorbs it. Returns the outermost code list,
+    /// which the archive owns.
     fn absorbSource(self: *ArchiveFixture, source: []const u8) !*value.ListHandle {
         var diag: reader.Diag = .{};
         var ingestion = try self.archive.sourceIngestCursor(
@@ -1503,8 +1560,8 @@ const ArchiveFixture = struct {
         };
     }
 
-    /// A code value in this archive's construction namespace that the reader
-    /// never produced, which is what every generic reconstruction is.
+    /// Returns a code list in this archive's namespace that the reader never
+    /// produced. Every generic reconstruction is such a list.
     fn rebuilt(self: *ArchiveFixture) !heap.OwnedValue {
         var materializer = self.archive.rootMaterializer(&.{.{ .int = 1 }});
         const root = try poll.testing.driveInSlices(value.Value, &materializer, 1);
@@ -1513,7 +1570,7 @@ const ArchiveFixture = struct {
     }
 };
 
-fn drive(fixture: *ArchiveFixture, cursor: *SpanArchive.RescopeCursor) !*value.ListHandle {
+fn drive(fixture: *ArchiveFixture, cursor: *SpanArchive.RelinkCursor) !*value.ListHandle {
     _ = fixture;
     while (true) {
         var work = poll.testing.budget(4);
@@ -1524,12 +1581,12 @@ fn drive(fixture: *ArchiveFixture, cursor: *SpanArchive.RescopeCursor) !*value.L
     }
 }
 
-fn rescopeForTest(
+fn relinkForTest(
     fixture: *ArchiveFixture,
     header: *value.ListHandle,
-) !SpanArchive.RescopeCursor {
+) !SpanArchive.RelinkCursor {
     heap.incRef(header);
-    return fixture.archive.rescopeCursor(header, fixture.linker());
+    return fixture.archive.relinkCursor(header, fixture.linker());
 }
 
 fn sourceIngestAllocationProbe(allocator: std.mem.Allocator) !void {
@@ -1634,12 +1691,12 @@ test "spans: a body the reader did not write re-scopes without spans" {
     defer fixture.deinit();
     const releases = heap.hostDomain(fixture.owner.cleanup());
 
-    // A code value in this archive's construction namespace that the reader
-    // never produced is what every generic reconstruction is.
+    // Every generic reconstruction is a code list in this archive's namespace
+    // that the reader never produced.
     var rebuilt = try fixture.rebuilt();
     defer rebuilt.deinit();
     try std.testing.expect(fixture.archive.projection(rebuilt.borrow().list) == null);
-    var cursor = try rescopeForTest(&fixture, rebuilt.borrow().list);
+    var cursor = try relinkForTest(&fixture, rebuilt.borrow().list);
     const copy = try drive(&fixture, &cursor);
     cursor.deinit();
     defer releases.releaseHeader(copy);
@@ -1654,36 +1711,38 @@ test "spans: re-scoping carries spans onto a copy that links every word" {
     const releases = heap.hostDomain(fixture.owner.cleanup());
 
     const root = try fixture.absorbSource("(1 +) `go def");
-    var cursor = heap.Owned(SpanArchive.RescopeCursor).init(
-        try rescopeForTest(&fixture, root),
+    var cursor = heap.Owned(SpanArchive.RelinkCursor).init(
+        try relinkForTest(&fixture, root),
     );
     defer cursor.deinit(releases, fixture.archive.allocator());
     const copy = try drive(&fixture, cursor.borrowMut());
     cursor.deinit(releases, fixture.archive.allocator());
     defer releases.releaseHeader(copy);
 
-    // A distinct header that reports the source's spans, so an error raised
-    // inside the module body points at the text the reader read.
+    // The copy is a distinct header that reports the source's spans, so an
+    // error raised inside the module body refers to the text that the reader
+    // read.
     try std.testing.expect(copy != root);
     try std.testing.expect(fixture.archive.projection(copy) != null);
-    // The source is untouched.
+    // The source is unchanged.
     try std.testing.expect(fixture.archive.projection(root) != null);
     try std.testing.expectEqual(root.length(), copy.length());
 
-    // Every symbol occurrence in the copy refers to the requested scope, and the
-    // source's do not; the quoted name `go` stays quoted under its new link.
+    // Every word occurrence in the copy is linked in the requested root, and
+    // the source's occurrences are not. The quoted name `go` stays quoted
+    // with its new link.
     var words: usize = 0;
     var quoted: usize = 0;
     for (0..@as(usize, @intCast(copy.length()))) |index| {
         const item = list.atUnchecked(.{ .list = copy }, index);
         if (item != .symbol) continue;
         words += 1;
-        const source = list.atUnchecked(.{ .list = root }, index).symbol.slot;
-        try std.testing.expectEqual(env.isQuoted(source), env.isQuoted(item.symbol.slot));
-        if (env.isQuoted(item.symbol.slot)) quoted += 1;
+        const source = list.atUnchecked(.{ .list = root }, index).symbol.link;
+        try std.testing.expectEqual(env.isQuoted(source), env.isQuoted(item.symbol.link));
+        if (env.isQuoted(item.symbol.link)) quoted += 1;
         const linked = try fixture.linker().link(item.symbol.name);
         try std.testing.expect(linked != 0);
-        try std.testing.expectEqual(linked, env.unquoted(item.symbol.slot));
+        try std.testing.expectEqual(linked, env.unquoted(item.symbol.link));
         try std.testing.expectEqual(@as(u32, 0), env.unquoted(source));
     }
     try std.testing.expect(words != 0);
@@ -1696,21 +1755,22 @@ test "spans: every re-scope step is one budget unit, publication included" {
     defer fixture.deinit();
     const releases = heap.hostDomain(fixture.owner.cleanup());
 
-    // A dict with more than `index_threshold` entries, so the copy also has an
-    // index to carry: the whole point is that no single step finalizes it.
+    // The dict has more than `index_threshold` entries, so the copy also has
+    // an index to copy. The test checks that no single step finishes the
+    // whole copy.
     const root = try fixture.absorbSource(
         "{a (dup) b (dup) c (dup) d (dup) e (dup) f (dup) g (dup) h (dup) " ++
             "i (dup) j (dup) k (dup) l (dup) m (dup) n (dup) o (dup) p (dup) " ++
             "q (dup) r (dup)} `d def",
     );
-    var cursor = heap.Owned(SpanArchive.RescopeCursor).init(
-        try rescopeForTest(&fixture, root),
+    var cursor = heap.Owned(SpanArchive.RelinkCursor).init(
+        try relinkForTest(&fixture, root),
     );
     defer cursor.deinit(releases, fixture.archive.allocator());
 
-    // One unit per advance. Every transition — an element, an index slice, a
-    // container's publication — costs exactly one, so the number of advances is
-    // the total work and no advance hides a bulk pass.
+    // Each advance gets one unit. Every step (an element, an index slice, or
+    // a container's publication) costs exactly one unit. Therefore the number
+    // of advances equals the total work, and no advance hides a bulk pass.
     var steps: usize = 0;
     const copy = while (true) : (steps += 1) {
         var work: poll.WorkBudget = .init(1);
@@ -1736,14 +1796,14 @@ test "spans: settled span storage tracks only live copies" {
         const releases = heap.hostDomain(fixture.owner.cleanup());
         const root = try fixture.absorbSource("(1 +) `go def (2 +) `go2 def");
 
-        // Each round re-scopes the same body and immediately drops the copy, so
+        // Each round relinks the same body and immediately drops the copy, so
         // no copy is ever live at the same time as another. Warm past the first
         // directory page, then do sixteen times as many rounds: identities are
         // recycled when their header retires, so the second batch must not add
         // a directory page per 256 rounds the way a history-proportional
         // directory would.
         for (0..64) |_| {
-            var cursor = try rescopeForTest(&fixture, root);
+            var cursor = try relinkForTest(&fixture, root);
             releases.releaseHeader(try drive(&fixture, &cursor));
             cursor.deinit();
             // Recycling happens at destruction, and destruction is deferred
@@ -1752,7 +1812,7 @@ test "spans: settled span storage tracks only live copies" {
         }
         const warmed = counting.total_requested_bytes;
         for (0..1024) |_| {
-            var cursor = try rescopeForTest(&fixture, root);
+            var cursor = try relinkForTest(&fixture, root);
             releases.releaseHeader(try drive(&fixture, &cursor));
             cursor.deinit();
             fixture.owner.cleanup().drain();
@@ -1778,7 +1838,7 @@ test "spans: one reclamation root has one code provenance owner" {
 
     // A receipt identifies one issuance independently of owner addresses: replaying the first
     // archive's receipt cannot detach the second's registration, so the
-    // surviving archive keeps recycling its slots.
+    // surviving archive keeps recycling its index entries.
     var stale: heap.HostOwner.CodeRetirementRegistration = @fromBackingInt(@intCast(1));
     owner.detachCodeRetirement(&stale);
     try std.testing.expectError(
@@ -1801,7 +1861,7 @@ test "spans: an abandoned re-scope releases its partial copy" {
     // built nested headers, and a partly copied index, and every one of them
     // goes back. The test allocator reports a leak if any does not.
     for (1..24) |steps| {
-        var cursor = try rescopeForTest(&fixture, root);
+        var cursor = try relinkForTest(&fixture, root);
         for (0..steps) |_| {
             var work: poll.WorkBudget = .init(1);
             if (try cursor.advance(&work) == .complete) unreachable;

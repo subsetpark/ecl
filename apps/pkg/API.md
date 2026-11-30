@@ -13,8 +13,9 @@ Pure structural helpers shared by the package-format modules.
 when its value recursively contains an executable word.
 
 ### read-one
-`( text -- form )` — Parse exactly one form without evaluating it. Unreadable
-text is `` `parse ``; zero or multiple forms are `` `shape ``.
+`( text -- form )` — Parse exactly one form without evaluating it. Raises
+`` `parse `` when the text cannot be read, and `` `shape `` when it holds zero
+forms or more than one form.
 
 #### Examples
 
@@ -45,8 +46,8 @@ hexadecimal digits.
 ### owns?
 `( package-name module-name -- bool )` — Return 1 when a package owns a module
 name: the name itself, or a name continuing after a `.` boundary. `foo` owns
-`foo.bar` and does not own `foobar`. A non-string is `` `type ``; a malformed
-canonical name is `` `domain ``.
+`foo.bar` and does not own `foobar`. Raises `` `type `` for an operand that
+is not a string, and `` `domain `` for a malformed canonical name.
 
 #### Examples
 
@@ -63,8 +64,9 @@ canonical name is `` `domain ``.
 
 ### validate
 `( candidate -- parts )` — Validate a package version and return its core
-fields and prerelease identifiers. A non-string is `` `type ``; a spelling outside
-the supported SemVer grammar is `` `domain ``.
+fields and prerelease identifiers. Raises `` `type `` for a candidate that is
+not a string, and `` `domain `` for a spelling outside the supported SemVer
+grammar.
 
 ### less?
 `( left right -- bool )` — Return 1 when the left version precedes the right
@@ -79,15 +81,16 @@ under Semantic Versioning 2.0.0 §11. Both operands are validated.
 
 ### max
 `( versions -- version )` — Return the greatest member of a nonempty list of
-version strings. The empty list is `` `shape ``; a non-list or non-string member is
-`` `type ``; every member is validated before comparison.
+version strings. Every member is validated before any comparison. Raises
+`` `shape `` for the empty list, and `` `type `` for an operand that is not a
+list or a member that is not a string.
 
 ## pkg.manifest
 
 ### validate-source
 `( source -- source )` — Validate an exact archive source (kind, url) or
-Git source (kind, url, commit). URLs use HTTPS without credentials;
-commits contain exactly 40 lowercase hexadecimal digits.
+Git source (kind, url, commit). A URL must use HTTPS without credentials, and
+a commit must contain exactly 40 lowercase hexadecimal digits.
 
 ### write-source
 `( source -- text )` — Render a validated source in canonical field order.
@@ -97,11 +100,13 @@ commits contain exactly 40 lowercase hexadecimal digits.
 package, minimum version, tagged source, and hash declaration.
 
 ### validate
-`( candidate -- manifest )` — Return a manifest unchanged, or raise. A non-dict
-is `` `type ``; an undeclared key, unsupported format, malformed name, version,
-hash, or URL, self-requirement, ownership collision, or executable word value
-is `` `domain ``. Sources are distinct safe portable glob strings. Requirement keys are local
-aliases and do not rewrite module names.
+`( candidate -- manifest )` — Return a valid manifest unchanged, or raise.
+Raises `` `type `` for a candidate that is not a dict. Raises `` `domain `` for
+an undeclared key, an unsupported format, a malformed name, version, hash, or
+URL, a requirement on the package itself, an ownership collision, or a value
+that contains an executable word. Sources must be distinct, safe, portable
+glob strings. Requirement keys are local aliases, and they do not rewrite
+module names.
 
 ### read
 `( text -- manifest )` — Parse one form with `pkg.data.read-one`, validate it,

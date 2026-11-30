@@ -1,4 +1,6 @@
-//! Closed substrate for first-class test discovery and protected invocation.
+//! The core words for first-class tests: `tests`, which lists the tests that
+//! registered modules define, and `@test`, which runs one test as a separate
+//! unit and returns its result.
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -299,7 +301,7 @@ const InvocationDriver = struct {
                             .io,
                             "could not start scheduler workers for @test",
                         ),
-                        // @test requests no resource transfer.
+                        // `@test` requests no transfer of ports.
                         error.Transfer => unreachable,
                     };
                     const allocator = fiber.allocator;

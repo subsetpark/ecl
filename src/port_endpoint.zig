@@ -1,5 +1,6 @@
-//! The registered endpoint boundary. Backend types occur only at registration;
-//! consumers hold directional capabilities and never dispatch on their source.
+//! Endpoint ports for registered native ports. Backend types appear only when
+//! an endpoint is registered. Code that uses an endpoint holds a reader or a
+//! writer, and never branches on which backend the endpoint came from.
 const std = @import("std");
 const heap = @import("heap.zig");
 const external = @import("external.zig");
@@ -15,7 +16,9 @@ pub const Selector = opaque {
     fn capability(self: *Selector) *RegisteredCapability {
         return @ptrCast(self);
     }
-    /// Success consumes the registration reference; failure retains it.
+    /// Creates a selector port value for `registration`. On success, the port
+    /// takes ownership of the caller's registration reference. On failure, the
+    /// caller still holds that reference.
     pub fn create(identity: u64, registration: *RegisteredCapability) error{OutOfMemory}!Value {
         return heap.createBorrowedPort(Selector, .endpoint_selector, registration.allocator(), identity, @ptrCast(registration));
     }
@@ -37,9 +40,10 @@ const ReaderTable = struct {
     capacity: *const fn (*anyopaque) usize,
     read: *const fn (*anyopaque, []u8) bytes.Read,
     source: *const fn (*anyopaque) external.ReadinessSource,
-    /// Present when the endpoint is its own resource, as a file reader is,
-    /// so closing the endpoint closes it. A borrowed endpoint has none: it
-    /// closes with the resource or device that issued it.
+    /// The close operations, present only when the endpoint is its own
+    /// resource, as a file reader is. Closing such an endpoint closes the
+    /// resource. A borrowed endpoint has no close operations, because it closes
+    /// with the resource or device that issued it.
     closer: ?*const CloserTable,
 };
 const CloserTable = struct {
@@ -51,10 +55,11 @@ const WriterTable = struct {
     begin: *const fn (*anyopaque, std.mem.Allocator) error{ OutOfMemory, Finished }!*WritePermit,
     finish: *const fn (*anyopaque) void,
 };
-/// Bytes read from the transport ahead of what the program has consumed.
-/// A line read fills it and takes one line; a plain read drains it before
-/// touching the transport again. It belongs to the endpoint value, so a
-/// program reading lines keeps the value it reads them through.
+/// The bytes that have been read from the transport but not yet consumed by
+/// the program. A line read fills this buffer and then takes one line from it.
+/// A plain read empties this buffer before it reads the transport again. The
+/// buffer belongs to the endpoint value, so a program that reads lines must
+/// keep using the same endpoint value to read them.
 const Pending = struct {
     buffer: std.ArrayList(u8) = .empty,
     consumed: usize = 0,
@@ -93,8 +98,10 @@ pub const Endpoint = opaque {
     fn state(self: *Endpoint) *State {
         return @ptrCast(@alignCast(self));
     }
-    /// Consumes one adapter reference only on success. The adapter pins its
-    /// transport for the endpoint lifetime without acquiring scope ownership.
+    /// Creates an endpoint value for `adapter`. On success, the endpoint takes
+    /// ownership of one adapter reference. On failure, the caller still holds
+    /// it. The adapter keeps its transport alive for the endpoint's lifetime,
+    /// but the endpoint does not become owned by a task scope.
     pub fn create(comptime Adapter: type, comptime direction: Direction, identity: u64, adapter: *Adapter) error{OutOfMemory}!Value {
         const allocator = adapter.allocator();
         const Bridge = struct {
@@ -120,8 +127,9 @@ pub const Endpoint = opaque {
                 return typed(raw).readSource();
             }
             fn beginWrite(raw: *anyopaque, memory: std.mem.Allocator) error{ OutOfMemory, Finished }!*WritePermit {
-                // Prepare erased permit storage before admitting a backend turn.
-                // Failure consumes neither a turn nor an adapter reference.
+                // Allocate the type-erased permit storage before the backend
+                // admits the writer. If either step fails, the writer has not
+                // taken a place in the queue and no adapter reference is used.
                 const permit = try memory.create(PermitState);
                 errdefer memory.destroy(permit);
                 const backend = try typed(raw).beginWrite();
@@ -183,7 +191,7 @@ pub const Endpoint = opaque {
             .reader, .writer, .sender => null,
         };
     }
-    /// Whether `close` reaches anything: true only for an endpoint that is
+    /// Whether `close` has any effect. It does only for an endpoint that is
     /// its own resource.
     pub fn closable(self: *Endpoint) bool {
         return switch (self.state().direction) {
@@ -211,8 +219,9 @@ pub const Endpoint = opaque {
     }
 };
 
-/// A borrow bounded by its originating endpoint value. Exclusion is shared
-/// with all other views of the same underlying transport.
+/// A borrowed reader, valid only while its endpoint value is alive. The read
+/// exclusion that it holds is shared with every other view of the same
+/// transport.
 pub const Reader = opaque {
     fn state(self: *Reader) *State {
         return @ptrCast(@alignCast(self));
@@ -232,9 +241,10 @@ pub const Reader = opaque {
     pub fn readCapacity(self: *Reader) usize {
         return self.table().capacity(self.state().payload);
     }
-    /// Bytes already read ahead come first; the transport is read only when
-    /// none are waiting. Callers hold the read exclusion, which is what makes
-    /// the pending buffer theirs.
+    /// Reads into `destination`. Bytes that were already read ahead come
+    /// first, and the transport is read only when none are waiting. The caller
+    /// must hold the read exclusion; holding it is what gives the caller sole
+    /// use of the pending buffer.
     pub fn read(self: *Reader, destination: []u8) bytes.Read {
         const waiting = self.pending().remaining();
         if (waiting.len > 0) {
@@ -248,14 +258,15 @@ pub const Reader = opaque {
     pub fn readSource(self: *Reader) external.ReadinessSource {
         return self.table().source(self.state().payload);
     }
-    /// The bytes read ahead and not yet consumed.
+    /// Returns the bytes that were read ahead and not yet consumed.
     pub fn buffered(self: *Reader) []const u8 {
         return self.pending().remaining();
     }
     pub fn consume(self: *Reader, count: usize) void {
         self.pending().consume(count);
     }
-    /// One transport read of up to `max` bytes appended to the read-ahead.
+    /// Reads the transport once, for up to `max` bytes, and appends the bytes
+    /// to the read-ahead buffer.
     pub fn fill(self: *Reader, max: usize) error{OutOfMemory}!bytes.Read {
         const owned = self.state();
         const waiting = self.pending();
@@ -308,8 +319,9 @@ fn PermitBridge(comptime Adapter: type) type {
     };
 }
 
-/// Owns one complete write turn and its resource pin. Finish and cancellation
-/// each consume this capability, including its independent wrapper storage.
+/// One writer's admission, held from the start to the end of a complete write,
+/// together with a reference to the resource. Both `finish` and `cancel`
+/// destroy the permit, including its type-erased wrapper storage.
 pub const WritePermit = opaque {
     fn state(self: *WritePermit) *PermitState {
         return @ptrCast(@alignCast(self));

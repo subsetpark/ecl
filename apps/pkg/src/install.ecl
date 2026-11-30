@@ -73,7 +73,8 @@
   context `project at "ecl.lock" lock-text fs.publish-text) `finish def
 
  ### defp publish
- (context manifest-text update -- : "Build against one observed manifest and one lock selection.")
+ (context manifest-text update -- :
+  "Build against the manifest text that was read and one lock selection.")
  (|context manifest-text update|
   context manifest-text pkg.manifest.read update selection
   context manifest-text rolldown finish) `publish defp

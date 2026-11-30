@@ -1,4 +1,5 @@
-//! Registered resource opening through nominal, issuer-owned capabilities.
+//! Factory ports, which open resources for a registered native port. Each
+//! factory is a distinct port type that refers to its issuer's registration.
 const poll = @import("poll.zig");
 const heap = @import("heap.zig");
 const native = @import("native_port.zig");
@@ -16,8 +17,10 @@ pub const Factory = opaque {
     fn capability(self: *Factory) *native.RegisteredCapability {
         return @ptrCast(self);
     }
-    /// Success consumes the registration reference; failure retains it.
-    /// The registration itself stores the issuer and immutable descriptor index.
+    /// Creates a factory port value for `registration`. On success, the port
+    /// takes ownership of the caller's registration reference. On failure, the
+    /// caller still holds that reference. The registration stores the issuer
+    /// and the index of its descriptor, which never changes.
     pub fn create(identity: u64, registration: *native.RegisteredCapability) error{OutOfMemory}!Value {
         return heap.createBorrowedPort(Factory, .factory, registration.allocator(), identity, @ptrCast(registration));
     }
@@ -28,7 +31,9 @@ pub const Factory = opaque {
         if (item != .port) return null;
         return heap.portPayload(Factory, .factory, item.port);
     }
-    /// Borrows configuration and factory through the returned opening's lifetime.
+    /// Starts opening a resource. The opening holds pointers to `config` and to
+    /// this factory without taking references, so both must stay alive for as
+    /// long as the returned opening does.
     pub fn open(self: *Factory, context: Context, config: *const message.Validated) error{OutOfMemory}!Start {
         return self.capability().openResource(context, config);
     }
@@ -37,7 +42,8 @@ pub const Factory = opaque {
     }
 };
 
-/// Owns rejected-opening diagnostic work; release transfers it to retirement.
+/// An opening that is still in progress. It owns the work of building the
+/// diagnostic for a rejected opening. `release` hands that work to retirement.
 pub const Opening = opaque {
     pub fn advance(self: *Opening, work: *poll.WorkBudget) error{OutOfMemory}!Progress {
         return native.advanceOpening(self, work);
