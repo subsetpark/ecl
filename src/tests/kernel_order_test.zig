@@ -117,6 +117,88 @@ test "order: grade is stable" {
     try helper.expectStack("[2 1 2 1] grade", "[1 3 0 2]");
 }
 
+test "order: grade-down reverses the order and keeps equal elements stable" {
+    // The cases cover each typed leaf (bytes, ints, floats, chars) and the
+    // generic driver (lists). Equal elements, including both zeros, keep their
+    // original order.
+    try helper.expectStack(
+        "[2 1 2 1] grade-down [300 -5 300 7] grade-down [0.0 1.5 -0.0 -inf] grade-down " ++
+            "\"bab\" grade-down [[1 2] [1] [1 2]] grade-down [3 1 2] dup grade-down at",
+        "[0 2 1 3] [0 2 3 1] [1 0 2 3] [0 2 1] [0 2 1] [3 2 1]",
+    );
+    try helper.expectErrors(&.{
+        .{ .name = "a scalar", .source = "1 grade-down", .kind = "type", .word = "grade-down" },
+        .{
+            .name = "an unordered pair",
+            .source = "[[1] [1 \"a\"] [1 2]] grade-down",
+            .kind = "type",
+            .word = "grade-down",
+            .data = &.{.{ .name = "index", .expected = .{ .int = 2 } }},
+        },
+    });
+}
+
+test "order: grade-down sorts runs longer than one insertion-sorted run" {
+    const allocator = std.testing.allocator;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(allocator);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(allocator);
+    try source.append(allocator, '[');
+    for (0..64) |index| {
+        if (index != 0) try source.append(allocator, ' ');
+        try appendNumber(&source, allocator, @intCast(index % 4));
+    }
+    try source.appendSlice(allocator, "] grade-down");
+    try expected.append(allocator, '[');
+    for (0..4) |bucket| for (0..16) |offset| {
+        if (bucket != 0 or offset != 0) try expected.append(allocator, ' ');
+        try appendNumber(&expected, allocator, @intCast(3 - bucket + offset * 4));
+    };
+    try expected.append(allocator, ']');
+    try helper.expectStack(source.items, expected.items);
+}
+
+test "order: a dict's entry order is part of its value" {
+    // Matching compares entries in order, and so does the key identity of a
+    // dictionary used as a key, which depends on hashing.
+    try helper.expectStack(
+        "{a 1 b 2} {b 2 a 1} match? {a 1 b 2} {a 1.0 b 2} match? " ++
+            "{{a 1 b 2} x} {b 2 a 1} has? {{a 1 b 2} x} {a 1.0 b 2} has? " ++
+            "[{a 1 b 2}] [{b 2 a 1}] in?",
+        "0 1 0 1 [0]",
+    );
+}
+
+test "order: dict operations keep the order of the entries they retain" {
+    // `put` replaces in place and appends a new key. A merge keeps the left
+    // entries, then appends the right operand's new keys in their order.
+    try helper.expectStack(
+        "{b 1 a 2} `b 9 put {b 1 a 2} `c 9 put {b 1 a 2} {c 3 b 4} dict.merge " ++
+            "{b 1 a 2} {c 3 b 4} + {c 1 b 2 a 3} `b del {c 1 b 2 a 3} [a c] dict.take",
+        "{b 9 a 2} {b 1 a 2 c 9} {b 4 a 2 c 3} {b 5 a 2 c 3} {c 1 a 3} {c 1 a 3}",
+    );
+}
+
+test "order: grading a dict returns its keys ordered by their values" {
+    // Keys whose values are equal keep their entry order, which for `group`
+    // is the order of first occurrence.
+    try helper.expectStack(
+        "{a 3 b 1 c 2} grade {a 3 b 1 c 2} grade-down " ++
+            "\"cabacadcbe\" group (len) each grade-down " ++
+            "\"cabacadcbe\" group (len) each grade " ++
+            "{[1 2] \"b\" x \"a\"} grade {} grade-down",
+        "(`b `c `a) (`a `c `b) \"cabde\" \"debca\" (`x [1 2]) ()",
+    );
+    try helper.expectError(.{
+        .name = "values that cmp cannot order",
+        .source = "{a 1 b \"x\"} grade",
+        .kind = "type",
+        .word = "grade",
+        .data = &.{.{ .name = "index", .expected = .{ .int = 1 } }},
+    });
+}
+
 fn appendNumber(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, number: i64) !void {
     const rendered = try std.fmt.allocPrint(allocator, "{d}", .{number});
     defer allocator.free(rendered);
@@ -231,7 +313,7 @@ test "order: distinct keeps first values across hash collisions" {
 }
 
 test "order: group maps first-seen keys to stable index leaves" {
-    try helper.expectStack("[1 2 1 3] group", "{1 [0 2] 2 [1] 3 [3]}");
+    try helper.expectStack("[1 2 1 3] group [3 1 3 2] group dict.keys", "{1 [0 2] 2 [1] 3 [3]} [3 1 2]");
 }
 
 test "order: distinct charges nested structural hash and equality work" {

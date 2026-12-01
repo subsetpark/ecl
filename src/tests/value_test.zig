@@ -54,13 +54,26 @@ fn numericAndDictLaws(encoded: u64) !void {
         .{ .{ .int = 2 }, .{ .int = integer } },
         .{ .{ .int = 3 }, .{ .symbol = .{ .name = try testgen.internedId(@truncate(encoded >> 40)) } } },
     };
+    // The same entries with float keys match key by key, so the dictionaries
+    // match and hash alike. The reversed entries are a different order, and
+    // entry order is part of a dictionary's value.
+    var float_keyed = pairs;
+    for (&float_keyed) |*pair| {
+        // Read the int key into a local first, because the union literal's
+        // result location is the key that the cast reads.
+        const key: f64 = @floatFromInt(pair[0].int);
+        pair[0] = .{ .float = key };
+    }
     const reversed = [_]dict.Pair{ pairs[2], pairs[1], pairs[0] };
     const first = try dict.testing.fromPairs(allocator, cleanup.domain(), &pairs);
     defer cleanup.releaseValue(first);
-    const second = try dict.testing.fromPairs(allocator, cleanup.domain(), &reversed);
+    const second = try dict.testing.fromPairs(allocator, cleanup.domain(), &float_keyed);
     defer cleanup.releaseValue(second);
+    const third = try dict.testing.fromPairs(allocator, cleanup.domain(), &reversed);
+    defer cleanup.releaseValue(third);
     try std.testing.expect(try equal.testing.match(allocator, first, second));
     try std.testing.expectEqual(try equal.testing.hash(allocator, first), try equal.testing.hash(allocator, second));
+    try std.testing.expect(!try equal.testing.match(allocator, first, third));
 }
 
 test "numeric and dict ordering laws shrink to integers" {

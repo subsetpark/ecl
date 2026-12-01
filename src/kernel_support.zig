@@ -275,6 +275,7 @@ pub const SequenceOp = enum {
 pub const OrderOp = enum {
     cmp,
     grade,
+    grade_down,
     distinct,
     group,
     group_columns,
@@ -283,6 +284,7 @@ pub const OrderOp = enum {
         return switch (self) {
             .cmp => "cmp",
             .grade => "grade",
+            .grade_down => "grade-down",
             .distinct => "distinct",
             .group => "group",
             .group_columns => "group-columns",

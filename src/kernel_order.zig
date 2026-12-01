@@ -29,10 +29,11 @@ pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
 fn definition(comptime operation: Op) env.BuiltinWord {
     return switch (operation) {
         .cmp => .{ .name = operation.spelling(), .primitive = bind(operation), .effect = "left right -- ordering", .doc = "Return -1 if `left` < `right`, 0 if `left` = `right`, and 1 if `left` > `right`." },
-        .grade => .{ .name = operation.spelling(), .primitive = bind(operation), .effect = "list -- indices", .doc = "Return the indices of `list` permuted such that their associated elements are sorted in ascending order." },
+        .grade => .{ .name = operation.spelling(), .primitive = bind(operation), .effect = "collection -- positions", .doc = "Return the positions of `collection` in the ascending order of their elements: indices for a list, and keys for a dict, ordered by their values. The sort is stable, so equal elements keep their original order." },
+        .grade_down => .{ .name = operation.spelling(), .primitive = bind(operation), .effect = "collection -- positions", .doc = "Return the positions of `collection` in the descending order of their elements: indices for a list, and keys for a dict, ordered by their values. The sort is stable, so equal elements keep their original order." },
         .distinct => .{ .name = operation.spelling(), .primitive = bind(operation), .effect = "list -- list", .doc = "Return a list with the first occurrence of each distinct element of `list`, in order." },
         .group_columns => .{ .name = operation.spelling(), .primitive = bind(operation), .effect = "columns -- groups", .doc = "Group rows from a nonempty list of equal-length columns. Keys are whole composite lists; row indices within each group are ascending. Zero rows produces an empty dictionary. An empty column list or ragged columns raises `` `shape ``; non-list columns raise `` `type ``." },
-        .group => .{ .name = operation.spelling(), .primitive = bind(operation), .effect = "list -- dict", .doc = "Return a dict from each distinct element of `list` to the ascending list of indices of its occurrences." },
+        .group => .{ .name = operation.spelling(), .primitive = bind(operation), .effect = "list -- dict", .doc = "Return a dict from each distinct element of `list` to the ascending list of indices of its occurrences. The keys are in the order of their first occurrence." },
     };
 }
 
@@ -41,7 +42,8 @@ fn bind(comptime operation: Op) env.PrimitiveImpl {
         fn run(fiber: *Fiber) MachineError!void {
             return switch (operation) {
                 .cmp => cmpPrimitive(fiber),
-                .grade => gradePrimitive(fiber),
+                .grade => startGrade(fiber, .positions, false),
+                .grade_down => startGrade(fiber, .positions, true),
                 .distinct => distinctPrimitive(fiber),
                 .group => groupPrimitive(fiber),
                 .group_columns => groupColumnsPrimitive(fiber),
@@ -240,28 +242,73 @@ fn startLexCompare(fiber: *Fiber, left: *heap.OwnedValue, right: *heap.OwnedValu
     unreachable;
 }
 
-fn gradePrimitive(fiber: *Fiber) MachineError!void {
-    return startGrade(fiber, false);
-}
+/// What a grade returns: the positions of the graded collection, or the
+/// elements of a list in sorted order (`dup grade at`).
+const GradeOutput = enum { positions, values };
 
-fn startGrade(fiber: *Fiber, sorted_values: bool) MachineError!void {
+/// What a grade writes for each position of the sorted order. A list's
+/// positions are its indices. A dict is graded by its values, and its
+/// positions are its keys.
+const GradeResult = enum { indices, values, keys };
+
+/// The parameters of a typed grade kernel.
+const GradeParams = struct { sorted_values: bool, descending: bool };
+
+fn startGrade(fiber: *Fiber, output: GradeOutput, descending: bool) MachineError!void {
     var collection = try fiber.popValue();
     defer collection.deinit();
-    if (collection.borrow() != .list) return fiber.typeError("a comparable list");
-    if (try startTypedGrade(fiber, &collection, sorted_values)) return;
-    const count: usize = @intCast(collection.borrow().list.length());
+    const result: GradeResult = switch (collection.borrow()) {
+        .list => switch (output) {
+            .positions => .indices,
+            .values => .values,
+        },
+        // The `dup grade at` phrase is recognized only over a list.
+        .dict => switch (output) {
+            .positions => .keys,
+            .values => unreachable,
+        },
+        else => return fiber.typeError("a comparable list or dict"),
+    };
+    if (result != .keys and try startTypedGrade(fiber, &collection, .{
+        .sorted_values = result == .values,
+        .descending = descending,
+    })) return;
+    const count: usize = @intCast(gradedList(collection.borrow()).list.length());
     const indices = try fiber.allocator.alloc(usize, count);
     try fiber.startDriver(GradeDriver{
         .collection = .init(collection.take()),
-        .sorted_values = sorted_values,
+        .result = result,
+        .descending = descending,
         .indices = .init(indices),
         .state = .init(.{ .validate = 0 }),
     });
 }
 
+/// Returns the list whose elements a grade orders: a list itself, or a dict's
+/// value list.
+fn gradedList(collection: Value) Value {
+    return switch (collection) {
+        .list => collection,
+        .dict => |header| .{ .list = heap.dictStorageConst(header).payload().vals },
+        else => unreachable,
+    };
+}
+
+/// Returns the list from which a grade gathers its result: a list itself, or
+/// a dict's key list.
+fn gatheredList(collection: Value) Value {
+    return switch (collection) {
+        .list => collection,
+        .dict => |header| .{ .list = heap.dictStorageConst(header).payload().keys },
+        else => unreachable,
+    };
+}
+
 /// Returns the kernel for a stable sort of (key, position) pairs. Keys are
 /// compared in place, rather than through a position into the collection, and
-/// floats are compared through an integer image. First, runs of `run_width`
+/// floats are compared through an integer image. A descending grade compares
+/// the bitwise complement of each key, which reverses the order of every
+/// integer type and keeps equal keys equal. First, runs of `run_width`
 /// pairs are insertion-sorted. Then bottom-up merge passes follow. Each step
 /// is a phase with one position per pair: building the keys, sorting the runs,
 /// each merge pass, and writing the output. Comparisons of leaf elements form a
@@ -277,11 +324,10 @@ fn GradeKernel(comptime kind: value.HeapKind) type {
     const run_width = 16;
     return struct {
         pub const arity = 1;
-        /// Whether the result is the sorted values rather than their indices.
-        pub const Params = bool;
+        pub const Params = GradeParams;
         pub const Output = struct {
             allocator: std.mem.Allocator,
-            sorted_values: bool,
+            params: GradeParams,
             pairs: []Pair,
             scratch: []Pair,
             phase: enum { initialize, runs, merge, output } = .initialize,
@@ -310,22 +356,23 @@ fn GradeKernel(comptime kind: value.HeapKind) type {
             }
         };
 
-        pub fn prepare(fiber: *Fiber, _: [1]Value, sorted_values: bool, length: usize) error{OutOfMemory}!Output {
+        pub fn prepare(fiber: *Fiber, _: [1]Value, params: GradeParams, length: usize) error{OutOfMemory}!Output {
             const pairs = try fiber.allocator.alloc(Pair, length);
             errdefer fiber.allocator.free(pairs);
             return .{
                 .allocator = fiber.allocator,
-                .sorted_values = sorted_values,
+                .params = params,
                 .pairs = pairs,
                 .scratch = try fiber.allocator.alloc(Pair, length),
             };
         }
 
-        pub fn chunk(_: bool, operands: [1]Value, output: *Output, range: kernel_flat.Chunk, _: *Fiber) MachineError!void {
+        pub fn chunk(params: GradeParams, operands: [1]Value, output: *Output, range: kernel_flat.Chunk, _: *Fiber) MachineError!void {
             const keys = heap.leafElements(kind, operands[0].list);
             switch (output.phase) {
                 .initialize => for (output.pairs[range.start..range.end], range.start..) |*pair, position| {
-                    pair.* = .{ .key = sortKey(keys[position]), .position = position };
+                    const key = sortKey(keys[position]);
+                    pair.* = .{ .key = if (params.descending) ~key else key, .position = position };
                 },
                 // Each range sorts every run that starts inside it, and it is
                 // charged one unit per element of the range.
@@ -338,9 +385,12 @@ fn GradeKernel(comptime kind: value.HeapKind) type {
                 .merge => merge(output, range.len()),
                 .output => {
                     const pairs = output.sorted()[range.start..range.end];
-                    if (output.sorted_values) {
+                    if (output.params.sorted_values) {
                         const out = output.value_writer.?.unpublishedRange(range.start, range.len());
-                        for (out, pairs) |*target, pair| target.* = if (Key == Element) pair.key else keys[pair.position];
+                        // A descending key is complemented, so only an
+                        // ascending key of the element type is the element.
+                        const key_is_element = Key == Element and !output.params.descending;
+                        for (out, pairs) |*target, pair| target.* = if (key_is_element) pair.key else keys[pair.position];
                     } else {
                         const out = output.index_writer.?.unpublishedRange(range.start, range.len());
                         for (out, pairs) |*target, pair| target.* = @intCast(pair.position);
@@ -371,7 +421,7 @@ fn GradeKernel(comptime kind: value.HeapKind) type {
                 output.output = 0;
                 return count;
             }
-            if (output.sorted_values) {
+            if (output.params.sorted_values) {
                 output.value_writer = try .init(fiber.allocator, count);
             } else {
                 output.index_writer = try .init(fiber.allocator, count);
@@ -451,13 +501,13 @@ fn GradeKernel(comptime kind: value.HeapKind) type {
     };
 }
 
-fn startTypedGrade(fiber: *Fiber, collection: *heap.OwnedValue, sorted_values: bool) MachineError!bool {
+fn startTypedGrade(fiber: *Fiber, collection: *heap.OwnedValue, params: GradeParams) MachineError!bool {
     const count: usize = @intCast(collection.borrow().list.length());
     if (count == 0 or collection.borrow().list.kind() == .generic_spine) return false;
     const kind = collection.borrow().list.kind();
     inline for (order_leaf_kinds) |candidate| {
         if (kind == candidate) {
-            try support.Kernel(GradeKernel(candidate)).run(fiber, .{collection}, sorted_values, count);
+            try support.Kernel(GradeKernel(candidate)).run(fiber, .{collection}, params, count);
             return true;
         }
     }
@@ -468,7 +518,7 @@ fn startTypedGrade(fiber: *Fiber, collection: *heap.OwnedValue, sorted_values: b
 /// sorted values instead of the permutation that `at` would gather through.
 /// The function consumes the list on top of the stack.
 pub fn sortValues(fiber: *Fiber) MachineError!void {
-    return startGrade(fiber, true);
+    return startGrade(fiber, .values, false);
 }
 
 const CompareProgress = union(enum) { pending, complete: std.math.Order, not_comparable };
@@ -557,22 +607,23 @@ pub const CompareCursor = struct {
     }
 };
 
-/// The comparator that orders two positions of the collection under `cmp`. A
-/// pair that `cmp` cannot order ends the sort, and the failure reports the
-/// later of the two positions.
+/// The comparator that orders two positions of the graded list under `cmp`,
+/// reversed for a descending grade. A pair that `cmp` cannot order ends the
+/// sort, and the failure reports the later of the two positions.
 const GradeComparator = struct {
-    pub const Context = struct { collection: Value, allocator: std.mem.Allocator };
+    pub const Context = struct { graded: Value, descending: bool, allocator: std.mem.Allocator };
     pub const Error = error{ OutOfMemory, NotComparable };
-    pub const Cursor = struct { compare: CompareCursor, position: usize };
+    pub const Cursor = struct { compare: CompareCursor, position: usize, descending: bool };
 
     pub fn init(context: Context, left: usize, right: usize) Cursor {
         return .{
             .compare = .init(
                 context.allocator,
-                list.atUnchecked(context.collection, left),
-                list.atUnchecked(context.collection, right),
+                list.atUnchecked(context.graded, left),
+                list.atUnchecked(context.graded, right),
             ),
             .position = @max(left, right),
+            .descending = context.descending,
         };
     }
 
@@ -580,7 +631,7 @@ const GradeComparator = struct {
         return switch (try cursor.compare.advance(work)) {
             .pending => .pending,
             .not_comparable => error.NotComparable,
-            .complete => |ordering| .{ .complete = ordering },
+            .complete => |ordering| .{ .complete = if (cursor.descending) ordering.invert() else ordering },
         };
     }
 
@@ -612,7 +663,8 @@ const CompareDriver = struct {
 const GradeDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     collection: heap.Owned(Value),
-    sorted_values: bool,
+    result: GradeResult,
+    descending: bool,
     indices: heap.Owned([]usize),
     state: heap.Owned(State),
 
@@ -660,7 +712,7 @@ const GradeDriver = struct {
         const work = fiber.workBudget();
         while (!work.exhausted()) switch (self.state.borrowMut().*) {
             .validate => |*index| {
-                const collection = self.collection.borrow();
+                const collection = gradedList(self.collection.borrow());
                 const count = self.indices.borrow().len;
                 if (count != 0) {
                     const class = orderClass(list.atUnchecked(collection, 0));
@@ -680,7 +732,11 @@ const GradeDriver = struct {
                     const sort = try GradeSortCursor.init(
                         fiber.allocator,
                         indices,
-                        .{ .collection = self.collection.borrow(), .allocator = fiber.allocator },
+                        .{
+                            .graded = gradedList(self.collection.borrow()),
+                            .descending = self.descending,
+                            .allocator = fiber.allocator,
+                        },
                     );
                     self.state.borrowMut().* = .{ .sort = .init(sort) };
                 }
@@ -697,7 +753,7 @@ const GradeDriver = struct {
                 },
             },
             .prepare => {
-                if (self.sorted_values) {
+                if (self.result != .indices) {
                     const values = try fiber.allocator.alloc(
                         Value,
                         self.indices.borrow().len,
@@ -722,7 +778,7 @@ const GradeDriver = struct {
                 const indices = self.indices.borrow();
                 const end = prepare.index + work.take(indices.len - prepare.index);
                 while (prepare.index != end) : (prepare.index += 1)
-                    values[prepare.index] = list.atUnchecked(self.collection.borrow(), indices[prepare.index]);
+                    values[prepare.index] = list.atUnchecked(gatheredList(self.collection.borrow()), indices[prepare.index]);
                 if (prepare.index == indices.len) {
                     const materializer = list.ValueMaterializer.init(
                         fiber.allocator,

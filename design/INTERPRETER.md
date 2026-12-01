@@ -650,17 +650,17 @@ code can reach raw leaf memory. Host code that needs the bytes of a list
 receives a `heap.LeafReader`, which holds a reference to the list for as long as
 the reader exists.
 
-### 5.2 A dictionary's identity ignores the order of its entries
+### 5.2 A dictionary's entry order is part of its identity
 
-A dictionary has no entry order, but every enumeration of one dictionary value
-visits its entries in the same order (SPEC, *Equality and ordering*). The
-representation keeps insertion order, the cheapest order that satisfies the
-contract, in parallel lists of keys, values, and cached key hashes
-(`value.DictPayload`). Equality and hashing (`equal.zig`) treat a dictionary as
-an unordered mapping, so the dictionary hash combines its entry hashes with a
-commutative operation. Numeric hashing agrees with numeric equality, and a
-character leaf hashes each character as a generic list of characters does, so a
-key matches whatever storage form it has.
+A dictionary's entries are ordered, and the order is part of the value (SPEC,
+*Equality and ordering*). The representation stores the entries in that order,
+in parallel lists of keys, values, and cached key hashes (`value.DictPayload`).
+Equality and hashing (`equal.zig`) therefore treat a dictionary as its key list
+followed by its value list: two dictionaries match when both lists match
+positionally, and the dictionary hash combines the two list hashes in order.
+Numeric hashing agrees with numeric equality, and a character leaf hashes each
+character as a generic list of characters does, so a key matches whatever
+storage form it has.
 
 `dict.Materializer` is the only traversal that constructs a dictionary, so
 duplicate-key detection and the lookup index follow one policy whichever caller

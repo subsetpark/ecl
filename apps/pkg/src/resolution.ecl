@@ -10,6 +10,12 @@
  (value -- bool : "Recognize a dictionary.")
  (type `dict match?) `dict? defp
 
+ ### defp same?
+ (left right -- bool :
+  "Compare two metadata values as mappings, so that dictionaries with the same entries match in any
+   order.")
+ ((canonical) both match?) `same? defp
+
  ### def minimums
  (requirements -- edges : "Project exact manifest requirements into dependency edges.")
  (dict.pairs (|entry| entry first entry 1 at [package version] dict.take pair) each
@@ -86,7 +92,7 @@
   dup pkg.name.collides? not require
   dup grade at lock `requires at dict.keys dup grade at match? require
   lock `requires at dict.vals lock `packages at (check-edges) cons for
-  lock `root-requires at minimums lock `requires at lock `root at at match? require
+  lock `root-requires at minimums lock `requires at lock `root at at same? require
   lock lock `root at [] [] visit len lock `packages at dict.size 1 + = require
   lock root-manifest lock swap check-manifest
   lock) `validate def
@@ -98,7 +104,7 @@
   requirement `package del
   (|selection declared|
    selection `version at declared `version at match?
-   selection declared pair (match? require) cat when)
+   selection declared pair (same? require) cat when)
   apply) `check-pin defp
 
  ### def check-manifest
@@ -107,7 +113,7 @@
   manifest pkg.manifest.validate pop
   lock manifest lock `root at manifest `name at match?
   (pop pop) (check-identity) if
-  manifest `requires at minimums lock `requires at manifest `name at at match? require
+  manifest `requires at minimums lock `requires at manifest `name at at same? require
   manifest `requires at dict.vals lock (check-pin) cons for) `check-manifest def
 
  ### defp check-identity
@@ -122,7 +128,7 @@
  (|lock manifest|
   lock validate pop manifest pkg.manifest.validate pop
   lock `root at manifest `name at match?
-  lock `root-requires at manifest `requires at match? and
+  lock `root-requires at manifest `requires at same? and
   `domain error.new "ecl.lock does not match ecl.pkg; dependency updates require pkg update"
   error.with-message assert
   lock) `compatible def
@@ -180,7 +186,7 @@
 
  ### test round-trip
  (-- : "Portable locks preserve exact pins and canonicalize all dictionary ordering.")
- (locked pkg.resolution.write pkg.resolution.read locked equal
+ (locked pkg.resolution.write pkg.resolution.read locked same? 1 equal
   locked pkg.resolution.write "\n" str.ends? 1 equal
   locked `packages at "foo" at `source at `url at "https://example.com/foo.tgz" equal
   empty-lock pkg.resolution.validate empty-lock equal
@@ -207,7 +213,7 @@
    commit "0123456789abcdef0123456789abcdef01234567"} put put put
   (|git-lock| git-lock `root-requires
    {} "api" git-lock `packages at "foo" at `package "foo" put put put)
-  apply dup pkg.resolution.write pkg.resolution.read equal
+  apply dup pkg.resolution.write pkg.resolution.read same? 1 equal
   (locked `packages {} "foo" selection `source
    {kind archive url "https://example.com/different.tgz"} put put put
    pkg.resolution.validate) rejected

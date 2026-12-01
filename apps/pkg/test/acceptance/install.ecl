@@ -39,7 +39,8 @@
   project started
   dup `downloads at fixture-bytes pkg.fetch.hash fixture-bytes pkg.cache.write-at
   dup manifest `requires at "sample" at pkg.obtain.requirement fixture-bytes equal
-  dup manifest 0 pkg.install.selection pkg.resolution.read lock equal
+  dup manifest 0 pkg.install.selection pkg.resolution.read pkg.resolution.write lock
+  pkg.resolution.write equal
   manifest str lock pkg.resolution.write pkg.install.finish
   project pkg.install.verify
   project `directory at "ecl.lock" fs.read-text lock pkg.resolution.write equal
