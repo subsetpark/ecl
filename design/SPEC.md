@@ -197,7 +197,7 @@ locals   :=  "|" name+ "|"           # names: distinct unqualified symbols
 
 ##### Domains
 
-> Scalar payloads and aggregate contents determine value identity within their respective kinds. Numeric magnitude separately determines mathematical matching across int and float, so distinct float payloads such as positive and negative zero may still match. A list's contents are finite and ordered. A dictionary maps keys to values, and two keys are the same key exactly when they match as whole values. The model says nothing of how many entries a dictionary holds or in what order. 
+> Scalar payloads and aggregate contents determine value identity within their respective kinds. Numeric magnitude separately determines mathematical matching across int and float, so distinct float payloads such as positive and negative zero may still match. A list's contents are finite and ordered. A dictionary is a finite sequence of entries, each a key and a value, and two keys are the same key exactly when they match as whole values. The order of the entries is part of the dictionary's value. 
 
 `NumericMagnitude`.
 
@@ -218,6 +218,12 @@ locals   :=  "|" name+ "|"           # names: distinct unqualified symbols
 **list-element** *value*: `Value`, *index*: `Nat`, **value-type** *value* = **list-type**, *index* ≤ **list-length** *value* ⇒ `Value`.
 
 **address-mailbox** *value*: `Value`, **value-type** *value* = **address-type** ⇒ `Value`.
+
+**dict-size** *dictionary*: `Value`, **value-type** *dictionary* = **dict-type** ⇒ `Nat0`.
+
+**dict-key** *dictionary*: `Value`, *index*: `Nat`, **value-type** *dictionary* = **dict-type**, *index* ≤ **dict-size** *dictionary* ⇒ `Value`.
+
+**dict-value** *dictionary*: `Value`, *index*: `Nat`, **value-type** *dictionary* = **dict-type**, *index* ≤ **dict-size** *dictionary* ⇒ `Value`.
 
 **dict-has-key?** *dictionary*: `Value`, *key*: `Value`, **value-type** *dictionary* = **dict-type** ⇒ `Bool`.
 
@@ -307,15 +313,17 @@ locals   :=  "|" name+ "|"           # names: distinct unqualified symbols
 
 **value-type** *left* = **list-type** ∧ **value-type** *right* = **list-type** → (**matches?** *left* *right* ↔ **list-length** *left* = **list-length** *right* ∧ (∀ *index*: `Nat`, *index* ≤ **list-length** *left* · **matches?** (**list-element** *left* *index*) (**list-element** *right* *index*))).
 
-> Whole-value matching is dictionary-key identity.
+> Whole-value matching is dictionary-key identity: no two entries of one dictionary have matching keys, a dictionary has a key exactly when one of its entries has a matching key, and the value for that key is that entry's value.
 
-∀ *dictionary*: `Value`, *key*: `Value`, *other*: `Value`, **value-type** *dictionary* = **dict-type**, **dict-has-key?** *dictionary* *key*, **matches?** *key* *other* · **dict-has-key?** *dictionary* *other*.
+∀ *dictionary*: `Value`, *first*: `Nat`, *second*: `Nat`, **value-type** *dictionary* = **dict-type**, *first* ≤ **dict-size** *dictionary*, *second* ≤ **dict-size** *dictionary*, *first* ≠ *second* · ¬**matches?** (**dict-key** *dictionary* *first*) (**dict-key** *dictionary* *second*).
 
-∀ *dictionary*: `Value`, *key*: `Value`, *other*: `Value`, **value-type** *dictionary* = **dict-type**, **dict-has-key?** *dictionary* *key*, **matches?** *key* *other* · **dict-value-for-key** *dictionary* *key* = **dict-value-for-key** *dictionary* *other*.
+∀ *dictionary*: `Value`, *key*: `Value`, **value-type** *dictionary* = **dict-type** · **dict-has-key?** *dictionary* *key* ↔ (∃ *index*: `Nat`, *index* ≤ **dict-size** *dictionary* · **matches?** (**dict-key** *dictionary* *index*) *key*).
 
-> Dictionaries match exactly when they have the same keys and the values under each key match.
+∀ *dictionary*: `Value`, *index*: `Nat`, *key*: `Value`, **value-type** *dictionary* = **dict-type**, *index* ≤ **dict-size** *dictionary*, **dict-has-key?** *dictionary* *key*, **matches?** (**dict-key** *dictionary* *index*) *key* · **dict-value-for-key** *dictionary* *key* = **dict-value** *dictionary* *index*.
 
-**value-type** *left* = **dict-type** ∧ **value-type** *right* = **dict-type** → (**matches?** *left* *right* ↔ (∀ *key*: `Value` · **dict-has-key?** *left* *key* ↔ **dict-has-key?** *right* *key*) ∧ (∀ *key*: `Value`, **dict-has-key?** *left* *key*, **dict-has-key?** *right* *key* · **matches?** (**dict-value-for-key** *left* *key*) (**dict-value-for-key** *right* *key*))).
+> Dictionaries match positionally: they have the same number of entries, and the keys and the values at each position match.
+
+**value-type** *left* = **dict-type** ∧ **value-type** *right* = **dict-type** → (**matches?** *left* *right* ↔ **dict-size** *left* = **dict-size** *right* ∧ (∀ *index*: `Nat`, *index* ≤ **dict-size** *left* · **matches?** (**dict-key** *left* *index*) (**dict-key** *right* *index*) ∧ **matches?** (**dict-value** *left* *index*) (**dict-value** *right* *index*))).
 
 > A task value only matches itself.
 
@@ -347,7 +355,7 @@ locals   :=  "|" name+ "|"           # names: distinct unqualified symbols
 
 > A dictionary is readable exactly when all its keys and values are readable.
 
-**value-type** *value* = **dict-type** → (**readable?** *value* ↔ (∀ *key*: `Value`, **dict-has-key?** *value* *key* · **readable?** *key* ∧ **readable?** (**dict-value-for-key** *value* *key*))).
+**value-type** *value* = **dict-type** → (**readable?** *value* ↔ (∀ *index*: `Nat`, *index* ≤ **dict-size** *value* · **readable?** (**dict-key** *value* *index*) ∧ **readable?** (**dict-value** *value* *index*))).
 
 > Hashing is congruent with whole-value matching.
 
@@ -358,7 +366,7 @@ locals   :=  "|" name+ "|"           # names: distinct unqualified symbols
 
 ##### Rules
 
-> `matches?` is the equivalence exposed by `match?` and used for dictionary-key identity. Lists match recursively by position. Dictionaries match by their key-value pairs. Task and port values match only themselves. Resolution context, source spans, provenance, and storage identity are absent from these rules and therefore cannot affect matching or hashing.
+> `matches?` is the equivalence exposed by `match?` and used for dictionary-key identity. Lists match recursively by position. Dictionaries match by their entries, in order. Task and port values match only themselves. Resolution context, source spans, provenance, and storage identity are absent from these rules and therefore cannot affect matching or hashing.
 
 **matches?** *left*: `Value`, *right*: `Value` ⇒ `Bool`.
 
@@ -421,11 +429,24 @@ produces a scalar boolean or boolean mask (see Pervasion). For example,
   and then by length; strings are lists of chars. Any other operands,
   including a pair of different kinds, raise a `` `type `` error. However, two
   lists compare only through their first unequal element pair, so the elements
-  after that pair are never compared. `grade` orders by this ordering.
-- A dictionary has no entry order. Every enumeration of one dictionary value
-  (`dict.keys`, `dict.vals`, `dict.pairs`, `each`, printing) visits its
-  entries in the same unspecified order, so its keys and values correspond by
-  position.
+  after that pair are never compared. `grade` and `grade-down` order by this
+  ordering. Both are stable, so elements that compare equal keep their
+  original order.
+- A dictionary's entries have an order, and that order is part of the value.
+  Two dictionaries match only when they have the same keys in the same order
+  and the values under each key match, so `{a 1 b 2}` does not match
+  `{b 2 a 1}`. Every enumeration (`dict.keys`, `dict.vals`, `dict.pairs`,
+  `each`, printing) visits the entries in that order. The entries of a literal
+  or of a dictionary built from lists (`dict.zip`, `dict.from-pairs`) are in
+  source or list order. An operation on an existing dictionary keeps the order
+  of the entries it retains: `put` replaces a value in place and adds a new
+  key at the end, and a merge, including pervasive arithmetic over two
+  dictionaries, keeps the left operand's entries and then adds the right
+  operand's new keys in their order. `group` adds each distinct element in
+  order of its first occurrence.
+- `grade` and `grade-down` over a dictionary return its keys, in the order of
+  their values. Keys whose values compare equal keep their entry order. For
+  example, `"cabacadcbe" group (len) each grade-down 3 take` is `"cab"`.
 - Words that require a boolean reject every value outside the formally defined
   Boolean role, including other ints.
 

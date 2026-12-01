@@ -558,7 +558,8 @@
   dup `packages at dict.keys dup grade at ["alpha" "bravo"] equal
   dup `packages at "alpha" at `version at "2.0.0" equal
   dup `requires at dict.keys dup grade at ["alpha" "bravo" "project"] equal
-  dup pkg.resolution.write pkg.resolution.read equal) `selected-reachability test
+  pkg.resolution.write dup pkg.resolution.read pkg.resolution.write equal) `selected-reachability
+ test
 
  ### defp requirement
  (package version url hash -- requirement : "Construct requirement fixture data.")

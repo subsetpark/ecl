@@ -12,12 +12,6 @@ pub const Value = value.Value;
 pub const DictHandle = value.DictHandle;
 
 const Pair = struct { a: Value, b: Value };
-const DictSearch = struct {
-    a: *DictHandle,
-    b: *DictHandle,
-    entry: usize,
-    candidate: usize,
-};
 
 const Action = union(enum) {
     compare: Pair,
@@ -28,18 +22,8 @@ const Action = union(enum) {
         next: usize,
         len: usize,
     },
-    dict_search: DictSearch,
-    dict_after_key: struct {
-        a: *DictHandle,
-        b: *DictHandle,
-        entry: usize,
-        candidate: usize,
-    },
-    dict_after_value: struct {
-        a: *DictHandle,
-        b: *DictHandle,
-        entry: usize,
-    },
+    /// Compares two dictionaries' value lists after their key lists matched.
+    dict_values: Pair,
 };
 
 /// Blocking structural equality and hashing. These functions drive a cursor
@@ -95,30 +79,19 @@ pub fn matchWithoutStructure(a: Value, b: Value) ?bool {
 pub const MatchProgress = poll.Progress(bool);
 
 /// A cursor that owns the state of one structural comparison. `advance`
-/// performs at most as many worklist transitions as the work budget allows,
-/// including the hashing of nested dict keys.
+/// performs at most as many worklist transitions as the work budget allows.
 pub const MatchCursor = struct {
-    allocator: std.mem.Allocator,
     actions: poll.ChunkStack(Action),
     last: bool = false,
-    hashing: ?Hashing = null,
-
-    const Hashing = struct {
-        search: DictSearch,
-        side: enum { left, right },
-        left_hash: u64 = 0,
-        cursor: HashCursor,
-    };
 
     pub fn init(allocator: std.mem.Allocator, a: Value, b: Value) error{OutOfMemory}!MatchCursor {
         var actions = poll.ChunkStack(Action).init(allocator);
         errdefer actions.deinit();
         try actions.push(.{ .compare = .{ .a = a, .b = b } });
-        return .{ .allocator = allocator, .actions = actions };
+        return .{ .actions = actions };
     }
 
     pub fn deinit(self: *MatchCursor) void {
-        if (self.hashing) |*hashing| hashing.cursor.deinit();
         self.actions.deinit();
         self.* = undefined;
     }
@@ -150,46 +123,6 @@ pub const MatchCursor = struct {
     }
 
     fn step(self: *MatchCursor, work: *poll.WorkBudget) error{OutOfMemory}!?bool {
-        if (self.hashing) |*hashing| {
-            const maybe_hash = try hashing.cursor.step(work);
-            const computed_hash = maybe_hash orelse return null;
-            hashing.cursor.deinit();
-            switch (hashing.side) {
-                .left => {
-                    hashing.left_hash = computed_hash;
-                    hashing.side = .right;
-                    hashing.cursor = try HashCursor.init(
-                        self.allocator,
-                        dictItem(hashing.search.b, true, hashing.search.candidate),
-                    );
-                },
-                .right => {
-                    const search = hashing.search;
-                    const hashes_match = hashing.left_hash == computed_hash;
-                    self.hashing = null;
-                    if (hashes_match) {
-                        try self.actions.push(.{ .dict_after_key = .{
-                            .a = search.a,
-                            .b = search.b,
-                            .entry = search.entry,
-                            .candidate = search.candidate,
-                        } });
-                        try self.actions.push(.{ .compare = .{
-                            .a = dictItem(search.a, true, search.entry),
-                            .b = dictItem(search.b, true, search.candidate),
-                        } });
-                    } else {
-                        try self.actions.push(.{ .dict_search = .{
-                            .a = search.a,
-                            .b = search.b,
-                            .entry = search.entry,
-                            .candidate = search.candidate + 1,
-                        } });
-                    }
-                },
-            }
-            return null;
-        }
         const action = self.actions.pop() orelse return self.last;
         switch (action) {
             .compare => |pair| {
@@ -232,11 +165,16 @@ pub const MatchCursor = struct {
                         } else if (a_header.length() == 0) {
                             self.last = true;
                         } else {
-                            try self.actions.push(.{ .dict_search = .{
-                                .a = a_header,
-                                .b = b_header,
-                                .entry = 0,
-                                .candidate = 0,
+                            // Entry order is part of a dictionary's value, so
+                            // the key lists and then the value lists must
+                            // match positionally.
+                            try self.actions.push(.{ .dict_values = .{
+                                .a = dictList(a_header, false),
+                                .b = dictList(b_header, false),
+                            } });
+                            try self.actions.push(.{ .compare = .{
+                                .a = dictList(a_header, true),
+                                .b = dictList(b_header, true),
                             } });
                         }
                     },
@@ -269,57 +207,12 @@ pub const MatchCursor = struct {
                     list.atUnchecked(continuation.b, continuation.next),
                 );
             },
-            .dict_search => |search| {
-                const b_len: usize = @intCast(search.b.length());
-                if (search.candidate == b_len) {
-                    self.last = false;
-                    return null;
-                }
-                self.hashing = .{
-                    .search = search,
-                    .side = .left,
-                    .cursor = try HashCursor.init(
-                        self.allocator,
-                        dictItem(search.a, true, search.entry),
-                    ),
-                };
-            },
-            .dict_after_key => |continuation| {
-                if (!self.last) {
-                    try self.actions.push(.{ .dict_search = .{
-                        .a = continuation.a,
-                        .b = continuation.b,
-                        .entry = continuation.entry,
-                        .candidate = continuation.candidate + 1,
-                    } });
-                    return null;
-                }
-                try self.actions.push(.{ .dict_after_value = .{
-                    .a = continuation.a,
-                    .b = continuation.b,
-                    .entry = continuation.entry,
-                } });
-                try self.actions.push(.{ .compare = .{
-                    .a = dictItem(continuation.a, false, continuation.entry),
-                    .b = dictItem(continuation.b, false, continuation.candidate),
-                } });
-            },
-            .dict_after_value => |continuation| {
+            .dict_values => |pair| {
                 if (!self.last) return null;
-                const next = continuation.entry + 1;
-                if (next == continuation.a.length()) {
-                    self.last = true;
-                } else {
-                    try self.actions.push(.{ .dict_search = .{
-                        .a = continuation.a,
-                        .b = continuation.b,
-                        .entry = next,
-                        .candidate = 0,
-                    } });
-                }
+                try self.actions.push(.{ .compare = pair });
             },
         }
-        return if (self.hashing == null and self.actions.isEmpty()) self.last else null;
+        return if (self.actions.isEmpty()) self.last else null;
     }
 };
 
@@ -392,17 +285,10 @@ const HashAction = union(enum) {
         index: usize,
         state: u64,
     },
-    dict_after_key: struct {
-        header: *DictHandle,
-        index: usize,
-        state: u64,
-    },
-    dict_after_value: struct {
-        header: *DictHandle,
-        index: usize,
-        state: u64,
-        key_hash: u64,
-    },
+    /// Combines a dictionary's key-list hash, then visits its value list.
+    dict_after_keys: struct { header: *DictHandle, state: u64 },
+    /// Combines a dictionary's value-list hash into its final hash.
+    dict_after_values: u64,
 };
 
 pub const HashProgress = poll.Progress(u64);
@@ -471,12 +357,8 @@ pub const HashCursor = struct {
                         if (count == 0) {
                             self.last = state;
                         } else {
-                            try self.actions.push(.{ .dict_after_key = .{
-                                .header = header,
-                                .index = 0,
-                                .state = state,
-                            } });
-                            try self.actions.push(.{ .visit = dictItem(header, true, 0) });
+                            try self.actions.push(.{ .dict_after_keys = .{ .header = header, .state = state } });
+                            try self.actions.push(.{ .visit = dictList(header, true) });
                         }
                     },
                     .int, .float, .char, .symbol, .task, .port, .address => unreachable,
@@ -506,33 +388,11 @@ pub const HashCursor = struct {
                     try self.visitChild(list.atUnchecked(continuation.collection, next));
                 }
             },
-            .dict_after_key => |continuation| {
-                const key_hash = self.last;
-                try self.actions.push(.{ .dict_after_value = .{
-                    .header = continuation.header,
-                    .index = continuation.index,
-                    .state = continuation.state,
-                    .key_hash = key_hash,
-                } });
-                try self.actions.push(.{
-                    .visit = dictItem(continuation.header, false, continuation.index),
-                });
+            .dict_after_keys => |continuation| {
+                try self.actions.push(.{ .dict_after_values = mix(continuation.state, self.last) });
+                try self.actions.push(.{ .visit = dictList(continuation.header, false) });
             },
-            .dict_after_value => |continuation| {
-                const entry_hash = mix(continuation.key_hash ^ 0x9e37_79b9, self.last);
-                const state = continuation.state +% avalanche(entry_hash);
-                const next = continuation.index + 1;
-                if (next == @as(usize, @intCast(continuation.header.length()))) {
-                    self.last = state;
-                } else {
-                    try self.actions.push(.{ .dict_after_key = .{
-                        .header = continuation.header,
-                        .index = next,
-                        .state = state,
-                    } });
-                    try self.actions.push(.{ .visit = dictItem(continuation.header, true, next) });
-                }
-            },
+            .dict_after_values => |state| self.last = mix(state, self.last),
         }
         return if (self.actions.isEmpty()) self.last else null;
     }
@@ -758,10 +618,10 @@ pub fn intFloatEqual(integer: i64, floating: f64) bool {
     return @as(i64, @intFromFloat(floating)) == integer;
 }
 
-fn dictItem(header: *DictHandle, keys: bool, index: usize) Value {
+/// Returns a dictionary's key list or its value list.
+fn dictList(header: *DictHandle, keys: bool) Value {
     const payload = heap.dictStorageConst(header).payload().*;
-    const child = Value{ .list = if (keys) payload.keys else payload.vals };
-    return list.atUnchecked(child, index);
+    return .{ .list = if (keys) payload.keys else payload.vals };
 }
 
 fn numericHash(number: f64) u64 {

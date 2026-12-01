@@ -1,13 +1,10 @@
-//! Dictionaries in the style of K, which keep their entries in insertion
-//! order. Two dictionaries with the same entries are equal, whatever order the
-//! entries were inserted in.
+//! Dictionaries in the style of K, which keep their entries in order. The
+//! order is part of the value, so two dictionaries with the same entries in a
+//! different order do not match.
 //!
 //! A dictionary stores three parallel lists: keys, values, and the cached hash
-//! of each key (`value.DictPayload`). Insertion order is a representation
-//! choice. The language promises only that every enumeration of one
-//! dictionary value visits its entries in the same order. Equality and
-//! hashing in `equal.zig` treat a dictionary as an unordered mapping, so the
-//! dictionary hash combines its entry hashes commutatively. A dictionary with
+//! of each key (`value.DictPayload`). Equality and hashing in `equal.zig`
+//! compare the key list and the value list positionally. A dictionary with
 //! fewer than `index_threshold` entries is searched linearly. A larger one
 //! also has a lookup index, which does not change the order of the lists.
 

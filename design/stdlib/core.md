@@ -213,6 +213,25 @@ wrap (net.local-address `port at 0 >) @give task.await
 # => [1 2 3]
 ```
 
+### grade-down
+
+#### Examples
+
+```ecl
+[1 2 1 2] grade-down
+# => [1 3 0 2]
+```
+
+A dict is graded by its values and returns its keys. Here `group` maps each
+char to the indices of its occurrences, `(len) each` counts them, and the
+three most frequent chars come first. `c` and `a` both occur three times, so
+they keep the order of their first occurrence:
+
+```ecl
+"cabacadcbe" group (len) each grade-down 3 take
+# => "cab"
+```
+
 ### group
 
 #### Examples

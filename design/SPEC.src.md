@@ -206,11 +206,24 @@ produces a scalar boolean or boolean mask (see Pervasion). For example,
   and then by length; strings are lists of chars. Any other operands,
   including a pair of different kinds, raise a `` `type `` error. However, two
   lists compare only through their first unequal element pair, so the elements
-  after that pair are never compared. `grade` orders by this ordering.
-- A dictionary has no entry order. Every enumeration of one dictionary value
-  (`dict.keys`, `dict.vals`, `dict.pairs`, `each`, printing) visits its
-  entries in the same unspecified order, so its keys and values correspond by
-  position.
+  after that pair are never compared. `grade` and `grade-down` order by this
+  ordering. Both are stable, so elements that compare equal keep their
+  original order.
+- A dictionary's entries have an order, and that order is part of the value.
+  Two dictionaries match only when they have the same keys in the same order
+  and the values under each key match, so `{a 1 b 2}` does not match
+  `{b 2 a 1}`. Every enumeration (`dict.keys`, `dict.vals`, `dict.pairs`,
+  `each`, printing) visits the entries in that order. The entries of a literal
+  or of a dictionary built from lists (`dict.zip`, `dict.from-pairs`) are in
+  source or list order. An operation on an existing dictionary keeps the order
+  of the entries it retains: `put` replaces a value in place and adds a new
+  key at the end, and a merge, including pervasive arithmetic over two
+  dictionaries, keeps the left operand's entries and then adds the right
+  operand's new keys in their order. `group` adds each distinct element in
+  order of its first occurrence.
+- `grade` and `grade-down` over a dictionary return its keys, in the order of
+  their values. Keys whose values compare equal keep their entry order. For
+  example, `"cabacadcbe" group (len) each grade-down 3 take` is `"cab"`.
 - Words that require a boolean reject every value outside the formally defined
   Boolean role, including other ints.
 

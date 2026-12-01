@@ -454,7 +454,7 @@ wrap (net.local-address `port at 0 >) @give task.await
 `( name -- value )` — Return the value of the variable `name` in the process environment.
 
 ### grade
-`( list -- indices )` — Return the indices of `list` permuted such that their associated elements are sorted in ascending order.
+`( collection -- positions )` — Return the positions of `collection` in the ascending order of their elements: indices for a list, and keys for a dict, ordered by their values. The sort is stable, so equal elements keep their original order.
 
 #### Examples
 
@@ -468,8 +468,28 @@ wrap (net.local-address `port at 0 >) @give task.await
 # => [1 2 3]
 ```
 
+### grade-down
+`( collection -- positions )` — Return the positions of `collection` in the descending order of their elements: indices for a list, and keys for a dict, ordered by their values. The sort is stable, so equal elements keep their original order.
+
+#### Examples
+
+```ecl
+[1 2 1 2] grade-down
+# => [1 3 0 2]
+```
+
+A dict is graded by its values and returns its keys. Here `group` maps each
+char to the indices of its occurrences, `(len) each` counts them, and the
+three most frequent chars come first. `c` and `a` both occur three times, so
+they keep the order of their first occurrence:
+
+```ecl
+"cabacadcbe" group (len) each grade-down 3 take
+# => "cab"
+```
+
 ### group
-`( list -- dict )` — Return a dict from each distinct element of `list` to the ascending list of indices of its occurrences.
+`( list -- dict )` — Return a dict from each distinct element of `list` to the ascending list of indices of its occurrences. The keys are in the order of their first occurrence.
 
 #### Examples
 
