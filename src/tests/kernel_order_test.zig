@@ -176,7 +176,19 @@ test "order: dict operations keep the order of the entries they retain" {
     try helper.expectStack(
         "{b 1 a 2} `b 9 put {b 1 a 2} `c 9 put {b 1 a 2} {c 3 b 4} dict.merge " ++
             "{b 1 a 2} {c 3 b 4} + {c 1 b 2 a 3} `b del {c 1 b 2 a 3} [a c] dict.take",
-        "{b 9 a 2} {b 1 a 2 c 9} {b 4 a 2 c 3} {b 5 a 2 c 3} {c 1 a 3} {c 1 a 3}",
+        "{b 9 a 2} {b 1 a 2 c 9} {b 4 a 2 c 3} {b 5 a 2 c 3} {c 1 a 3} {a 3 c 1}",
+    );
+}
+
+test "order: dict.take returns entries in the order of its key list" {
+    // A graded key list reorders a dict the way a graded index list reorders
+    // a list through `at`. A repeated key keeps its first position, and a key
+    // absent from the dict is skipped.
+    try helper.expectStack(
+        "{a 3 b 1 c 2} dup grade dict.take {a 3 b 1 c 2} dup grade-down dict.take " ++
+            "{a 1 b 2} [b a b] dict.take {a 1 b 2} [c b] dict.take {} [a] dict.take " ++
+            "{a 1 b 2 c 3} [c] dict.del",
+        "{b 1 c 2 a 3} {a 3 c 2 b 1} {b 2 a 1} {b 2} {} {a 1 b 2}",
     );
 }
 

@@ -44,3 +44,19 @@
 {a 1 b 2} [b] dict.split pair
 # => ({b 2} {a 1})
 ```
+
+### take
+
+#### Examples
+
+```ecl
+{a 1 b 2 c 3} [c a] dict.take
+# => {c 3 a 1}
+```
+
+A graded key list sorts a dictionary by its values:
+
+```ecl
+{a 3 b 1 c 2} dup grade dict.take
+# => {b 1 c 2 a 3}
+```

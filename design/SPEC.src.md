@@ -220,10 +220,13 @@ produces a scalar boolean or boolean mask (see Pervasion). For example,
   key at the end, and a merge, including pervasive arithmetic over two
   dictionaries, keeps the left operand's entries and then adds the right
   operand's new keys in their order. `group` adds each distinct element in
-  order of its first occurrence.
+  order of its first occurrence. `dict.take` is the exception: it returns the
+  selected entries in the order of its key list, so a key list reorders a
+  dictionary the way an index list reorders a list through `at`.
 - `grade` and `grade-down` over a dictionary return its keys, in the order of
   their values. Keys whose values compare equal keep their entry order. For
-  example, `"cabacadcbe" group (len) each grade-down 3 take` is `"cab"`.
+  example, `"cabacadcbe" group (len) each grade-down 3 take` is `"cab"`, and
+  `{a 3 b 1 c 2} dup grade dict.take` is `{b 1 c 2 a 3}`.
 - Words that require a boolean reject every value outside the formally defined
   Boolean role, including other ints.
 
