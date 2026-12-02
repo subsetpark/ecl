@@ -108,7 +108,7 @@ pub const words = [_]env.BuiltinWord{
     .{
         .name = "take",
         .effect = "dict keys -- dict",
-        .doc = "Return a dictionary containing only the entries in `dict` corresponding to `keys`.",
+        .doc = "Return a dictionary containing only the entries in `dict` corresponding to `keys`, in the order of `keys`. A key that occurs more than once in `keys` takes the position of its first occurrence, and a key absent from `dict` is skipped.",
         .primitive = take,
     },
     .{
@@ -317,10 +317,17 @@ fn selectKeys(fiber: *Fiber, keep: bool) MachineError!void {
     defer dictionary.deinit();
     const count: usize = @intCast(dictionary.borrow().dict.length());
     const selected = try fiber.allocator.alloc(bool, count);
+    // `startDriver` frees the driver's fields when it fails, so `selected` is
+    // released here only for a failure before the driver owns it.
+    const order = fiber.allocator.alloc(usize, count) catch |err| {
+        fiber.allocator.free(selected);
+        return err;
+    };
     try fiber.startDriver(DictSelectDriver{
         .dictionary = .init(dictionary.take()),
         .selector = .init(selector.take()),
         .selected = .init(selected),
+        .order = .init(order),
         .keep = keep,
     });
 }
@@ -333,6 +340,9 @@ const DictSelectDriver = struct {
     dictionary: heap.Owned(Value),
     selector: heap.Owned(Value),
     selected: heap.Owned([]bool),
+    /// The positions of the selected entries, in the order their keys first
+    /// appear in the selector. `take` copies entries in this order.
+    order: heap.Owned([]usize),
     keep: bool,
     key_index: usize = 0,
     finder: ?heap.Owned(dict_storage.FindCursor) = null,
@@ -380,6 +390,7 @@ const DictSelectDriver = struct {
                         if (self.finder.?.borrow().foundIndex()) |position| {
                             if (!self.selected.borrow()[position]) {
                                 self.selected.borrow()[position] = true;
+                                self.order.borrow()[self.selected_count] = position;
                                 self.selected_count += 1;
                             }
                         }
@@ -389,7 +400,8 @@ const DictSelectDriver = struct {
                 }
             },
             .copy => {
-                if (self.index == self.selected.borrow().len) {
+                const limit = if (self.keep) self.selected_count else self.selected.borrow().len;
+                if (self.index == limit) {
                     self.materializer = .init(try dict_storage.Materializer.initBorrowedPairs(
                         fiber.allocator,
                         self.pairs.?.borrow(),
@@ -398,10 +410,13 @@ const DictSelectDriver = struct {
                     self.phase = .materialize;
                     continue;
                 }
-                if (self.selected.borrow()[self.index] == self.keep) {
+                const position: ?usize = if (self.keep)
+                    self.order.borrow()[self.index]
+                else if (self.selected.borrow()[self.index]) null else self.index;
+                if (position) |source| {
                     self.pairs.?.borrow()[self.destination_index] = .{
-                        dict_storage.keyAt(self.dictionary.borrow().dict, self.index),
-                        dict_storage.valueAt(self.dictionary.borrow().dict, self.index),
+                        dict_storage.keyAt(self.dictionary.borrow().dict, source),
+                        dict_storage.valueAt(self.dictionary.borrow().dict, source),
                     };
                     self.destination_index += 1;
                 }

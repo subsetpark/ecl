@@ -116,17 +116,17 @@
  `evolve test
 
  ### test selection
- (-- : "Filter and select keys while preserving dictionary order.")
+ (-- : "Filter keys while preserving dictionary order, and take entries in key-list order.")
  ({a 1 b 2 c 3} (nip 2 >) dict.filter {c 3} equal
   {a 1 b 2 c 3} (nip 2 >) dict.reject {a 1 b 2} equal
-  {a 1 b 2 c 3} [c missing a] dict.take {a 1 c 3} equal
+  {a 1 b 2 c 3} [c missing a] dict.take {c 3 a 1} equal
   {a 1 b 2 c 3} [b missing] dict.del {a 1 c 3} equal
   {[1 3] "pair" 1 "one" 2 "two"} [[1 3] 1] dict.del {2 "two"} equal
-  {"ab" 1 [1 2] 2 c 3} [[1 2] "ab" "ab"] dict.take {"ab" 1 [1 2] 2} equal
+  {"ab" 1 [1 2] 2 c 3} [[1 2] "ab" "ab"] dict.take {[1 2] 2 "ab" 1} equal
   {"ab" 1 [1 2] 2} ["ab"] dict.split {[1 2] 2} equal {"ab" 1} equal
   {a 1 b 2 c 3} [c a] dict.split
   {b 2} equal
-  {a 1 c 3} equal
+  {c 3 a 1} equal
   ({a 1} `a dict.del) `type `dict.core.del raises-word)
  `selection test
 

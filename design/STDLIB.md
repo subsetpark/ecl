@@ -1219,7 +1219,21 @@ Operations on the primitive dict type.
 ```
 
 ### take
-`( dict keys -- dict )` — Return a dictionary containing only the entries in `dict` corresponding to `keys`.
+`( dict keys -- dict )` — Return a dictionary containing only the entries in `dict` corresponding to `keys`, in the order of `keys`. A key that occurs more than once in `keys` takes the position of its first occurrence, and a key absent from `dict` is skipped.
+
+#### Examples
+
+```ecl
+{a 1 b 2 c 3} [c a] dict.take
+# => {c 3 a 1}
+```
+
+A graded key list sorts a dictionary by its values:
+
+```ecl
+{a 3 b 1 c 2} dup grade dict.take
+# => {b 1 c 2 a 3}
+```
 
 ### update
 `( dict keys (q: value -- value) -- updated )` — Return `dict` where `q` has been applied to the values corresponding to each key in `keys`.
