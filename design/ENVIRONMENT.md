@@ -662,7 +662,7 @@ fetch, synchronize, or bootstrap them through a package manager.
 ```text
 ecl                              start a REPL on a terminal; otherwise read stdin
 ecl -e <SOURCE> [ARGS…]          evaluate source and print the final stack
-ecl <FILE> [ARGS…]               run a UTF-8 script
+ecl [-p] <FILE> [ARGS…]          run a UTF-8 script
 ecl <SOURCE> [ARGS…]             evaluate source and print the final stack
 ecl - [ARGS…]                    read stdin as one submission
 ecl fmt <FILE|->                 format source to stdout
@@ -679,8 +679,9 @@ reported as a missing script. Trailing arguments are available through
 `args`.
 
 Evaluation requested with `-e`, source text, or standard input prints the
-final stack. Script-file mode leaves the final stack unprinted. Errors are
-printed to standard error.
+final stack. Script-file mode and installed applications leave the final
+stack unprinted unless `-p` or `--print-stack` precedes the file or
+application name. Errors are printed to standard error.
 
 Process status is `0` on success, the status supplied to `exit`, `1` for a
 failed unit or command usage error, and `2` for out-of-memory.

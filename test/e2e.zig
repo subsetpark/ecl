@@ -1027,6 +1027,16 @@ test "scripts print only explicitly" {
     });
     defer loud.deinit();
     try loud.expect(.{ .exit_code = 0, .stdout = "hivisible\n", .stderr = "" });
+
+    try temporary.dir.writeFile(io, .{ .sub_path = "stack.ecl", .data = "args 3 4 +" });
+    for ([_][]const u8{ "-p", "--print-stack" }) |flag| {
+        var printed = try cli.runOptions(.{
+            .argv = &.{ exe, flag, "stack.ecl", "x" },
+            .cwd = .{ .dir = temporary.dir },
+        });
+        defer printed.deinit();
+        try printed.expect(.{ .exit_code = 0, .stdout = "(\"x\") 7\n", .stderr = "" });
+    }
 }
 
 test "e2e: io.pp and final stack display elide huge lists while str stays canonical" {
