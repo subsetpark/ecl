@@ -317,8 +317,12 @@ fn selectKeys(fiber: *Fiber, keep: bool) MachineError!void {
     defer dictionary.deinit();
     const count: usize = @intCast(dictionary.borrow().dict.length());
     const selected = try fiber.allocator.alloc(bool, count);
-    errdefer fiber.allocator.free(selected);
-    const order = try fiber.allocator.alloc(usize, count);
+    // `startDriver` frees the driver's fields when it fails, so `selected` is
+    // released here only for a failure before the driver owns it.
+    const order = fiber.allocator.alloc(usize, count) catch |err| {
+        fiber.allocator.free(selected);
+        return err;
+    };
     try fiber.startDriver(DictSelectDriver{
         .dictionary = .init(dictionary.take()),
         .selector = .init(selector.take()),
