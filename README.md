@@ -110,11 +110,13 @@ Save this as `hello.ecl`:
 ```
 
 Then run `ecl hello.ecl`. Scripts print through words such as `io.print` and
-`io.pp`; expressions and piped input print the final stack. Arguments after
+`io.pp`; expressions and piped input print the final stack, and `-p` makes
+a script print it too. Arguments after
 a script or expression are available through `args`.
 
 ```sh
 ecl hello.ecl              # Run a script
+ecl -p hello.ecl           # Run a script and print the final stack
 ecl -e '3 4 +'             # Explicitly evaluate source
 printf '3 4 +' | ecl       # Evaluate standard input
 ecl fmt hello.ecl          # Print formatted source

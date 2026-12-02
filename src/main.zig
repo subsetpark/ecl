@@ -28,6 +28,7 @@ const help =
     \\    ecl                         Start a REPL (or read stdin as one submission)
     \\    ecl -e <SOURCE> [ARGS...]  Evaluate source and print the stack
     \\    ecl <FILE> [ARGS...]       Run a UTF-8 script
+    \\    ecl -p <FILE> [ARGS...]    Run a UTF-8 script and print the stack
     \\    ecl <SOURCE> [ARGS...]     Evaluate source and print the stack
     \\    ecl fmt <FILE|->           Format source to standard output
     \\    ecl fmt -w <FILE>          Format and atomically rewrite a file
@@ -36,6 +37,7 @@ const help =
     \\
     \\OPTIONS:
     \\    -e, --eval <SOURCE>        Evaluate source text
+    \\    -p, --print-stack          Print the final stack after a script
     \\    -h, --help                 Show this help
     \\    -V, --version              Show the version
     \\
@@ -97,12 +99,7 @@ fn dispatch(startup: Startup) AppError!u8 {
     const arguments = init.process.minimal.args.toSlice(init.process.arena.allocator()) catch
         return error.OutOfMemory;
     const cli = arguments[1..];
-    if (cli.len == 0) {
-        init = try configuredWorkers(init) orelse return 2;
-        const tty = std.Io.File.stdin().isTty(init.process.io) catch return error.Io;
-        return if (tty) repl(init) else runStdin(init, &.{});
-    }
-    const first = cli[0];
+    const first: []const u8 = if (cli.len > 0) cli[0] else "";
     if (std.mem.eql(u8, first, "-h") or std.mem.eql(u8, first, "--help")) {
         try writeFile(init.process.io, .stdout, help);
         return 0;
@@ -117,6 +114,18 @@ fn dispatch(startup: Startup) AppError!u8 {
     if (std.mem.eql(u8, first, "fmt")) return formatCommand(init, cli[1..]);
     if (std.mem.eql(u8, first, "test")) return testCommand(init, cli[1..]);
     init = try configuredWorkers(init) orelse return 2;
+    // `-p` makes script files and installed applications print the final
+    // stack. Every other evaluation mode prints it without the flag.
+    const print_stack = std.mem.eql(u8, first, "-p") or std.mem.eql(u8, first, "--print-stack");
+    return evaluate(init, if (print_stack) cli[1..] else cli, print_stack);
+}
+
+fn evaluate(init: Startup, cli: []const []const u8, print_stack: bool) AppError!u8 {
+    if (cli.len == 0) {
+        const tty = std.Io.File.stdin().isTty(init.process.io) catch return error.Io;
+        return if (tty) repl(init) else runStdin(init, &.{});
+    }
+    const first = cli[0];
     if (std.mem.eql(u8, first, "-e") or std.mem.eql(u8, first, "--eval")) {
         if (cli.len < 2) return emitSyntheticError(
             init,
@@ -127,7 +136,7 @@ fn dispatch(startup: Startup) AppError!u8 {
         return executeSource(init, "<command>", cli[1], cli[2..], true, .data);
     }
     if (std.mem.eql(u8, first, "-")) return runStdin(init, cli[1..]);
-    if (try installedApplication(init, first, cli[1..])) |status| return status;
+    if (try installedApplication(init, first, cli[1..], print_stack)) |status| return status;
     const is_file: bool = file: {
         std.Io.Dir.cwd().access(init.process.io, first, .{ .read = true }) catch |err| switch (err) {
             error.FileNotFound, error.NameTooLong, error.BadPathName => break :file false,
@@ -143,7 +152,7 @@ fn dispatch(startup: Startup) AppError!u8 {
             .unlimited,
         ) catch |err| return emitIoError(init, "cannot read script", err);
         defer init.process.gpa.free(source);
-        return executeSource(init, first, source, cli[1..], false, .data);
+        return executeSource(init, first, source, cli[1..], print_stack, .data);
     }
     if (std.mem.endsWith(u8, first, ".ecl")) {
         var buffer: [512]u8 = undefined;
@@ -163,7 +172,7 @@ fn applicationName(name: []const u8) bool {
     return true;
 }
 
-fn installedApplication(init: Startup, name: []const u8, arguments: []const []const u8) AppError!?u8 {
+fn installedApplication(init: Startup, name: []const u8, arguments: []const []const u8, print_stack: bool) AppError!?u8 {
     if (!applicationName(name)) return null;
     const allocator = init.process.gpa;
     const executable = std.process.executablePathAlloc(init.process.io, allocator) catch |err| switch (err) {
@@ -187,7 +196,7 @@ fn installedApplication(init: Startup, name: []const u8, arguments: []const []co
     defer allocator.free(source);
     var application = init;
     application.module_root = app_dir;
-    return try executeSource(application, entry_path, source, arguments, false, .data);
+    return try executeSource(application, entry_path, source, arguments, print_stack, .data);
 }
 
 const test_help =
