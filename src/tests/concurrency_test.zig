@@ -457,14 +457,12 @@ test "concurrency: @each is a reflective prelude definition" {
     defer runtime.deinit();
     try runOk(
         &runtime,
-        "`@each doc len 0 > `@each see words",
+        "`@each doc len 0 > `@each see `core exports (`@each match?) any?",
     );
     var reflected = try display(&runtime);
     defer reflected.deinit();
-    try std.testing.expectEqualStrings("1", reflected.bytes());
+    try std.testing.expectEqualStrings("1 1", reflected.bytes());
     try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "@spawn") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "@each") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "task-join") == null);
 }
 
 test "concurrency: terminal @each child errors settle join cleanup" {

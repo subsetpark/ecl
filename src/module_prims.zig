@@ -27,7 +27,7 @@ pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
         .{ .name = "import", .primitive = importAs(.public), .effect = "module-name bindings --", .doc = "For each value in `bindings`, create a public alias in the current namespace from <value> to <module-name>.<value>." },
         .{ .name = "importp", .primitive = importAs(.private), .effect = "module-name q --", .doc = "For each value in `bindings`, create a private alias in the current namespace from <value> to <module-name>.<value>." },
         .{ .name = "qualify", .primitive = qualify, .effect = "module-name binding-name -- qualified-word", .doc = "Create a symbol value containing the qualified name `module-name`.`binding-name`." },
-        .{ .name = "words", .primitive = words, .effect = "--", .doc = "Print all visible words in sorted order." },
+        .{ .name = "words", .primitive = words, .effect = "-- names", .doc = "Return the words defined in the current namespace, public and private, as a list of symbols in codepoint order. In the session, the list contains the session's definitions and imports. In a module's code, the list contains that module's definitions and imports. The list does not contain core's words, which `` `core exports `` returns." },
         .{ .name = "exports", .primitive = exportsWord, .effect = "module-name -- names", .doc = "Return the public words of a module as a list of symbols in codepoint order." },
         .{ .name = "module-doc", .primitive = moduleDocWord, .effect = "module-name -- string", .doc = "Return the docstring of `module-name`'s current image." },
         .{ .name = "@load", .primitive = load, .effect = "path --", .doc = "Evaluate the source file at `path`. The file is run in a new unit." },
@@ -358,31 +358,39 @@ const QualifyDriver = struct {
     }
 };
 fn words(fiber: *Fiber) MachineError!void {
-    try fiber.startDriver(WordsDriver.init(fiber));
+    try fiber.startDriver(NameListDriver.initOwn(fiber));
 }
 
 fn exportsWord(fiber: *Fiber) MachineError!void {
     const requested = try fiber.popWord();
-    try fiber.startDriver(ExportsDriver.init(fiber, requested));
+    try fiber.startDriver(NameListDriver.initExports(fiber, requested));
 }
 
-/// Implements `exports`. The driver collects the public names of one module,
-/// or of core, sorts them, and builds the list of symbols. If the module is
-/// not loaded yet, the driver rewinds this call and starts the same automatic
-/// load that a qualified word uses. When the call runs again, the module is
-/// registered.
-const ExportsDriver = struct {
+/// Implements `exports` and `words`. The driver collects one set of names,
+/// sorts them, and builds the list of symbols.
+///
+/// - For `exports`, the set is the public names of one module, or of core.
+///   If the module is not loaded yet, the driver rewinds the call and starts
+///   the same automatic load that a qualified word uses. When the call runs
+///   again, the module is registered.
+/// - For `words`, the set is every name that the running root defines
+///   itself, public and private.
+const NameListDriver = struct {
     pub const ownership: heap.DriverOwnership = .fields;
     allocator: std.mem.Allocator,
-    /// The operand as it was written, including its link. After an
-    /// automatic load, the driver pushes it back and the call runs again.
-    requested: value.Symbol,
     found: heap.Owned(poll_api.ChunkList(u32)),
     state: heap.Owned(State),
 
     const State = union(enum) {
-        validate: intern.ModuleNameCursor,
+        validate: struct {
+            /// The operand as it was written, including its link. After an
+            /// automatic load, the driver pushes it back and the call runs
+            /// again.
+            requested: value.Symbol,
+            cursor: intern.ModuleNameCursor,
+        },
         acquire: struct {
+            requested: value.Symbol,
             name: intern.ModuleName,
             lookup: heap.Owned(machine.HeldModuleLookup),
         },
@@ -393,6 +401,7 @@ const ExportsDriver = struct {
             cursor: modules.ModulePublicNameCursor,
         },
         core_names: heap.Owned(reflection.VisibleNameCursor),
+        own_names: heap.Owned(reflection.OwnNameCursor),
         sort: heap.Owned(reflection.SortedUniqueNameCursor),
         fill: struct {
             names: heap.Owned(reflection.SortedUniqueNames),
@@ -410,6 +419,7 @@ const ExportsDriver = struct {
                 .acquire => |*acquire| acquire.lookup.deinit(releases, allocator),
                 .module_names => |*names| names.view.deinit(releases, allocator),
                 .core_names => |*cursor| cursor.deinit(releases, allocator),
+                .own_names => |*cursor| cursor.deinit(releases, allocator),
                 .sort => |*cursor| cursor.deinit(releases, allocator),
                 .fill => |*fill| {
                     fill.values.deinit(releases, allocator);
@@ -420,38 +430,49 @@ const ExportsDriver = struct {
         }
     };
 
-    fn init(fiber: *Fiber, requested: value.Symbol) ExportsDriver {
+    fn initExports(fiber: *Fiber, requested: value.Symbol) NameListDriver {
         const core_requested = intern.isReservedRegistryBytes(intern.get(requested.name));
+        return init(fiber, if (core_requested)
+            .{ .core_names = .init(reflection.VisibleNameCursor.init(.core, fiber.environment)) }
+        else
+            .{ .validate = .{ .requested = requested, .cursor = .init(requested.name) } });
+    }
+
+    fn initOwn(fiber: *Fiber) NameListDriver {
+        return init(fiber, .{ .own_names = .init(reflection.OwnNameCursor.init(
+            fiber.visibleNameRoot(),
+            fiber.environment,
+        )) });
+    }
+
+    fn init(fiber: *Fiber, state: State) NameListDriver {
         return .{
             .allocator = fiber.allocator,
-            .requested = requested,
             .found = .init(poll_api.ChunkList(u32).init(fiber.allocator)),
-            .state = .init(if (core_requested)
-                .{ .core_names = .init(reflection.VisibleNameCursor.init(.core, fiber.environment)) }
-            else
-                .{ .validate = .init(requested.name) }),
+            .state = .init(state),
         };
     }
 
-    fn replace(self: *ExportsDriver, fiber: *Fiber, next: State) void {
+    fn replace(self: *NameListDriver, fiber: *Fiber, next: State) void {
         self.state.borrowMut().deinit(fiber.releases, fiber.allocator);
         self.state.borrowMut().* = next;
     }
 
-    fn startSort(self: *ExportsDriver, fiber: *Fiber) MachineError!void {
+    fn startSort(self: *NameListDriver, fiber: *Fiber) MachineError!void {
         const cursor = try reflection.SortedUniqueNameCursor.init(self.allocator, self.found.borrowMut());
         self.replace(fiber, .{ .sort = .init(cursor) });
     }
 
-    pub fn advance(fiber: *Fiber, self: *ExportsDriver) MachineError!machine.WorkProgress {
+    pub fn advance(fiber: *Fiber, self: *NameListDriver) MachineError!machine.WorkProgress {
         const work = fiber.workBudget();
         while (work.spend()) switch (self.state.borrowMut().*) {
-            .validate => |*validation| switch (validation.advance()) {
+            .validate => |*validation| switch (validation.cursor.advance()) {
                 .pending => {},
                 .complete => |name| {
                     const module_name = name orelse
                         return fiber.fail(.domain, "exports requires a valid module name");
                     self.replace(fiber, .{ .acquire = .{
+                        .requested = validation.requested,
                         .name = module_name,
                         .lookup = .init(fiber.moduleLookup(module_name)),
                     } });
@@ -466,7 +487,7 @@ const ExportsDriver = struct {
                         .cursor = generation.publicNameCursor(),
                     } });
                 } else {
-                    const requested = self.requested;
+                    const requested = acquire.requested;
                     const module_name = acquire.name;
                     fiber.retireDriver(self);
                     return fiber.retryQualifiedOperandAfterLoad(
@@ -481,6 +502,11 @@ const ExportsDriver = struct {
                 .item => |name| try self.found.borrowMut().append(name),
             },
             .core_names => |*cursor| switch (cursor.borrowMut().advance()) {
+                .pending => {},
+                .complete => try self.startSort(fiber),
+                .item => |name| try self.found.borrowMut().append(name),
+            },
+            .own_names => |*cursor| switch (cursor.borrowMut().advance()) {
                 .pending => {},
                 .complete => try self.startSort(fiber),
                 .item => |name| try self.found.borrowMut().append(name),
@@ -578,118 +604,6 @@ const ModuleDocDriver = struct {
     }
 };
 
-const WordsDriver = struct {
-    pub const ownership: heap.DriverOwnership = .fields;
-    allocator: std.mem.Allocator,
-    found: heap.Owned(poll_api.ChunkList(u32)),
-    actions: heap.Owned(reflection.ActionPlan),
-    state: heap.Owned(State),
-
-    const State = union(enum) {
-        visible: heap.Owned(reflection.VisibleNameCursor),
-        postprocess: heap.Owned(reflection.SortedUniqueNameCursor),
-        actions: struct {
-            names: heap.Owned(reflection.SortedUniqueNames),
-            index: usize,
-        },
-        render: heap.Owned(reflection.SortedUniqueNames),
-        write: struct {
-            names: heap.Owned(reflection.SortedUniqueNames),
-            rendered: heap.Owned([]u8),
-        },
-
-        pub fn deinit(
-            self: *State,
-            releases: *heap.ReleaseDomain,
-            allocator: std.mem.Allocator,
-        ) void {
-            switch (self.*) {
-                .visible => |*visible| visible.deinit(releases, allocator),
-                .postprocess => |*cursor| cursor.deinit(releases, allocator),
-                .actions => |*actions| actions.names.deinit(releases, allocator),
-                .render => |*names| names.deinit(releases, allocator),
-                .write => |*write| {
-                    write.rendered.deinit(releases, allocator);
-                    write.names.deinit(releases, allocator);
-                },
-            }
-        }
-    };
-
-    fn init(fiber: *Fiber) WordsDriver {
-        return .{
-            .allocator = fiber.allocator,
-            .found = .init(poll_api.ChunkList(u32).init(fiber.allocator)),
-            .actions = .init(reflection.ActionPlan.init(fiber.allocator)),
-            .state = .init(.{ .visible = .init(reflection.VisibleNameCursor.init(
-                fiber.visibleNameRoot(),
-                fiber.environment,
-            )) }),
-        };
-    }
-    fn append(self: *WordsDriver, name: u32) error{OutOfMemory}!void {
-        try self.found.borrowMut().append(name);
-    }
-    pub fn advance(fiber: *Fiber, self: *WordsDriver) MachineError!machine.WorkProgress {
-        const work = fiber.workBudget();
-        while (work.spend()) switch (self.state.borrowMut().*) {
-            .visible => |*visible| switch (visible.borrowMut().advance()) {
-                .pending => {},
-                .complete => {
-                    const cursor = try reflection.SortedUniqueNameCursor.init(
-                        self.allocator,
-                        self.found.borrowMut(),
-                    );
-                    visible.deinit(fiber.releases, fiber.allocator);
-                    self.state.borrowMut().* = .{ .postprocess = .init(cursor) };
-                },
-                .item => |name| try self.append(name),
-            },
-            .postprocess => |*cursor| switch (try cursor.borrowMut().advance(work)) {
-                .pending => {},
-                .complete => |names| {
-                    cursor.deinit(fiber.releases, fiber.allocator);
-                    self.state.borrowMut().* = .{ .actions = .{
-                        .names = .init(names),
-                        .index = 0,
-                    } };
-                },
-            },
-            .actions => |*actions| {
-                const names = actions.names.borrow().items();
-                if (actions.index != names.len) {
-                    const name = names[actions.index];
-                    if (actions.index != 0)
-                        try self.actions.borrowMut().add(.{ .bytes = " " });
-                    try self.actions.borrowMut().add(.{ .name = name });
-                    actions.index += 1;
-                    continue;
-                }
-                try self.actions.borrowMut().add(.{ .bytes = "\n" });
-                self.actions.borrowMut().finish();
-                const owned_names = actions.names.take();
-                self.state.borrowMut().* = .{ .render = .init(owned_names) };
-            },
-            .render => |*names| switch (try self.actions.borrowMut().advance(work)) {
-                .pending => {},
-                .complete => |bytes| {
-                    self.state.borrowMut().* = .{ .write = .{
-                        .names = .init(names.take()),
-                        .rendered = .init(bytes),
-                    } };
-                },
-            },
-            .write => |*write| {
-                fiber.inherited.runtime().console.writeOutput(write.rendered.borrow(), false) catch return writeFailure(fiber);
-                return .completed;
-            },
-        };
-        return .stepped;
-    }
-};
-fn writeFailure(fiber: *Fiber) MachineError {
-    return fiber.fail(.io, "standard output write failed");
-}
 fn load(fiber: *Fiber) MachineError!void {
     var path_value = try fiber.popValue();
     defer path_value.deinit();

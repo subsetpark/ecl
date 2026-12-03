@@ -450,11 +450,14 @@ test "module: import explicitly replaces requested bindings and preserves metada
     // replacing them produces no warning.
     try expectOk(&runtime, "(3 `average set ( -- n : \"Count.\") (4) `count def 5 `other set) `stats @defm " ++
         "1 `average set `stats (average count) import average count " ++
-        "`count doc \"Count.\" match? `count see");
+        "`count doc \"Count.\" match? `count see `stats.count see");
     try std.testing.expectEqualStrings("", diagnostics.written());
-    // An import creates an alias, and reflection shows the definition that
-    // the alias selects.
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "(-- n : \"Count.\") (4)\n") != null);
+    // An import creates an alias. `doc` reads the definition that the alias
+    // selects, and `see` prints the import that created the alias.
+    try std.testing.expectEqualStrings(
+        "`stats (count) import\n(-- n : \"Count.\") (4) `count def\n",
+        output.written(),
+    );
     try std.testing.expectEqual(@as(i64, 3), runtime.stackItems()[0].int);
     try std.testing.expectEqual(@as(i64, 4), runtime.stackItems()[1].int);
     try std.testing.expectEqual(@as(i64, 1), runtime.stackItems()[2].int);
@@ -604,13 +607,11 @@ test "reflection: see omits the definition wrapper" {
     }), .default, .evaluate);
     defer runtime.deinit();
     try expectOk(&runtime, "(40 `s setp ( -- n ) (s 2 +) `f def) `m @defm `m (f) import " ++
-        "`m.f see 9 `f set `f see words");
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "(s 2 +)\n") != null);
-    // `see` prints the stored capture rather than reconstructing the `set`
-    // spelling.
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "[9]\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), " f ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), " s ") == null);
+        "`m.f see 9 `f set `f see");
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "(s 2 +) `f def\n") != null);
+    // `see` prints the stored capture as a `def`, because `set` stores its
+    // value as a capture body.
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "[9] `f def\n") != null);
 }
 
 test "session completion: core names are available before the first unit" {
@@ -769,7 +770,7 @@ test "modules: module set and setp publish unannotated constants" {
     try expectErrorContains(&runtime, "m.h", &.{ "kind undefined-word", "word m.h" });
     try expectOk(&runtime, "`m.x see");
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "(-- value)") == null);
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "[7]\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "[7] `x def\n") != null);
 }
 
 test "modules: cross-home constant references cross unchecked while declared effects still bind" {

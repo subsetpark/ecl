@@ -110,7 +110,7 @@ test "every primitive exposes meaningful reflective documentation" {
     try std.testing.expectEqualStrings(expected.written(), display.bytes());
     try expectOk(&runtime, "`uncons see `apply see");
     try std.testing.expectEqualStrings(
-        "(list -- first rest : \"Split a nonempty `list` into its first element and remaining elements.\")\n(dup first swap rest)\n" ++
+        "(list -- first rest : \"Split a nonempty `list` into its first element and remaining elements.\")\n(dup first swap rest) `uncons def\n" ++
             "(quotation -- ... : \"Run `quotation` on the current stack.\") <primitive>\n",
         output.written(),
     );
@@ -207,6 +207,28 @@ test "exports lists a module's public words" {
     });
 }
 
+test "words lists the current namespace's own words" {
+    try support.expectStacks(&.{
+        .{ .name = "an empty session", .source = "words", .expected = "()" },
+        .{
+            .name = "session definitions and imports, sorted",
+            .source = "(1) `zeta def (2) `alpha def `dict (get) import words",
+            .expected = "(`alpha `get `zeta)",
+        },
+        .{
+            .name = "an import shadowed by a session binding is listed once",
+            .source = "(1 `hidden setp 2 `zebra set 3 `alpha set) `m @defm " ++
+                "`m (alpha zebra) import 4 `zebra set words",
+            .expected = "(`alpha `zebra)",
+        },
+        .{
+            .name = "a module's own words, private included",
+            .source = "((1) `shown def (2) `hidden defp (words) `listed def) `m @defm m.listed",
+            .expected = "(`hidden `listed `shown)",
+        },
+    });
+}
+
 test "invocation effects: task words declare their contracts" {
     try support.expectStack(
         "`task.await effect `task.cancel effect `task.pending effect `task.await-any effect `task.await-for effect",
@@ -291,11 +313,40 @@ test "multiline documentation is normalized and see prints annotation and canoni
     // real line breaks, not the `\n` escapes that the canonical string
     // rendering prints.
     try std.testing.expectEqualStrings(
-        "(x -- y : \"Square a numeric value.\") (dup *)\n" ++
-            "(: \"Only docs.\") (42)\n" ++
-            "(:\n \"First line wraps softly.\n\n- One continues\n- Two.\") (1)\n",
+        "(x -- y : \"Square a numeric value.\") (dup *) `square def\n" ++
+            "(: \"Only docs.\") (42) `answer def\n" ++
+            "(:\n \"First line wraps softly.\n\n- One continues\n- Two.\") (1) `multiline def\n",
         output.written(),
     );
+}
+
+test "see prints the binding form that recreates each kind of binding" {
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var runtime_inputs = try runtime_fixture.Fixture.init();
+    defer runtime_inputs.deinit();
+    var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{ .output = &output.writer }), .default, .evaluate);
+    defer runtime.deinit();
+    try expectOk(&runtime, "(1) helper `checked def `checked see " ++
+        "((1) `shown def (2) `hidden defp (`hidden see) `show-hidden def) `m @defm m.show-hidden " ++
+        "`m (shown) import `shown see " ++
+        "(`m (shown) importp (`shown see) `show-import def) `n @defm n.show-import " ++
+        "`core.uncons see");
+    try std.testing.expectEqualStrings(
+        "(1) helper `checked def\n" ++
+            "(2) `hidden defp\n" ++
+            "`m (shown) import\n" ++
+            "`m (shown) importp\n" ++
+            "(list -- first rest : \"Split a nonempty `list` into its first element and remaining elements.\")\n(dup first swap rest) `uncons def\n",
+        output.written(),
+    );
+    // The printed text, read back in a new session, recreates a binding that
+    // behaves like the original.
+    output.clearRetainingCapacity();
+    try expectOk(&runtime, "(n -- n) (|x| x 1 2 + +) `add-three def `add-three see");
+    const recreated = try std.mem.concat(std.testing.allocator, u8, &.{ output.written(), "1 add-three `add-three effect" });
+    defer std.testing.allocator.free(recreated);
+    try support.expectStack(recreated, "4 (n -- n)");
 }
 
 test "see retains source locals while execution uses their lowered body" {
@@ -312,7 +363,7 @@ test "see retains source locals while execution uses their lowered body" {
     try expectOk(&runtime, "(n -- n : \"Increment.\") (|x| x 1 +) `inc def");
     try expectOk(&runtime, "`inc see");
     try std.testing.expectEqualStrings(
-        "(n -- n : \"Increment.\") (|x| x 1 +)\n",
+        "(n -- n : \"Increment.\") (|x| x 1 +) `inc def\n",
         output.written(),
     );
 }
@@ -446,10 +497,10 @@ test "definitions: which reports a def while see prints the set capture body" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{ .output = &output.writer }), .default, .evaluate);
     defer runtime.deinit();
-    // Reflection reports what is stored: `see` prints only the stored capture
-    // body, because `set` supplies no metadata.
+    // Reflection reports what is stored: `set` stores the value as a capture
+    // body and supplies no metadata, so `see` prints the `def` of that body.
     try expectOk(&runtime, "3 `x set `x see");
-    try std.testing.expectEqualStrings("[3]\n", output.written());
+    try std.testing.expectEqualStrings("[3] `x def\n", output.written());
 }
 
 test "definitions: set distinguishes binding annotations from captured data" {
@@ -555,8 +606,8 @@ test "definitions: body is not a word and one binding kind needs no extraction" 
     defer runtime.deinit();
     try expectOk(&runtime, "3 `x set `x see (dup *) `sq def `sq see");
     try std.testing.expectEqualStrings(
-        "[3]\n" ++
-            "(dup *)\n",
+        "[3] `x def\n" ++
+            "(dup *) `sq def\n",
         output.written(),
     );
 }

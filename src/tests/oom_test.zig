@@ -618,7 +618,7 @@ fn fullSessionAllocationProbe(allocator: std.mem.Allocator) !void {
         &runtime,
         "oom-reflection.ecl",
         "(( -- n ) (1) `f def) `reflection-module @defm " ++
-            "`reflection-module (f) import words " ++
+            "`reflection-module (f) import words pop " ++
             "`f see `reflection-module.f see " ++
             "(: \"D\") () `oom-documented @defm `oom-documented module-doc pop",
     );

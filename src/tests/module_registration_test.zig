@@ -273,7 +273,7 @@ test "module loader: observation and dispatch require the requested registration
     // definition without any operation that takes a body out of its module.
     output.clearRetainingCapacity();
     try expectOk(&runtime, "`stats.answer see");
-    try std.testing.expectEqualStrings("[42]\n", output.written());
+    try std.testing.expectEqualStrings("[42] `answer def\n", output.written());
 }
 
 test "module registration: reloads keep live memory bounded" {

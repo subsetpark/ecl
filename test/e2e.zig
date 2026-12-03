@@ -1172,7 +1172,7 @@ test "e2e: module effect declaration acceptance" {
     defer visible.deinit();
     try visible.expect(.{
         .exit_code = 0,
-        .stdout = "(a -- b) (dup +)\n",
+        .stdout = "(a -- b) (dup +) `dbl def\n",
         .stderr = "",
     });
 }
@@ -1201,8 +1201,7 @@ test "e2e: reflection acceptance" {
     defer result.deinit();
     try result.expect(.{
         .exit_code = 0,
-        .stdout_contains = &.{ "(s 2 +)", " f " },
-        .stdout_excludes = &.{" s "},
+        .stdout = "(-- n) (s 2 +) `f def\n(`f)\n",
         .stderr = "",
     });
 }
@@ -1218,15 +1217,15 @@ test "e2e: optional module annotation acceptance" {
     defer result.deinit();
     try result.expect(.{
         .exit_code = 0,
-        .stdout = "(1 +)\n" ++
-            "(n -- n) (2 *)\n" ++
-            "(: \"Subtract three.\") (3 -)\n" ++
-            "(n -- n : \"Divide by four.\") (4 div)\n" ++
+        .stdout = "(1 +) `bare def\n" ++
+            "(n -- n) (2 *) `effected def\n" ++
+            "(: \"Subtract three.\") (3 -) `documented def\n" ++
+            "(n -- n : \"Divide by four.\") (4 div) `complete def\n" ++
             "\"Subtract three.\"\n" ++
             "11\n20\n7\n3\n59\n" ++
             "1\n" ++
-            "(: \"The answer.\") [42]\n" ++
-            "[42]\n" ++
+            "(: \"The answer.\") [42] `answer def\n" ++
+            "[42] `spelled def\n" ++
             "contract\ndomain\ndomain\n" ++
             "domain\n",
         .stderr = "",

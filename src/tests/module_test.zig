@@ -223,29 +223,6 @@ test "module: long definition names stay within the cancellation bound" {
     try runtime_fixture.expectCancelledAcrossTurns(&name_runtime, "first second long-name @defm");
 }
 
-test "reflection: words is sorted unique and private-safe" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var diagnostics = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer diagnostics.deinit();
-    var runtime_inputs = try runtime_fixture.Fixture.init();
-    defer runtime_inputs.deinit();
-    var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{
-        .io = std.testing.io,
-        .output = &output.writer,
-        .diagnostics = &diagnostics.writer,
-        .ecl_path = null,
-    }), .default, .evaluate);
-    defer runtime.deinit();
-    try expectOk(&runtime, "(1 `hidden setp 2 `zebra set 3 `alpha set) `m @defm " ++
-        "`m (alpha zebra) import 4 `zebra set words");
-    const rendered = output.written();
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "alpha") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "hidden") == null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "alpha").? < std.mem.indexOf(u8, rendered, "zebra").?);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "zebra"));
-}
-
 fn expectInternMissing(bytes: []const u8) !void {
     var lookup = intern.lookupCursor(bytes);
     while (true) switch (lookup.advance()) {
@@ -257,7 +234,7 @@ fn expectInternMissing(bytes: []const u8) !void {
     };
 }
 
-test "reflection remains cancellable across sorting and identifier output" {
+test "reflection remains cancellable across sorting and list construction" {
     const allocator = std.testing.allocator;
     const first_bytes = try allocator.alloc(u8, 70_000);
     defer allocator.free(first_bytes);
