@@ -114,10 +114,12 @@ their kernels:
 |---|---:|---:|---|
 | `text \, =`, a character leaf against a scalar | 2.14 | 0.38 | instructions per element |
 | `mask 1 =`, a byte leaf against a scalar | 2.14 | 0.43 | instructions per element |
-| `0 mask (not=) scan` | 6.53 | 2.38 | instructions per element |
+| `mask 0 (not=) scan` | 6.53 | 2.38 | instructions per element |
 | `raze` of 1.14M seven-character strings | 134 | 52 | instructions per string |
 | `1 wrap n take` | 20.1 | 0.36 | instructions per element |
 | `put` of 114k ints into 4M small ints | 12.7 | 1.2 | ms |
+
+The `scan` expressions above are the measured list-first spelling; `scan` now takes the accumulator first (`0 mask (not=) scan`).
 
 A comparison of a narrow leaf with an int scalar widened every element to meet
 the int; it now narrows the scalar once when the element type holds it. A scan
@@ -266,14 +268,16 @@ resolution.
 | `a b or` (one word, unchanged path) | 4 | 3 |
 | `a b or not` | 47 | 7 |
 | `a b or c d or and` | 57 | 8 |
-| `0 mask (not=) scan` | 389 | 15 |
-| `0 mask (bxor) scan` | 210 | 43 |
-| `0 mask (or) scan` | 38 | 22 |
-| `0 mask (+) scan 2 mod` (prior parity spelling) | 52 | 53 |
+| `mask 0 (not=) scan` | 389 | 15 |
+| `mask 0 (bxor) scan` | 210 | 43 |
+| `mask 0 (or) scan` | 38 | 22 |
+| `mask 0 (+) scan 2 mod` (prior parity spelling) | 52 | 53 |
 | `[0] mask cat` | 9 | 3 |
 | `mask -1 drop` | 8 | 3 |
 | `mask 1 rotate` | 8 | 3 |
 | `text text cat` | 17 | 6 |
+
+The `scan` rows are the measured list-first spelling; `scan` now takes the accumulator first (`0 mask (not=) scan`).
 
 A baseline chain widened each byte operand to ints a block at a time and wrote
 an int result, eight bytes per position. `not=` and `bxor` were not recognized
