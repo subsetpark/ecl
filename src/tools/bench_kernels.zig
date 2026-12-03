@@ -127,8 +127,8 @@ const cases = [_]Case{
     .{ .class = "mixed pervasion", .name = "i64 leaf x float scalar", .setup = "1000000 range", .workload = "0.5 * len" },
     .{ .class = "recognized idiom", .name = "each", .setup = "1000000 range", .workload = "(1 +) each len" },
     .{ .class = "recognized idiom", .name = "zip-with", .setup = "1000000 range", .workload = "dup (+) zip-with len" },
-    .{ .class = "recognized idiom", .name = "fold", .setup = "1000000 range", .workload = "0 (+) fold" },
-    .{ .class = "recognized idiom", .name = "scan", .setup = "1000000 range", .workload = "0 (+) scan len" },
+    .{ .class = "recognized idiom", .name = "fold", .setup = "1000000 range", .workload = "0 swap (+) fold" },
+    .{ .class = "recognized idiom", .name = "scan", .setup = "1000000 range", .workload = "0 swap (+) scan len" },
     .{ .class = "copy and gather", .name = "reverse", .setup = "1000000 range", .workload = "reverse len" },
     .{ .class = "copy and gather", .name = "cat", .setup = "1000000 range", .workload = "dup cat len" },
     .{ .class = "copy and gather", .name = "take cyclic", .setup = "1000 range", .workload = "1000000 take len" },
@@ -243,7 +243,7 @@ const matrix_elements_per_run: usize = 1 << 25;
 const matrix_repeats = 5;
 
 /// Reductions over one leaf. Each phrase leaves the stack as it found it.
-const matrix_reductions = [_][]const u8{ "dup 0 (+) fold pop", "dup 0 (+) scan pop", "dup 0 (max) fold pop" };
+const matrix_reductions = [_][]const u8{ "dup 0 swap (+) fold pop", "dup 0 swap (+) scan pop", "dup 0 swap (max) fold pop" };
 
 /// Returns the time per element of `phrase`, measured through a Session. The
 /// result is the minimum over `matrix_repeats` runs of a loop that applies

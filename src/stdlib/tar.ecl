@@ -17,7 +17,7 @@
 
  ### defp publish
  (members stage -- : "Create every member beneath the stage, then publish the stage.")
- ((install) fold fs.commit-dir) `publish defp
+ (swap (install) fold fs.commit-dir) `publish defp
 
  ### def unpack
  (root destination bytes -- regular-file-paths :

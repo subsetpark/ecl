@@ -31,7 +31,7 @@ test "typed kernels: transitioning reduction seeds use bounded typed passes" {
         const numbers = try allocator.alloc(f64, length);
         defer allocator.free(numbers);
         @memset(numbers, 1.0);
-        for ([_][]const u8{ "sum", "0 (+) fold", "0 (+) scan last" }) |source| {
+        for ([_][]const u8{ "sum", "0 swap (+) fold", "0 swap (+) scan last" }) |source| {
             try runtime.pushOwned(try list.testing.fromF64Slice(allocator, numbers));
             switch (try runtime.runUnit("<transitioning-reduction>", source)) {
                 .ok => {},
@@ -54,8 +54,8 @@ test "typed kernels: transitioning reduction seeds use bounded typed passes" {
             try clearStack(&runtime);
         }
     }
-    try expectFaultRetainsInput(&runtime, try buildFloats(.specialized, &.{std.math.inf(f64)}), "0 (*) scan");
-    try expectFaultRetainsInput(&runtime, try buildFloats(.specialized, &.{ std.math.inf(f64), -std.math.inf(f64) }), "0 (+) scan");
+    try expectFaultRetainsInput(&runtime, try buildFloats(.specialized, &.{std.math.inf(f64)}), "0 swap (*) scan");
+    try expectFaultRetainsInput(&runtime, try buildFloats(.specialized, &.{ std.math.inf(f64), -std.math.inf(f64) }), "0 swap (+) scan");
 }
 
 test "typed kernels: block-checked float reductions report the scalar route's fault" {
@@ -79,7 +79,7 @@ test "typed kernels: block-checked float reductions report the scalar route's fa
     for (plants) |plant| for ([_]usize{ 0, 700, length - plant.values.len }) |at| {
         for (&numbers, 0..) |*number, index| number.* = 0.25 + @as(f64, @floatFromInt(index % 7));
         @memcpy(numbers[at..][0..plant.values.len], plant.values);
-        for ([_][]const u8{ "0.0 (+) fold", "(+) fold1", "0.0 (-) fold", "1.0 (*) fold", "0.0 (+) scan", "0.0 (-) scan" }) |source|
+        for ([_][]const u8{ "0.0 swap (+) fold", "(+) fold1", "0.0 swap (-) fold", "1.0 swap (*) fold", "0.0 swap (+) scan", "0.0 swap (-) scan" }) |source|
             try expectParity(&runtime, .{ .floats = &numbers }, source);
     };
 }
@@ -523,7 +523,7 @@ test "typed differential: sequence order text and random operation parity across
         "distinct",
         "grade",
         "group dict.keys",
-        "0 (+) fold",
+        "0 swap (+) fold",
         "raze",
         "len",
         "shape",
@@ -633,7 +633,7 @@ test "typed differential: sequence order text and random operation parity across
         "[3 1] 5 6 rand.ints",
         "[3 1] 0 6 rand.ints",
         "[3 1] 1 2 rand.ints",
-        "[7 9] 300 1000 rand.ints 0 (+) fold",
+        "[7 9] 300 1000 rand.ints 0 swap (+) fold",
         "[7 9] 300 1000 rand.ints distinct len",
     };
     for (draws) |source| {
@@ -729,13 +729,13 @@ test "typed kernels: copy shapes resume across budget boundaries and report the 
         defer allocator.free(numbers);
         for (numbers, 0..) |*item, index| item.* = @intCast(index * 7 + 1000);
         for ([_][]const u8{
-            "dup cat 0 (+) fold",
-            "dup 3 take swap cat 0 (+) fold",
-            "dup 3 take cat 0 (+) fold",
-            "reverse 0 (+) fold",
-            "dup len 3 * 1 + take 0 (+) fold",
-            "5 drop -70000 take 0 (+) fold",
-            "dup len range reverse at 0 (+) fold",
+            "dup cat 0 swap (+) fold",
+            "dup 3 take swap cat 0 swap (+) fold",
+            "dup 3 take cat 0 swap (+) fold",
+            "reverse 0 swap (+) fold",
+            "dup len 3 * 1 + take 0 swap (+) fold",
+            "5 drop -70000 take 0 swap (+) fold",
+            "dup len range reverse at 0 swap (+) fold",
             "dup len range dup len 1 - -1 put at",
             "dup len range dup 300 over len put at",
             "dup len range dup 1 -1 put dup len 1 - over len put at",
@@ -760,11 +760,11 @@ test "typed kernels: raze of leaf children matches the profiled route across cla
         defer allocator.free(numbers);
         for (numbers, 0..) |*item, index| item.* = @intCast(index * 7 + 1000);
         for ([_][]const u8{
-            "dup reverse pair raze 0 (+) fold",
-            "dup 3 take swap pair raze 0 (+) fold",
-            "[1 2] swap pair raze 0 (+) fold",
+            "dup reverse pair raze 0 swap (+) fold",
+            "dup 3 take swap pair raze 0 swap (+) fold",
+            "[1 2] swap pair raze 0 swap (+) fold",
             "dup 0 take pair raze",
-            "dup 2.5 + pair raze 0 (+) fold",
+            "dup 2.5 + pair raze 0 swap (+) fold",
             "3 take 1 pair raze",
         }) |source| {
             try expectParity(&runtime, .{ .ints = numbers }, source);
@@ -813,8 +813,8 @@ test "typed kernels: grade and dup grade at keep the stable permutation across r
         const numbers = try allocator.alloc(i64, length);
         defer allocator.free(numbers);
         for (numbers, 0..) |*item, index| item.* = @as(i64, @intCast((index * 7919) % 1009)) - 500;
-        try expectParity(&runtime, .{ .ints = numbers }, "grade dup len range * 0 (+) fold");
-        try expectParity(&runtime, .{ .ints = numbers }, "dup grade at 1 drop 0 (+) fold");
+        try expectParity(&runtime, .{ .ints = numbers }, "grade dup len range * 0 swap (+) fold");
+        try expectParity(&runtime, .{ .ints = numbers }, "dup grade at 1 drop 0 swap (+) fold");
         try expectParity(&runtime, .{ .ints = numbers }, "reverse grade 25 take");
     }
     try expectParity(&runtime, .{ .floats = &.{ 0.0, -0.0, 0.0, -1.5, -0.0 } }, "grade");
@@ -835,12 +835,12 @@ test "typed kernels: recognized each over a boxed spine resumes between elements
     defer allocator.free(numbers);
     for (numbers, 0..) |*item, index| item.* = @intCast(index % 1000);
     for ([_][]const u8{
-        "(1 +) each 0 (+) fold",
-        "(neg) each 0 (+) fold",
-        "(2 swap -) each 0 (+) fold",
-        "dup (*) zip-with 0 (+) fold",
+        "(1 +) each 0 swap (+) fold",
+        "(neg) each 0 swap (+) fold",
+        "(2 swap -) each 0 swap (+) fold",
+        "dup (*) zip-with 0 swap (+) fold",
         "dup len 1 - 9223372036854775807 put (1 +) each",
-        "(pop [1 2]) each (1 +) each raze 0 (+) fold",
+        "(pop [1 2]) each (1 +) each raze 0 swap (+) fold",
     }) |source| {
         try expectParity(&runtime, .{ .ints = numbers }, source);
     }
@@ -861,8 +861,8 @@ test "typed kernels: tabled membership matches the pairwise route across numeric
     defer allocator.free(numbers);
     for (numbers, 0..) |*item, index| item.* = @as(i64, @intCast((index * 7919) % 101)) - 50;
     for ([_][]const u8{
-        "[3 -7 200 3] in? 0 (+) fold",
-        "[3.0 -7.5 0.0] in? 0 (+) fold",
+        "[3 -7 200 3] in? 0 swap (+) fold",
+        "[3.0 -7.5 0.0] in? 0 swap (+) fold",
         "dup 25 take 1 + swap in?",
     }) |source| {
         try expectParity(&runtime, .{ .ints = numbers }, source);
@@ -888,7 +888,7 @@ test "typed kernels: typed group matches the boxed route across budget boundarie
     defer allocator.free(numbers);
     for (numbers, 0..) |*item, index| item.* = @as(i64, @intCast((index * 7919) % 70001)) - 35000;
     try expectParity(&runtime, .{ .ints = numbers }, "group dict.size");
-    try expectParity(&runtime, .{ .ints = numbers }, "group dict.vals (len) each 0 (+) fold");
+    try expectParity(&runtime, .{ .ints = numbers }, "group dict.vals (len) each 0 swap (+) fold");
     try expectParity(&runtime, .{ .ints = numbers }, "group dict.keys 40 take");
     try expectParity(&runtime, .{ .ints = numbers }, "group 3 at");
     try expectParity(&runtime, .{ .floats = &.{ 0.0, -0.0, 1.5, 0.0, -0.0 } }, "group");
@@ -939,12 +939,12 @@ test "typed kernels: typed del matches the boxed route across budget boundaries"
     defer allocator.free(numbers);
     for (numbers, 0..) |*item, index| item.* = @intCast(index * 7 + 1000);
     for ([_][]const u8{
-        "dup len 2 / floor range 2 * del 0 (+) fold",
-        "dup len 1 - del 0 (+) fold",
-        "70000 del 0 (+) fold",
-        "0 del 0 (+) fold",
+        "dup len 2 / floor range 2 * del 0 swap (+) fold",
+        "dup len 1 - del 0 swap (+) fold",
+        "70000 del 0 swap (+) fold",
+        "0 del 0 swap (+) fold",
         "dup len range dup reverse cat del len",
-        "[5 5 70000 3] del 0 (+) fold",
+        "[5 5 70000 3] del 0 swap (+) fold",
         "dup len range dup len 1 - -1 put del",
         "dup len range dup 1 over len put del",
     }) |source| {
@@ -1125,7 +1125,7 @@ test "typed kernels: boolean vectors fault where the scalar route does" {
             bytes[position] = 2;
         }
         try expectParity(&runtime, .{ .ints = left }, "not");
-        try expectParity(&runtime, .{ .ints = left }, "not 0 (+) fold");
+        try expectParity(&runtime, .{ .ints = left }, "not 0 swap (+) fold");
         try expectParity(&runtime, .{ .bytes = bytes }, "not");
         inline for ([_][]const u8{ "and", "or" }) |word| {
             try expectParity(&runtime, .{ .int_pair = .{ .left = left, .right = right } }, word);
@@ -1154,15 +1154,15 @@ test "typed kernels: vector put matches the pervasive route across blocks reuse 
         defer allocator.free(numbers);
         for (numbers, 0..) |*item, index| item.* = @intCast(index * 7 + 1000);
         for ([_][]const u8{
-            "dup len 2 / floor range 2 * 7 put 0 (+) fold",
-            "dup dup len 2 / floor range 2 * 7 put swap pop 0 (+) fold",
-            "dup len range dup 3 * over len mod put 0 (+) fold",
-            "dup len range dup reverse put 0 (+) fold",
+            "dup len 2 / floor range 2 * 7 put 0 swap (+) fold",
+            "dup dup len 2 / floor range 2 * 7 put swap pop 0 swap (+) fold",
+            "dup len range dup 3 * over len mod put 0 swap (+) fold",
+            "dup len range dup reverse put 0 swap (+) fold",
             "[0 0 1] [5 6 7] put 3 take",
             "[0 1] [5 6.5] put 3 take",
             "[0 2] 2.5 put 3 take",
             "[0 1] [5 6 7] put",
-            "dup len range 1 put 0 (+) fold",
+            "dup len range 1 put 0 swap (+) fold",
             "[0 -1] 5 put",
             "dup len range dup len 2 / floor -1 put 5 put",
             "dup len range dup len 1 - -1 put 5 put",

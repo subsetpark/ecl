@@ -67,7 +67,7 @@
 
 ### def closure-step
 (reach -- reach : "Add to each row everything the definitions it already reaches reach.")
-(dup (|row reach| reach row where at row (max) fold) cons each) `closure-step def
+(dup (|row reach| row reach row where at (max) fold) cons each) `closure-step def
 
 ### def condensed
 (matrix -- matrix :
@@ -171,8 +171,8 @@
  "Split a fragment into its header block and one block per `### ` entry, each without trailing blank
   lines. Headings inside fenced code are ordinary text.")
 ("\n" str.split
- dup ("```" starts?) each 0 (+) scan 2 mod 0 =
- over ("~~~" starts?) each 0 (+) scan 2 mod 0 = and
+ dup ("```" starts?) each 0 swap (+) scan 2 mod 0 =
+ over ("~~~" starts?) each 0 swap (+) scan 2 mod 0 = and
  over ("### " starts?) each and where 0 swap cons
  cut (trim-trailing "\n" str.join) each uncons) `blocks def
 
@@ -254,8 +254,8 @@
 ### def stray-heading?
 (lines -- bool : "Return 1 when any line outside fenced code is a `# ` or `## ` heading.")
 (|lines|
- lines ("```" starts?) each 0 (+) scan 2 mod 0 =
- lines ("~~~" starts?) each 0 (+) scan 2 mod 0 = and
+ 0 lines ("```" starts?) each (+) scan 2 mod 0 =
+ 0 lines ("~~~" starts?) each (+) scan 2 mod 0 = and
  lines ("# " starts?) each lines ("## " starts?) each or and
  where empty? not) `stray-heading? def
 

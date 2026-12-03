@@ -377,8 +377,12 @@ Three quotation-application behaviors exist:
 
 - **Inline**: the quotation runs on the current stack. The inline words
   are `apply`, `dip`, `dip2`, `dip-n`, `both`, `if`, `when`, `unless`,
-  `case`, and `times`, and the action quotations of `cond`, `while`, and
-  `linrec`.
+  `case`, `times`, and `for`, and the action quotations of `cond`, `while`,
+  and `linrec`. `for` pushes each element before it runs its quotation, so
+  the values beneath the collection can hold running state:
+  `0 0 [3 5 7] (|sum count x| sum x + count 1 +) for` leaves `15 3`. `for`
+  places no contract on its quotation, and whatever each run consumes or
+  leaves stays that way.
 - **Measured**: the quotation runs on a substack that starts empty and takes
   operands from beneath as its words need them, so what it consumed, its
   footprint, is exactly what its words required. `above` and `below` then restore those
@@ -399,7 +403,7 @@ Three quotation-application behaviors exist:
   them, so `[[f] dip]` presents the same effect as the shuffle it replaces.
 - **Isolated**: the quotation runs on a fresh substack per application,
   starting on its declared inputs, and its result count is checked
-  against the contract. The isolated words are `each`, `zip-with`, `for`,
+  against the contract. The isolated words are `each`, `zip-with`,
   `fold`, `fold1`, `scan`, `lex-cmp-with`, `update`, `stencil`, `unfold`,
   `infra`, `@attempt`, `@spawn`, `@each`, and `@defm`.
 

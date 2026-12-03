@@ -83,7 +83,6 @@ test "flatten: a failure inside a flattened quotation reports the quotation and 
         .{ .source = "((|x| x) apply) `f def f", .expected = "{kind underflow msg \"local binding needs 1 stack value, but found 0\" trace (`f) data {needed 1 available 0 source \"<command>\" line 1 col 2 sites ({source \"<command>\" line 1 col 24})}}" },
         .{ .source = "(1 (|x| x) dip) `f def f", .expected = "{kind underflow msg \"local binding needs 1 stack value, but found 0\" trace (`f) data {needed 1 available 0 source \"<command>\" line 1 col 4 sites ({source \"<command>\" line 1 col 24})}}" },
         .{ .source = "([1] (|x| (1 2) apply) each) apply", .expected = "{kind contract msg \"each quotation at element 0 violated its stack effect; expected final depth 1 from 1 seeded value, observed 2\" word each trace (`each) data {expected (a -- b) seeded 1 observed 2 index 0 source \"<command>\" line 1 col 6 sites ({})}}" },
-        .{ .source = "([7] (|x| (1 2) apply) for) apply", .expected = "{kind contract msg \"for quotation at element 0 violated its stack effect; expected final depth 0 from 1 seeded value, observed 2\" word for trace (`for) data {expected (a --) seeded 1 observed 2 index 0 source \"<command>\" line 1 col 6 sites ({})}}" },
     });
 }
 
@@ -260,6 +259,6 @@ test "programs: a fault in a compiled body reports the quotation and position" {
         .{ .source = "[4 0 2] ((8 swap div) (1 +) bi +) each", .expected = "{kind domain msg \"kernel arithmetic is outside its domain\" word div trace (`div) data {source \"<command>\" line 1 col 18 sites ({source \"<command>\" line 1 col 18})}}" },
         .{ .source = "[4 0 2] (|a| 8 a div) each", .expected = "{kind domain msg \"kernel arithmetic is outside its domain\" word div trace (`div) data {source \"<command>\" line 1 col 18 sites ({source \"<command>\" line 1 col 18})}}" },
         .{ .source = "[4 0 2] (2 (8 swap div) dip +) each", .expected = "{kind domain msg \"kernel arithmetic is outside its domain\" word div trace (`div) data {source \"<command>\" line 1 col 20 sites ({source \"<command>\" line 1 col 20})}}" },
-        .{ .source = "[4 0 2] 1 (|a x| 8 x div a +) fold", .expected = "{kind domain msg \"kernel arithmetic is outside its domain\" word div trace (`div) data {source \"<command>\" line 1 col 22 sites ({source \"<command>\" line 1 col 22})}}" },
+        .{ .source = "1 [4 0 2] (|a x| 8 x div a +) fold", .expected = "{kind domain msg \"kernel arithmetic is outside its domain\" word div trace (`div) data {source \"<command>\" line 1 col 22 sites ({source \"<command>\" line 1 col 22})}}" },
     });
 }

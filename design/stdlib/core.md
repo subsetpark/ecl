@@ -195,7 +195,7 @@ wrap (net.local-address `port at 0 >) @give task.await
 #### Examples
 
 ```ecl
-[1 2 3 4] 0 (+) fold
+0 [1 2 3 4] (+) fold
 # => 10
 ```
 
@@ -345,7 +345,7 @@ they keep the order of their first occurrence:
 #### Examples
 
 ```ecl
-[1 2 3 4] 0 (+) scan
+0 [1 2 3 4] (+) scan
 # => [1 3 6 10]
 ```
 

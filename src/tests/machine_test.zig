@@ -320,7 +320,7 @@ test "errors: iterative applications do not replace source effect provenance" {
     const application_source =
         \\(
         \\ (-- )
-        \\ ([0] 0
+        \\ (0 [0]
         \\  (dup
         \\   [0
         \\    (pop pop 1 2)
@@ -367,7 +367,7 @@ test "errors: guard restoration preserves the enclosing application selection" {
             .source =
             \\(
             \\(-- )
-            \\([0] 0
+            \\(0 [0]
             \\ (dup [((1) apply) (pop pop 1 2) ()] cond)
             \\ fold)
             \\`run def)
@@ -381,7 +381,7 @@ test "errors: guard restoration preserves the enclosing application selection" {
             .source =
             \\(
             \\(-- )
-            \\([0] 0
+            \\(0 [0]
             \\ (dup ((dup 0 =) apply) (pop pop 1 2) while)
             \\ fold)
             \\`run def)

@@ -887,7 +887,7 @@ fn recognizeProgram(fiber: *Fiber, candidate: Candidate) error{OutOfMemory}!?Can
     const admitted = switch (candidate.context) {
         .each, .zip_with => numeric.programCandidate(stack[stack.len - 1 - inputs .. stack.len - 1]),
         // The accumulator is input 0 and the element input 1.
-        .fold, .scan => numeric.programReduceCandidate(stack[stack.len - 3], stack[stack.len - 2]),
+        .fold, .scan => numeric.programReduceCandidate(stack[stack.len - 2], stack[stack.len - 3]),
         .fold1 => numeric.programReduceCandidate(stack[stack.len - 2], null),
         else => unreachable,
     };
@@ -912,10 +912,10 @@ fn startProgram(fiber: *Fiber, program: *const CandidateProgram) MachineError!vo
             return numeric.startProgramZip(fiber, &left, &right, &quotation, program.compiled);
         },
         .fold, .fold1, .scan => {
-            var initial: ?heap.OwnedValue = if (program.context == .fold1) null else try fiber.popValue();
-            defer if (initial) |*owned| owned.deinit();
             var input = try fiber.popValue();
             defer input.deinit();
+            var initial: ?heap.OwnedValue = if (program.context == .fold1) null else try fiber.popValue();
+            defer if (initial) |*owned| owned.deinit();
             const seed: ?Value = if (initial) |*owned| owned.borrow() else null;
             return numeric.startProgramReduce(fiber, &input, &quotation, program.compiled, seed, program.context == .scan);
         },
@@ -944,7 +944,7 @@ fn canApplyEntry(fiber: *Fiber, entry: RegistryEntry, capture: Capture) bool {
                 if (left != .list and right != .list) break :blk false;
                 break :blk left != .list or right != .list or left.list.length() == right.list.length();
             },
-            .fold, .scan => stack[stack.len - 3] == .list,
+            .fold, .scan => stack[stack.len - 2] == .list,
             .fold1 => stack[stack.len - 2] == .list and stack[stack.len - 2].list.length() != 0,
             .phrase, .lex_cmp, .stencil => false,
         },
@@ -1288,8 +1288,10 @@ fn applyReduction(
     const consumed: usize = if (from_first) 2 else 3;
     const start: usize = if (from_first) 1 else 0;
     const stack = fiber.stack.items;
-    const input = stack[stack.len - consumed];
-    const initial = if (from_first) list.atUnchecked(input, 0) else stack[stack.len - 2];
+    // The list is beneath the quotation in every context, and a seed, when
+    // there is one, is beneath the list.
+    const input = stack[stack.len - 2];
+    const initial = if (from_first) list.atUnchecked(input, 0) else stack[stack.len - 3];
     return numeric.startReduction(fiber, operation, scan, input, initial, start, consumed);
 }
 

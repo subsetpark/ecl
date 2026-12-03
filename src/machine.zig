@@ -817,7 +817,7 @@ const ApplicationSuspension = opaque {};
 /// How an application's quotation accesses the stack beneath it. The three
 /// modes differ only in the floor: no floor, a hard floor, or a soft floor
 /// that moves down on demand.
-const Launch = union(enum) {
+pub const Launch = union(enum) {
     /// On the caller's stack, with every value beneath reachable.
     in_place,
     /// Above a hard floor beneath its seeded operands.

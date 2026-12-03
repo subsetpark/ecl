@@ -58,7 +58,7 @@
   dup "/" str.starts?
   swap "/" str.split
   over `absolute swap `parts [] 4 pack dict.from-kvs
-  (clean-step) fold
+  swap (clean-step) fold
   `parts at "/" str.join
   swap ("/" swap cat) () if
   dup "" match? (pop ".") () if) `normalize def

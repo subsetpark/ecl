@@ -119,6 +119,8 @@ their kernels:
 | `1 wrap n take` | 20.1 | 0.36 | instructions per element |
 | `put` of 114k ints into 4M small ints | 12.7 | 1.2 | ms |
 
+The `scan` expressions above are the measured list-first spelling; `scan` now takes the accumulator first (`0 mask (not=) scan`).
+
 A comparison of a narrow leaf with an int scalar widened every element to meet
 the int; it now narrows the scalar once when the element type holds it. A scan
 of `not=` over a mask is a running parity and takes eight positions a step.
@@ -274,6 +276,8 @@ resolution.
 | `mask -1 drop` | 8 | 3 |
 | `mask 1 rotate` | 8 | 3 |
 | `text text cat` | 17 | 6 |
+
+The `scan` rows are the measured list-first spelling; `scan` now takes the accumulator first (`0 mask (not=) scan`).
 
 A baseline chain widened each byte operand to ints a block at a time and wrote
 an int result, eight bytes per position. `not=` and `bxor` were not recognized

@@ -102,33 +102,33 @@ test "sequence: flat generic gathers preserve whole cells repeats and narrowing"
 
 test "sequence: fold and fold1 boolean and numeric results" {
     try helper.expectStack(
-        "[1 0 1] 1 (and) fold [0 0 1] 0 (or) fold " ++
+        "1 [1 0 1] (and) fold 0 [0 0 1] (or) fold " ++
             "[1 0 1] (and) fold1 [0 0 1] (or) fold1 " ++
-            "[1 2 3] (+) fold1 [5] (or) fold1 [] 7 (and) fold " ++
+            "[1 2 3] (+) fold1 [5] (or) fold1 7 [] (and) fold " ++
             "[10 3 2] (-) fold1",
         "0 1 0 1 6 5 7 5",
     );
     try helper.expectErrors(&.{
         .{ .name = "empty fold1", .source = "[] (or) fold1", .kind = "domain" },
-        .{ .name = "and validates later values", .source = "[0 2] 1 (and) fold", .kind = "type", .word = "and" },
+        .{ .name = "and validates later values", .source = "1 [0 2] (and) fold", .kind = "type", .word = "and" },
         .{ .name = "or validates later values", .source = "[1 2] (or) fold1", .kind = "type", .word = "or" },
     });
 }
 
 test "sequence: running int sums agree across blocks and fault where they overflow" {
     try helper.expectStack(
-        "600 range 0 (+) fold 600 range 5 (+) scan last 600 range 2 mod 0 = 0 (+) fold " ++
-            "600 range 2 mod 0 = 7 (+) scan 0 (+) fold 600 range 2 mod 0 = 9223372036854775507 (+) fold " ++
-            "600 range 300 - 0 (+) scan (min) fold1",
+        "600 range 0 swap (+) fold 600 range 5 swap (+) scan last 600 range 2 mod 0 = 0 swap (+) fold " ++
+            "600 range 2 mod 0 = 7 swap (+) scan 0 swap (+) fold 600 range 2 mod 0 = 9223372036854775507 swap (+) fold " ++
+            "600 range 300 - 0 swap (+) scan (min) fold1",
         "179700 179705 300 94500 9223372036854775807 -45150",
     );
     try helper.expectErrors(&.{
-        .{ .name = "a fold overflows in its last block", .source = "600 range 599 9223372036854775807 put 0 (+) fold", .kind = "overflow", .word = "+" },
-        .{ .name = "a scan overflows in a middle block", .source = "600 range 300 9223372036854775807 put 1 (+) scan", .kind = "overflow", .word = "+" },
+        .{ .name = "a fold overflows in its last block", .source = "600 range 599 9223372036854775807 put 0 swap (+) fold", .kind = "overflow", .word = "+" },
+        .{ .name = "a scan overflows in a middle block", .source = "600 range 300 9223372036854775807 put 1 swap (+) scan", .kind = "overflow", .word = "+" },
         // The wrapped total is back in range; the step that left it still faults.
-        .{ .name = "a sum that wraps back still faults", .source = "[9223372036854775807 1 -2] 300 take 0 (+) fold", .kind = "overflow", .word = "+" },
-        .{ .name = "a mask fold overflows its seed", .source = "600 range 2 mod 0 = 9223372036854775508 (+) fold", .kind = "overflow", .word = "+" },
-        .{ .name = "a mask scan overflows its seed", .source = "600 range 2 mod 0 = 9223372036854775807 (+) scan", .kind = "overflow", .word = "+" },
+        .{ .name = "a sum that wraps back still faults", .source = "[9223372036854775807 1 -2] 300 take 0 swap (+) fold", .kind = "overflow", .word = "+" },
+        .{ .name = "a mask fold overflows its seed", .source = "600 range 2 mod 0 = 9223372036854775508 swap (+) fold", .kind = "overflow", .word = "+" },
+        .{ .name = "a mask scan overflows its seed", .source = "600 range 2 mod 0 = 9223372036854775807 swap (+) scan", .kind = "overflow", .word = "+" },
     });
 }
 
@@ -137,7 +137,7 @@ test "sequence: put stores ints into a list of small ints" {
     // or negative ints returns the same list that those values would have
     // produced if written directly.
     try helper.expectStack(
-        "[1 2 3 4] 600 take [0 599 300] [1000 -5 70000] put dup 0 (+) fold swap [0 1 599 300 301] at " ++
+        "[1 2 3 4] 600 take [0 599 300] [1000 -5 70000] put dup 0 swap (+) fold swap [0 1 599 300 301] at " ++
             "[1 2 3] [0 2] 999 put [1 2 3] [1 1] [500 600] put [1 2 3] [] [] put 1 wrap 5 take [4 0] [-1 300] put",
         "72489 [1000 2 -5 70000 2] [999 2 999] [1 600 3] [1 2 3] [300 1 1 1 -1]",
     );
@@ -150,8 +150,8 @@ test "sequence: put stores ints into a list of small ints" {
 
 test "sequence: a short list taken cyclically fills a long one" {
     try helper.expectStack(
-        "1 wrap 1000 take 0 (+) fold \"ab\" 7 take [1 2 3] 1000 take 0 (+) fold [1 2 3] 2 take " ++
-            "[1.5 2.5] 5 take \"aλ\" 5 take [1 2 3] -1000 take 0 (+) fold [1 2 3] 4 rotate",
+        "1 wrap 1000 take 0 swap (+) fold \"ab\" 7 take [1 2 3] 1000 take 0 swap (+) fold [1 2 3] 2 take " ++
+            "[1.5 2.5] 5 take \"aλ\" 5 take [1 2 3] -1000 take 0 swap (+) fold [1 2 3] 4 rotate",
         "1000 \"abababa\" 1999 [1 2] [1.5 2.5 1.5 2.5 1.5] \"aλaλa\" 2001 [2 3 1]",
     );
 }
@@ -159,7 +159,7 @@ test "sequence: a short list taken cyclically fills a long one" {
 test "sequence: raze joins many short children, empty ones included" {
     try helper.expectStack(
         "[\"ab\" \"\" \"cde\"] 300 take raze dup len swap 5 take " ++
-            "[\"ab\" \"λ\" [1 2]] raze [[1 2] [3.5]] 200 take raze 0 (+) fold [] raze [[] []] raze",
+            "[\"ab\" \"λ\" [1 2]] raze [[1 2] [3.5]] 200 take raze 0 swap (+) fold [] raze [[] []] raze",
         "500 \"abcde\" (\\a \\b \\λ 1 2) 650.0 () ()",
     );
 }
@@ -169,8 +169,8 @@ test "sequence: a narrow leaf compares with an int it can and cannot hold" {
     // with. An int in their range compares as the stored value, and an int
     // outside the range never equals them.
     try helper.expectStack(
-        "[0 1 255 7] 40 take dup 255 = 0 (+) fold swap dup 256 = 0 (+) fold swap dup -1 > 0 (+) fold swap " ++
-            "dup 256 < 0 (+) fold swap dup 7 >= 0 (+) fold swap 7 swap < 0 (+) fold",
+        "[0 1 255 7] 40 take dup 255 = 0 swap (+) fold swap dup 256 = 0 swap (+) fold swap dup -1 > 0 swap (+) fold swap " ++
+            "dup 256 < 0 swap (+) fold swap dup 7 >= 0 swap (+) fold swap 7 swap < 0 swap (+) fold",
         "10 0 40 40 20 10",
     );
     try helper.expectStack(
@@ -184,17 +184,17 @@ test "sequence: a scan of not= over a mask is its running parity, across blocks"
     // 600 elements span three 256-element blocks, and 601 elements leave a
     // partial word. The reference recomputes each parity from a running count.
     try helper.expectStack(
-        "600 range 7 mod 0 = dup 0 (not=) scan swap 0 (+) scan 2 mod = 1 (and) fold " ++
-            "601 range 3 mod 0 = dup 1 (not=) scan swap 0 (+) scan 1 + 2 mod = 1 (and) fold " ++
-            "[1 0 1 1 0] 0 (not=) scan [1 0 1 1 0] 1 (not=) scan [1 1 0] (not=) scan1",
+        "600 range 7 mod 0 = dup 0 swap (not=) scan swap 0 swap (+) scan 2 mod = 1 swap (and) fold " ++
+            "601 range 3 mod 0 = dup 1 swap (not=) scan swap 0 swap (+) scan 1 + 2 mod = 1 swap (and) fold " ++
+            "0 [1 0 1 1 0] (not=) scan 1 [1 0 1 1 0] (not=) scan [1 1 0] (not=) scan1",
         "1 1 [1 1 0 1 1] [0 0 1 0 0] [1 0 0]",
     );
     // `not=` compares its operands, and it acts as XOR only over 0 and 1. A
     // start or an element that is neither 0 nor 1 gives 1 wherever it differs.
     try helper.expectStack(
-        "[1 0 1] 5 (not=) scan [0 0 1 1 0 0 0 0 0 0 1 0] 600 take 599 0 put 300 1 put 7 (not=) scan 0 (+) fold " ++
-            "600 range 7 mod 0 = 2 * 0 (not=) scan 0 (+) fold " ++
-            "[1 1 1 1 1 1 1 1 1 0 2 1] 600 take 0 (not=) scan 0 (+) fold",
+        "5 [1 0 1] (not=) scan [0 0 1 1 0 0 0 0 0 0 1 0] 600 take 599 0 put 300 1 put 7 swap (not=) scan 0 swap (+) fold " ++
+            "600 range 7 mod 0 = 2 * 0 swap (not=) scan 0 swap (+) fold " ++
+            "[1 1 1 1 1 1 1 1 1 0 2 1] 600 take 0 swap (not=) scan 0 swap (+) fold",
         "[1 1 0] 306 600 350",
     );
 }
@@ -203,18 +203,18 @@ test "sequence: boolean folds agree across blocks, over masks and ints" {
     // 600 elements span three 256-element blocks; a mask is a byte per
     // position and `range mod` is an int per position.
     try helper.expectStack(
-        "600 range 599 = 0 (or) fold 600 range 600 = 0 (or) fold " ++
-            "600 range 0 >= 1 (and) fold 600 range 599 < 1 (and) fold " ++
-            "600 range 599 = 600 * 600 div 0 (or) fold 600 range 0 * 1 + 1 (and) fold " ++
-            "600 range 0 * 1 (or) fold 600 range 0 >= 0 (and) fold " ++
+        "600 range 599 = 0 swap (or) fold 600 range 600 = 0 swap (or) fold " ++
+            "600 range 0 >= 1 swap (and) fold 600 range 599 < 1 swap (and) fold " ++
+            "600 range 599 = 600 * 600 div 0 swap (or) fold 600 range 0 * 1 + 1 swap (and) fold " ++
+            "600 range 0 * 1 swap (or) fold 600 range 0 >= 0 swap (and) fold " ++
             "600 range 300 = (or) fold1 600 range 300 not= (and) fold1",
         "1 0 1 0 1 1 1 0 1 0",
     );
     try helper.expectErrors(&.{
-        .{ .name = "or meets a later block's 2", .source = "600 range 599 = 2 * 0 (or) fold", .kind = "type", .word = "or" },
-        .{ .name = "and meets a later block's -1", .source = "600 range 599 = 0 swap - 1 (and) fold", .kind = "type", .word = "and" },
-        .{ .name = "or refuses its seed over a mask", .source = "600 range 0 >= 5 (or) fold", .kind = "type", .word = "or" },
-        .{ .name = "and refuses a byte that is not a boolean", .source = "600 range 255 mod 1 (and) fold", .kind = "type", .word = "and" },
+        .{ .name = "or meets a later block's 2", .source = "600 range 599 = 2 * 0 swap (or) fold", .kind = "type", .word = "or" },
+        .{ .name = "and meets a later block's -1", .source = "600 range 599 = 0 swap - 1 swap (and) fold", .kind = "type", .word = "and" },
+        .{ .name = "or refuses its seed over a mask", .source = "600 range 0 >= 5 swap (or) fold", .kind = "type", .word = "or" },
+        .{ .name = "and refuses a byte that is not a boolean", .source = "600 range 255 mod 1 swap (and) fold", .kind = "type", .word = "and" },
     });
 }
 
