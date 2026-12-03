@@ -25,15 +25,14 @@
  ### defp row
  (previous item context -- next : "Consume one input token with bounded wildcard state.")
  (|previous item context|
-  context first
   {} `old previous put `item item put `context context put `index 0 put `new [0] put
-  (cell) fold `new at) `row defp
+  context first (cell) fold `new at) `row defp
 
  ### defp matches
  (pattern input star? same? -- bool : "Match a token sequence with repeatable wildcard tokens.")
  (|pattern input star same|
-  input pattern [1] star (initial-step) cons fold
-  pattern star same 3 pack (row) cons fold last) `matches defp
+  [1] pattern star (initial-step) cons fold
+  input pattern star same 3 pack (row) cons fold last) `matches defp
 
  ### defp byte-match
  (pattern input -- bool : "Question mark matches one path byte.")

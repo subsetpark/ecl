@@ -331,7 +331,7 @@ test "embedded definitions retain core resolution under session shadowing" {
     // A quotation's words resolve in the root where the quotation was written.
     // Therefore a quotation that session code passes to a combinator reaches
     // the session's definitions, not core's.
-    try support.expectStack("(pop pop 42) `+ def [1 2 3] 0 (+) fold", "42");
+    try support.expectStack("(pop pop 42) `+ def 0 [1 2 3] (+) fold", "42");
     try support.expectStack("(7) `mine def [1 2] (pop mine) each", "[7 7]");
 }
 
@@ -348,5 +348,5 @@ test "embedded quotation literals retain core resolution under session shadowing
     try support.expectStack("(1 =) `one? def [1 1] (one?) all?", "1");
     // To make `all?` use the new `and`, a program redefines `all?` itself. The
     // replacement is a session definition, so its words resolve in the session.
-    try support.expectStack("(pop pop 42) `and def (|l q| l q each 1 (and) fold) `all? def [1 1] (1 =) all?", "42");
+    try support.expectStack("(pop pop 42) `and def (|l q| l q each 1 swap (and) fold) `all? def [1 1] (1 =) all?", "42");
 }

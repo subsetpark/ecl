@@ -86,10 +86,10 @@ pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
         .{ .name = "each", .primitive = each, .effect = "collection (q: a -- b) -- collection", .doc = "Evaluate `q` against every element in `collection`, collecting the results of each application in order in a collection of the same type. When `collection` is a dict, then `a` is a value in `collection`, and it's mapped back to the same key in the result." },
         .{ .name = "zip-with", .primitive = zipWith, .effect = "left right (q: a b -- c) -- list", .doc = "Conform `left` and `right`, and apply `q` to an element from each side, collecting the results in a list." },
         .{ .name = "for", .primitive = forWord, .effect = "collection (a --) --", .doc = "Evaluate `q` against every element in `collection`. `q` must leave no results." },
-        .{ .name = "fold", .primitive = fold, .effect = "list accumulator (acc a -- acc) -- accumulator", .doc = "Reduce left-to-right from the supplied accumulator." },
+        .{ .name = "fold", .primitive = fold, .effect = "accumulator list (acc a -- acc) -- accumulator", .doc = "Reduce left-to-right from the supplied accumulator." },
         .{ .name = "fold1", .primitive = fold1, .effect = "list (acc a -- acc) -- value", .doc = "Reduce a nonempty list left to right from its first element." },
         .{ .name = "lex-cmp-with", .primitive = lexCmpWith, .effect = "left right (left-element right-element -- order) -- order", .doc = "Compare two lists lexicographically with a comparator that returns −1, 0, or 1. The comparator runs only through the first differing pair; when the shared prefix is equal, the lists are ordered by length." },
-        .{ .name = "scan", .primitive = scan, .effect = "list accumulator (acc a -- acc) -- list", .doc = "Reduce left-to-right from the supplied accumulator. Return a list of the state of the accumulator after each reduction." },
+        .{ .name = "scan", .primitive = scan, .effect = "accumulator list (acc a -- acc) -- list", .doc = "Reduce left-to-right from the supplied accumulator. Return a list of the state of the accumulator after each reduction." },
         .{ .name = "stencil", .primitive = stencil, .effect = "list width (q: window -- result) -- list", .doc = "Apply `q` to each overlapping window of a positive int width, left-to-right." },
         .{ .name = "unfold", .primitive = unfold, .effect = "state (predicate: state -- bool) (step: state -- state item) -- state list", .doc = "Evaluate `predicate`; when it returns 0, return the current state and all generated items. When it returns 1, evaluate `step`, pushing `item` to `list`, and continue from the returned state." },
         .{ .name = "infra", .primitive = infra, .effect = "list (q: ... -- ...) -- list", .doc = "Evaluate `q` with `list`'s elements as stack, and push the resulting stack as a list." },
@@ -2754,12 +2754,12 @@ fn startFold(fiber: *Fiber, kind: IterationKind) MachineError!void {
     try fiber.require(3);
     var quotation = try fiber.popValue();
     defer quotation.deinit();
-    var accumulator = try fiber.popValue();
-    defer accumulator.deinit();
     var input = try fiber.popValue();
     defer input.deinit();
+    var accumulator = try fiber.popValue();
+    defer accumulator.deinit();
     if (quotation.borrow() != .list or input.borrow() != .list)
-        return fiber.typeError("a list, accumulator, and quotation");
+        return fiber.typeError("an accumulator, list, and quotation");
     const count: usize = @intCast(input.borrow().list.length());
     if (count == 0) {
         if (kind == .scan) {

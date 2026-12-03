@@ -223,7 +223,7 @@ test "conversion: int and float convert each element as they convert it alone" {
     try expectStack(&runtime, "{a \"1\"} (int) each", "{a 1}");
     // Lists and digit strings long enough to span turns.
     try expectStack(&runtime, "5000 range (str) each (int) each 5000 range match?", "1");
-    try expectStack(&runtime, "5000 range (str) each (float) each 0.0 (+) fold", "12497500.0");
+    try expectStack(&runtime, "5000 range (str) each (float) each 0.0 swap (+) fold", "12497500.0");
     try expectStack(&runtime, "\"0\" 3000 str.repeat \"7\" cat wrap (int) each", "[7]");
     try expectError(&runtime, "(\"1\" \"x\") (int) each", &.{ "kind parse", "integer literal", "word int" });
     try expectError(&runtime, "(\"1\" \"2.5\") (int) each", &.{"kind parse"});

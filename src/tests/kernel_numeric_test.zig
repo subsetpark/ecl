@@ -57,7 +57,7 @@ test "numeric: stored widths compute and fault as ints across blocks" {
             .name = "char leaves against int leaves and each other",
             .source = "300 range 1000 + char 300 range + 299 at " ++
                 "300 range 65 + char 300 range 1000 + char - 299 at " ++
-                "300 range 2 mod 0 = 300 range 70000 + char < 0 (+) fold",
+                "300 range 2 mod 0 = 300 range 70000 + char < 0 swap (+) fold",
             .expected = "1598 -935 300",
         },
         .{
@@ -68,16 +68,16 @@ test "numeric: stored widths compute and fault as ints across blocks" {
         },
         .{
             .name = "a byte mask over a char leaf may take over the mask",
-            .source = "300 range 2 mod 0 = 300 range 2 mod char or 0 (+) fold",
+            .source = "300 range 2 mod 0 = 300 range 2 mod char or 0 swap (+) fold",
             .expected = "300",
         },
         .{
             .name = "row folds and reductions over stored widths",
             .source = "300 range 1000 + char wrap 300 range 70000 + char wrap cat " ++
                 "300 range 2 mod 0 = wrap cat (+) fold1 299 at " ++
-                "300 range 2 mod 0 = 0 (+) fold " ++
-                "300 range 1000 + char 0 (+) scan 299 at " ++
-                "300 range 1000 + char 0.5 (+) fold",
+                "300 range 2 mod 0 = 0 swap (+) fold " ++
+                "300 range 1000 + char 0 swap (+) scan 299 at " ++
+                "300 range 1000 + char 0.5 swap (+) fold",
             .expected = "71598 150 344850 344850.5",
         },
     });
@@ -484,22 +484,22 @@ test "numeric: masks keep their values through chains across blocks" {
     try helper.expectStacks(&.{
         .{
             .name = "boolean words over masks",
-            .source = "300 range 2 mod 0 = 300 range 3 mod 0 = or not 300 range 5 mod 0 = and 0 (+) fold",
+            .source = "300 range 2 mod 0 = 300 range 3 mod 0 = or not 300 range 5 mod 0 = and 0 swap (+) fold",
             .expected = "20",
         },
         .{
             .name = "one mask read by a boolean word and by arithmetic",
-            .source = "300 range 2 mod 0 = dup not swap 3 * + 0 (+) fold",
+            .source = "300 range 2 mod 0 = dup not swap 3 * + 0 swap (+) fold",
             .expected = "600",
         },
         .{
             .name = "comparisons of ints feed a boolean word",
-            .source = "300 range 100 > 300 range 200 < and 0 (+) fold",
+            .source = "300 range 100 > 300 range 200 < and 0 swap (+) fold",
             .expected = "99",
         },
         .{
             .name = "selection between masks stays a mask",
-            .source = "300 range 2 mod 0 = 300 range 3 mod 0 = min 300 range 5 mod 0 = max 0 (+) fold",
+            .source = "300 range 2 mod 0 = 300 range 3 mod 0 = min 300 range 5 mod 0 = max 0 swap (+) fold",
             .expected = "100",
         },
         .{
@@ -530,38 +530,38 @@ test "numeric: every binary word reduces and scans in order" {
     try helper.expectStacks(&.{
         .{
             .name = "inequality scans a mask to its running parity",
-            .source = "300 range 7 mod 0 = 0 (not=) scan 0 (+) fold " ++
-                "[1 0 1 1 0] 0 (not=) scan [1 0 1 1 0] 1 (not=) scan " ++
-                "[1 0 1 1 0] 0 (not=) fold [1 0 1 1 0] (not=) fold1",
+            .source = "300 range 7 mod 0 = 0 swap (not=) scan 0 swap (+) fold " ++
+                "0 [1 0 1 1 0] (not=) scan 1 [1 0 1 1 0] (not=) scan " ++
+                "0 [1 0 1 1 0] (not=) fold [1 0 1 1 0] (not=) fold1",
             .expected = "153 [1 1 0 1 1] [0 0 1 0 0] 1 1",
         },
         .{
             .name = "inequality compares the accumulator, whatever the operands",
-            .source = "[5 5 0 7] 5 (not=) scan [1.5 0 1] 0 (not=) scan \"ab\\\"c\\\"d\" \\\" = 0 (not=) scan",
+            .source = "5 [5 5 0 7] (not=) scan 0 [1.5 0 1] (not=) scan \"ab\\\"c\\\"d\" \\\" = 0 swap (not=) scan",
             .expected = "[0 1 1 1] [1 1 0] [0 0 1 1 0 0]",
         },
         .{
             .name = "a parity scan feeds a chain of boolean words",
-            .source = "[1 0 1 1 0] 0 (not=) scan [1 1 1 1 1] and not",
+            .source = "0 [1 0 1 1 0] (not=) scan [1 1 1 1 1] and not",
             .expected = "[0 0 1 0 0]",
         },
         .{
             .name = "bitwise and arithmetic words keep their accumulator",
-            .source = "[300 7 1] 0 (bxor) scan [300 7 1] (bxor) fold1 [10 3 2] 100 (-) fold " ++
-                "[7 2] 100 (mod) scan [1 2 3] 0 (<) scan [2 4] 8 (/) scan",
+            .source = "0 [300 7 1] (bxor) scan [300 7 1] (bxor) fold1 100 [10 3 2] (-) fold " ++
+                "100 [7 2] (mod) scan 0 [1 2 3] (<) scan 8 [2 4] (/) scan",
             .expected = "[300 299 298] 298 85 [2 0] [1 1 1] [4.0 1.0]",
         },
     });
     try helper.expectErrors(&.{
         .{
             .name = "an int-only word faults on a real element",
-            .source = "[1 2.5] 0 (bxor) scan",
+            .source = "0 [1 2.5] (bxor) scan",
             .kind = "type",
             .word = "bxor",
         },
         .{
             .name = "a reduction faults where its step does",
-            .source = "[2 0] 8 (div) fold",
+            .source = "8 [2 0] (div) fold",
             .kind = "domain",
             .word = "div",
         },

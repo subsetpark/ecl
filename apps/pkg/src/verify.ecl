@@ -25,7 +25,7 @@
  ### defp archived-files
  (bytes directory -- paths : "Check every archived file against the installed tree.")
  (|bytes directory|
-  bytes gzip.decompress tar.read {files []} `directory directory put (check-member) fold `files at)
+  {files []} `directory directory put bytes gzip.decompress tar.read (check-member) fold `files at)
  `archived-files defp
 
  ### defp entry
@@ -108,6 +108,6 @@
   children
   directory ".ecl/archives" lock `packages at dict.vals
   (`hash at pkg.cache.filename `file pair) each dict.from-pairs children
-  lock `packages at dict.keys dup grade at
-  {} `lock lock put `directory directory put (selected) fold pop) `installation def
+  {} `lock lock put `directory directory put
+  lock `packages at dict.keys dup grade at (selected) fold pop) `installation def
 ) `pkg.verify @defm

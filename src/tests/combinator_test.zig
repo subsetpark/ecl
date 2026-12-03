@@ -61,11 +61,11 @@ test "combinators: isolated iteration broadcast reduction and infra" {
         .{ .name = "for empty dict", .source = "{} (missing) for 42", .expected = "42" },
         .{ .name = "zip-with right broadcast", .source = "[1 2 3] 10 (pair) zip-with", .expected = "([1 10]\n [2 10]\n [3 10])" },
         .{ .name = "zip-with left broadcast", .source = "10 [1 2 3] (pair) zip-with", .expected = "([10 1]\n [10 2]\n [10 3])" },
-        .{ .name = "fold", .source = "[1 2 3] 0 (+) fold", .expected = "6" },
-        .{ .name = "scan", .source = "[1 2 3] 0 (+) scan", .expected = "[1 3 6]" },
+        .{ .name = "fold", .source = "0 [1 2 3] (+) fold", .expected = "6" },
+        .{ .name = "scan", .source = "0 [1 2 3] (+) scan", .expected = "[1 3 6]" },
         .{ .name = "infra", .source = "7 [1 2 3] (dup) infra", .expected = "7 [1 2 3 3]" },
         .{ .name = "empty each", .source = "() (dup) each", .expected = "()" },
-        .{ .name = "empty scan", .source = "() 0 (+) scan", .expected = "()" },
+        .{ .name = "empty scan", .source = "0 () (+) scan", .expected = "()" },
         .{ .name = "empty zip-with lists", .source = "[] [] (+) zip-with", .expected = "()" },
         .{ .name = "empty zip-with right broadcast", .source = "[] 10 (+) zip-with", .expected = "()" },
         .{ .name = "empty zip-with left broadcast", .source = "10 [] (+) zip-with", .expected = "()" },
@@ -185,8 +185,8 @@ test "combinators: contracts and conformability are structural errors" {
                 .{ .name = "observed", .expected = .{ .int = 1 } },
             },
         },
-        .{ .name = "fold extra result", .source = "[10] 0 (dup) fold", .kind = "contract", .word = "fold" },
-        .{ .name = "scan extra result", .source = "[10] 0 (dup) scan", .kind = "contract", .word = "scan" },
+        .{ .name = "fold extra result", .source = "0 [10] (dup) fold", .kind = "contract", .word = "fold" },
+        .{ .name = "scan extra result", .source = "0 [10] (dup) scan", .kind = "contract", .word = "scan" },
         .{
             .name = "fold1 counts from the original list",
             .source = "[10 20 30] (dup 20 = (pop pop 1 2) (+) if) fold1",
@@ -428,7 +428,7 @@ test "combinators: finite iterations reuse what they decided of a phrase and sti
     // application's operands is still decided for each application.
     try support.expectStacks(&.{
         .{ .name = "source and builtin", .source = "(dup *) `sq def [1 2 3 4 5] (sq 1 +) each", .expected = "[2 5 10 17 26]" },
-        .{ .name = "zip-with fold scan", .source = "[1 2] [3 4] (+ 1 +) zip-with [1 2 3] 0 (+) fold [1 2 3] 0 (+) scan", .expected = "[5 7] 6 [1 3 6]" },
+        .{ .name = "zip-with fold scan", .source = "[1 2] [3 4] (+ 1 +) zip-with 0 [1 2 3] (+) fold 0 [1 2 3] (+) scan", .expected = "[5 7] 6 [1 3 6]" },
         .{ .name = "for and infra", .source = "(dup *) `sq def [1 2 3] (sq pop) for [1 2 3] (sq swap sq) infra", .expected = "[1 9 4]" },
         // A redefinition between calls reaches the next one.
         .{ .name = "next apply", .source = "(1) `k def [1 2] (pop k) each (2) `k def [1 2] (pop k) each", .expected = "[1 1] [2 2]" },
@@ -462,8 +462,8 @@ test "combinators: every application keeps its caller's right to define" {
         .{ .name = "each", .source = "[1 2 3] (dup `k set) each pop k", .expected = "3" },
         .{ .name = "zip-with", .source = "[1] [2] (pop dup `k set) zip-with pop k", .expected = "1" },
         .{ .name = "for", .source = "[1 2 3] (`k set) for k", .expected = "3" },
-        .{ .name = "fold", .source = "[1] 0 (+ dup `k set) fold pop k", .expected = "1" },
-        .{ .name = "scan", .source = "[1] 0 (+ dup `k set) scan pop k", .expected = "1" },
+        .{ .name = "fold", .source = "0 [1] (+ dup `k set) fold pop k", .expected = "1" },
+        .{ .name = "scan", .source = "0 [1] (+ dup `k set) scan pop k", .expected = "1" },
         .{ .name = "infra", .source = "[1] (dup `k set) infra pop k", .expected = "1" },
         .{ .name = "stencil", .source = "[1] 1 (dup `k set) stencil pop k", .expected = "[1]" },
         .{ .name = "unfold", .source = "0 (7 `k set pop 0) () unfold k", .expected = "0 () 7" },
@@ -881,8 +881,8 @@ test "combinators: vector reductions reuse only accumulators they own" {
         .{ .name = "scalar accumulator meeting a row", .source = "[1 2 [3]] (+) fold1", .expected = "[6]" },
         // A seed is the caller's and a scan accumulator is a published
         // element; neither may be written in place.
-        .{ .name = "vector seed survives", .source = "[0.0 0.0] `seed set [[1.0 2.0] [3.0 4.0]] seed (+) fold seed", .expected = "[4.0 6.0] [0.0 0.0]" },
-        .{ .name = "scan keeps every accumulator", .source = "[[1.0 2.0] [3.0 4.0] [5.0 6.0]] [0.0 0.0] (+) scan", .expected = "([1.0 2.0]\n [4.0 6.0]\n [9.0 12.0])" },
+        .{ .name = "vector seed survives", .source = "[0.0 0.0] `seed set seed [[1.0 2.0] [3.0 4.0]] (+) fold seed", .expected = "[4.0 6.0] [0.0 0.0]" },
+        .{ .name = "scan keeps every accumulator", .source = "[0.0 0.0] [[1.0 2.0] [3.0 4.0] [5.0 6.0]] (+) scan", .expected = "([1.0 2.0]\n [4.0 6.0]\n [9.0 12.0])" },
         .{ .name = "rows survive", .source = "[[1 2] [3 4] [5 6]] dup (+) fold1 pop", .expected = "([1 2]\n [3 4]\n [5 6])" },
         // Roots without a flat leaf keep the generic route.
         .{ .name = "nested rows", .source = "[[[1 2] [3 4]] [[5 6] [7 8]] [[1 1] [1 1]]] (+) fold1", .expected = "([7 9]\n [11 13])" },
@@ -940,9 +940,9 @@ test "programs: a body of combinators over literal quotations or of locals runs 
         .{ .source = "[1 2 3] (|a| a (|b| b b *) apply a +) each", .expected = "[2 6 12]" },
         .{ .source = "[1 2 3] ((|a| a 1 +) (|b| b 2 *) bi -) each", .expected = "[0 -1 -2]" },
         .{ .source = "[1 2 3] [4 5 6] ((+) (-) bi *) zip-with", .expected = "[-15 -21 -27]" },
-        .{ .source = "[1 2 3] 0 (|sum x| sum x x * +) fold", .expected = "14" },
+        .{ .source = "0 [1 2 3] (|sum x| sum x x * +) fold", .expected = "14" },
         .{ .source = "[1 2 3] ((max) (min) bi -) fold1", .expected = "2" },
-        .{ .source = "[1 2 3] 0 ((+) apply) scan", .expected = "[1 3 6]" },
+        .{ .source = "0 [1 2 3] ((+) apply) scan", .expected = "[1 3 6]" },
         // A literal that stack words copied is still a literal.
         .{ .source = "[1 2 3] ((1 +) dup bi +) each", .expected = "[4 6 8]" },
         // Bodies no program holds: a branch, a word that is no program
@@ -1132,7 +1132,7 @@ test "combinators: loops guards reductions and result materialization stay cance
     try expectCancelledAfterSetup("70000 range", "dup grade at", .automatic);
     try expectCancelledAfterSetup("70000 range -1 =", "first-where", .automatic);
     try expectCancelledAfterSetup("70000 range", "-1 find", .automatic);
-    try expectCancelledAfterSetup("70000 range", "0 (+) fold", .automatic);
+    try expectCancelledAfterSetup("70000 range", "0 swap (+) fold", .automatic);
     try expectCancelledAfterSetup("3 range (pop 70000 range 1.0 *) each", "(+) fold1", .automatic);
     // More than one kernel quantum of elements, so the idiom loop itself
     // reaches a poll; word dispatch never polls.
@@ -1229,7 +1229,7 @@ test "idioms: a foreign stamp keeps recognition off" {
     // return 6.
     try expectStack(
         &runtime,
-        "((pop pop 42) `+ def ((+)) `q def) `m @defm [1 2 3] 0 m.q fold",
+        "((pop pop 42) `+ def ((+)) `q def) `m @defm 0 [1 2 3] m.q fold",
         "42",
     );
 
@@ -1242,7 +1242,7 @@ test "idioms: a foreign stamp keeps recognition off" {
     defer runtime_inputs11.deinit();
     var native = try session.Session.init(native_heap.allocator(), &.{}, runtime_inputs11.inputs(.{}), .default, .evaluate);
     defer native.deinit();
-    try expectStack(&native, "[1 2 3] 0 (+) fold", "6");
+    try expectStack(&native, "0 [1 2 3] (+) fold", "6");
 
     // A quotation linked to one module and applied inside another resolves in
     // the root it was written in, whatever the surrounding module shadows.
@@ -1255,7 +1255,7 @@ test "idioms: a foreign stamp keeps recognition off" {
     try expectStack(
         &across,
         "(((+)) `q def) `a @defm " ++
-            "((pop pop 42) `+ def (|l q| l 0 q fold) `run def) `b @defm " ++
+            "((pop pop 42) `+ def (|l q| 0 l q fold) `run def) `b @defm " ++
             "[1 2 3] a.q b.run",
         "6",
     );
@@ -1268,7 +1268,7 @@ test "idioms: a rebound name keeps recognition off" {
     defer runtime_inputs13.deinit();
     var runtime = try session.Session.init(runtime_heap.allocator(), &.{}, runtime_inputs13.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
-    try expectStack(&runtime, "(pop pop 42) `+ def [1 2 3] 0 (+) fold", "42");
+    try expectStack(&runtime, "(pop pop 42) `+ def 0 [1 2 3] (+) fold", "42");
 
     var rebound_source_heap: test_heap.SessionHeap = .init;
     defer test_heap.retire(&rebound_source_heap);
@@ -1325,7 +1325,7 @@ test "idioms: a phrase matched earlier in an iteration sees a redefinition" {
     // The inner `(+)` reaches one position once per outer element, so the
     // later checks reuse the match that the iteration remembers. Redefining
     // `+` after the first element must still reach the second and third.
-    try expectFreshStack("[1 2 3] (pop [1 2 3] 0 (+) fold (-) `+ def) each", "[6 -6 -6]");
+    try expectFreshStack("[1 2 3] (pop 0 [1 2 3] (+) fold (-) `+ def) each", "[6 -6 -6]");
 }
 
 fn expectFreshStack(source: []const u8, expected: []const u8) !void {

@@ -327,8 +327,8 @@
  ### defp walk-manifest
  (state manifest -- state : "Visit every requirement of one manifest in canonical name order.")
  (|state manifest|
-  manifest `requires at pkg.data.sorted-entries
-  state manifest `name at (walk-edge) cons fold) `walk-manifest defp
+  state manifest `requires at pkg.data.sorted-entries
+  manifest `name at (walk-edge) cons fold) `walk-manifest defp
 
  ### defp walk-edge
  (state pair requirer -- state :

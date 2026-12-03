@@ -183,7 +183,7 @@
  (dup type `list match? "http.server.parse-headers expects a list of header lines" type-error assert
   dup (str.str?) all? "http.server.parse-headers expects every header line to be a string"
   type-error assert
-  {} (header-line) fold) `parse-headers def
+  {} swap (header-line) fold) `parse-headers def
 
  ### defp digit?
  (char -- bool : "Return 1 for an ASCII decimal digit.")

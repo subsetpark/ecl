@@ -4133,9 +4133,10 @@ const NumericReducePlan = opaque {
     }
 
     /// Starts the reduction. The recognized combinator's `consumed` stack
-    /// values (the list, then any seed and quotation) are popped into owners,
-    /// as an operation pops its operands, and the list becomes the kernel's
-    /// operand. The other values are released after the result is pushed.
+    /// values (any seed, then the list, then any quotation) are popped into
+    /// owners, as an operation pops its operands, and the list becomes the
+    /// kernel's operand. The other values are released after the result is
+    /// pushed.
     /// `initial` is a scalar or the list's own element, which stays valid
     /// while the list is held. The combinator handles empty folds and scans,
     /// and a `fold1` of one element, before it calls this function, so
@@ -4147,7 +4148,9 @@ const NumericReducePlan = opaque {
         var count: usize = 0;
         defer for (popped[0..count]) |*owner| owner.deinit();
         while (count != consumed) : (count += 1) popped[count] = try fiber.popValue();
-        const list_owner = &popped[consumed - 1];
+        // The list is the only operand of a reducing word, and it is directly
+        // beneath the quotation of a combinator.
+        const list_owner = &popped[@min(consumed - 1, 1)];
         std.debug.assert(list_owner.borrow().list == input.list);
         const first = cursor_start + @intFromBool(data.seeded);
         const params: ReduceKernelParams = .{
@@ -4513,9 +4516,9 @@ fn rowFoldStep(comptime operation: BinaryOp, comptime accumulator_class: Number,
     };
 }
 
-/// Starts a fold or a scan. The `consumed` stack values lie under the result,
-/// and the list is the deepest of them. `start` is 1 when `initial` is the
-/// list's first element.
+/// Starts a fold or a scan. The `consumed` stack values lie under the result.
+/// They are any seed, then the list, then any quotation, from the deepest up.
+/// `start` is 1 when `initial` is the list's first element.
 pub fn startReduction(
     fiber: *Fiber,
     operation: BinaryOp,
@@ -4541,11 +4544,9 @@ pub fn startReduction(
             fiber.discard(3);
             return fiber.pushOwned(result);
         }
-        fiber.discard(1);
-        var accumulator = try fiber.popValue();
-        defer accumulator.deinit();
-        fiber.discard(1);
-        try fiber.pushOwned(accumulator.take());
+        // The accumulator is beneath the list and the quotation, so it stays
+        // on the stack as the result.
+        fiber.discard(2);
         return;
     }
     // Over a numeric leaf, with an accumulator that stabilizes after at most

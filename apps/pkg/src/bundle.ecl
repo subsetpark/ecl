@@ -39,7 +39,7 @@
 
  ### defp scan-manifest
  (members -- manifest : "Find and validate one root manifest without executing package source.")
- ({} `manifest [] put `size 0 put `count 0 put (manifest-member) fold
+ ({} `manifest [] put `size 0 put `count 0 put swap (manifest-member) fold
   `manifest at dup len 1 = require first) `scan-manifest defp
 
  ### defp selected?
@@ -75,7 +75,7 @@
  (members manifest -- artifacts :
   "Materialize the sealed package's explicit source-to-module mappings.")
  (|members manifest|
-  members {} `manifest manifest put `artifacts [] put (inspect-member) fold
+  {} `manifest manifest put `artifacts [] put members (inspect-member) fold
   `artifacts at dup len 4096 <= require
   dup (`exports at) each raze dup distinct len swap len = require)
  `scan-sources defp

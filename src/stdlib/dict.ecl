@@ -70,7 +70,7 @@
  (dict spec -- dict :
   "Apply each `( value -- value )` quotation in `spec` to the value under the same key in `dict`. A
    key of `spec` missing from `dict` is `` `domain ``.")
- (pairs swap (|d pair| d pair first pair 1 core.at core.update) fold) `evolve def
+ (pairs (|d pair| d pair first pair 1 core.at core.update) fold) `evolve def
 
  ### def filter
  (dict (p: key value -- bool) -- dict :

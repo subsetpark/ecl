@@ -125,7 +125,8 @@
    left as it is. An empty query returns `{}`. A `%` that is not followed by two hexadecimal digits,
    or a decoded key or value that is not valid UTF-8, raises `` `domain ``. A value that is not a
    request raises `` `type ``.")
- (checked `query "" dict.get "&" str.split ("" match? not) filter {} (query-pair) fold) `query def
+ (checked `query "" dict.get "&" str.split ("" match? not) filter
+  {} swap (query-pair) fold) `query def
 
  ### def param
  (request name -- value :

@@ -60,7 +60,7 @@
  (|lock name path seen|
   {} `lock lock put `path path name append put `seen seen name append put
   lock `requires at name at dict.vals (`package at) each
-  swap (visit-edge) fold `seen at) `descend defp
+  (visit-edge) fold `seen at) `descend defp
 
  ### defp visit
  (lock name path seen -- seen : "Check acyclic reachability without fetching any sources.")

@@ -260,6 +260,6 @@ test "programs: a fault in a compiled body reports the quotation and position" {
         .{ .source = "[4 0 2] ((8 swap div) (1 +) bi +) each", .expected = "{kind domain msg \"kernel arithmetic is outside its domain\" word div trace (`div) data {source \"<command>\" line 1 col 18 sites ({source \"<command>\" line 1 col 18})}}" },
         .{ .source = "[4 0 2] (|a| 8 a div) each", .expected = "{kind domain msg \"kernel arithmetic is outside its domain\" word div trace (`div) data {source \"<command>\" line 1 col 18 sites ({source \"<command>\" line 1 col 18})}}" },
         .{ .source = "[4 0 2] (2 (8 swap div) dip +) each", .expected = "{kind domain msg \"kernel arithmetic is outside its domain\" word div trace (`div) data {source \"<command>\" line 1 col 20 sites ({source \"<command>\" line 1 col 20})}}" },
-        .{ .source = "[4 0 2] 1 (|a x| 8 x div a +) fold", .expected = "{kind domain msg \"kernel arithmetic is outside its domain\" word div trace (`div) data {source \"<command>\" line 1 col 22 sites ({source \"<command>\" line 1 col 22})}}" },
+        .{ .source = "1 [4 0 2] (|a x| 8 x div a +) fold", .expected = "{kind domain msg \"kernel arithmetic is outside its domain\" word div trace (`div) data {source \"<command>\" line 1 col 22 sites ({source \"<command>\" line 1 col 22})}}" },
     });
 }

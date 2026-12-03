@@ -34,7 +34,7 @@
  (state -- state : "Expand one path in sorted package order.")
  (dup `lock at `requires at over `current at last at dict.vals (`package at) each distinct dup grade
   at
-  swap (enqueue) fold) `expand defp
+  (enqueue) fold) `expand defp
 
  ### defp step
  (state -- state : "Stop at the first canonical shortest owner path.")

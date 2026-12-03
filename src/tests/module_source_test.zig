@@ -886,7 +886,7 @@ test "module: a session quotation still resolves in the session" {
     // The session wrote these words, so they resolve in the session.
     try expectOk(&runtime, "(7) `mine def [1 2] (pop mine) each first");
     try std.testing.expectEqual(@as(i64, 7), runtime.stackItems()[0].int);
-    try expectOk(&runtime, "(pop pop 42) `+ def [1 2 3] 0 (+) fold");
+    try expectOk(&runtime, "(pop pop 42) `+ def 0 [1 2 3] (+) fold");
     try std.testing.expectEqual(@as(i64, 42), runtime.stackItems()[1].int);
 }
 

@@ -27,8 +27,8 @@
  (splits newlines index base -- record column :
   "The one-based record and field holding a character of a block that follows `base` records.")
  (|s n i base|
-  s n and i take 0 (+) fold base + 1 +
-  s i take s n and i take reverse 0 (or) scan reverse not and 0 (+) fold 1 +) `located defp
+  s n and i take sum base + 1 +
+  s i take 0 s n and i take reverse (or) scan reverse not and sum 1 +) `located defp
 
  ### defp misquoted
  (record column -- : "Raise the parse error reporting a record and field.")
@@ -42,13 +42,13 @@
 
  ### defp verify
  (splits newlines bad base -- : "Raise for the first set position of a mask, if any.")
- (|s n bad base| s n bad first-where base bad 0 (or) fold (malformed) (pop pop pop pop) if)
+ (|s n bad base| s n bad first-where base 0 bad (or) fold (malformed) (pop pop pop pop) if)
  `verify defp
 
  ### defp rows-of
  (text drop splits newlines -- rows : "Cut validated text into fields, and the fields into rows.")
  (|x d s n|
-  x d not where at d not 0 (+) scan s where at 0 shifted cut
+  x d not where at 0 d not (+) scan s where at 0 shifted cut
   n s where at where 1 + 0 shifted cut) `rows-of defp
 
  ### defp unclosed
@@ -83,7 +83,7 @@
 
  ### defp quoted
  (text quote base -- rows : "Find the characters inside quotes, and the newlines.")
- (|x q base| x q q 0 (not=) scan x "\n" first = base separated) `quoted defp
+ (|x q base| x q 0 q (not=) scan x "\n" first = base separated) `quoted defp
 
  ### defp lexed
  (text base -- rows : "Split whole newline-terminated records that follow `base` earlier ones.")
@@ -112,7 +112,7 @@
  ### defp step
  (state block -- state :
   "Advance the held pieces, quote parity, row chunks, and record count by one block.")
- (|state block| state block block \" = state 1 at (not=) scan ended) `step defp
+ (|state block| state block state 1 at block \" = (not=) scan ended) `step defp
 
  ### defp tail
  (chunks count text -- chunks : "Lex a final record that no newline ends.")
@@ -143,8 +143,8 @@
   "Split RFC 4180 comma-separated content into rows of string fields. Input is a string or a list of
    UTF-8 bytes. Accept CRLF or LF records, quoted commas and newlines, doubled-quote escapes, and a
    final record with no terminator. Preserve blank records and empty fields.")
- (chars dup len block + 1 - block div range block * cut
-  () 0 () 0 4 pack (step) fold finished rectangular) `parse def
+ (() 0 () 0 4 pack swap chars dup len block + 1 - block div range block * cut
+  (step) fold finished rectangular) `parse def
 
  ### defp measured
  (lists message -- lengths : "Each element's length, or a type error when one is not a list.")
@@ -157,7 +157,7 @@
  (source starts lengths -- text :
   "A source's runs joined in order; each run is a start and a length that is not zero.")
  (|x s l|
-  x 1 wrap l 0 (+) fold take l 0 (+) scan 0 shifted s s l + 1 shifted - 1 + put 0 (+) scan at)
+  x 0 1 wrap l sum take 0 l (+) scan 0 shifted s s l + 1 shifted - 1 + put (+) scan at)
  `gathered defp
 
  ### defp runs
@@ -175,7 +175,7 @@
    the five pieces of punctuation.")
  (|d quoted lens last|
   d "\",\u{d}\n\",\"\u{d}\n" cat
-  quoted 0 * d len + lens 0 (+) scan 0 shifted [1 2 4 6] quoted 2 * last + at d len + braided
+  quoted 0 * d len + 0 lens (+) scan 0 shifted [1 2 4 6] quoted 2 * last + at d len + braided
   quoted lens [1 2 2 3] quoted 2 * last + at braided runs) `assembled defp
 
  ### defp joined
@@ -192,9 +192,9 @@
   "Count, before each character, the characters that force quoting and the quotes to double.")
  (|widths lens flat quote|
   widths lens flat quote
-  flat \, = quote or flat 13 char = or flat "\n" first = or 0 (+) scan 0 swap cons
-  quote 0 (+) scan 0 swap cons
-  lens 0 (+) scan dup 0 shifted joined) `marked defp
+  0 flat \, = quote or flat 13 char = or flat "\n" first = or (+) scan 0 swap cons
+  0 quote (+) scan 0 swap cons
+  0 lens (+) scan dup 0 shifted joined) `marked defp
 
  ### defp textual
  (widths lengths text -- text : "Reject fields that are not text, then render them.")
@@ -221,7 +221,7 @@
   "Render rows of string fields as canonical, CRLF-terminated RFC 4180 text, quoting any fields with
    commas, quotes, carriage returns, or newlines.")
  (dup type `list match? `type "csv.emit expects a list of records" refuse-unless
-  dup "csv.emit expects every record to be a list" measured 0 = 0 (or) fold not
+  dup "csv.emit expects every record to be a list" measured 0 = 0 swap (or) fold not
   `shape "csv.emit rejects a record with no fields" refuse-unless
   dup len batch + 1 - batch div range batch * cut (batched) each raze) `emit def
 ) `csv @defm

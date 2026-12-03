@@ -435,12 +435,12 @@ wrap (net.local-address `port at 0 >) @give task.await
 `( x -- integer )` — Round down to the nearest integer.
 
 ### fold
-`( list accumulator (acc a -- acc) -- accumulator )` — Reduce left-to-right from the supplied accumulator.
+`( accumulator list (acc a -- acc) -- accumulator )` — Reduce left-to-right from the supplied accumulator.
 
 #### Examples
 
 ```ecl
-[1 2 3 4] 0 (+) fold
+0 [1 2 3 4] (+) fold
 # => 10
 ```
 
@@ -730,12 +730,12 @@ they keep the order of their first occurrence:
 `( x -- integer )` — Round to the nearest integer.
 
 ### scan
-`( list accumulator (acc a -- acc) -- list )` — Reduce left-to-right from the supplied accumulator. Return a list of the state of the accumulator after each reduction.
+`( accumulator list (acc a -- acc) -- list )` — Reduce left-to-right from the supplied accumulator. Return a list of the state of the accumulator after each reduction.
 
 #### Examples
 
 ```ecl
-[1 2 3 4] 0 (+) scan
+0 [1 2 3 4] (+) scan
 # => [1 3 6 10]
 ```
 

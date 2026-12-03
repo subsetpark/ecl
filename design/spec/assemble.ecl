@@ -61,7 +61,6 @@
  dup dup len 2 div range 2 * at
  swap dup len 2 div range 2 * 1 + at
  zip
- swap
  root
  (|document item root|
   document

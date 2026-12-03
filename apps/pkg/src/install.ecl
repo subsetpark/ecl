@@ -64,7 +64,7 @@
  (|context manifest-text lock-text|
   lock-text pkg.resolution.read manifest-text pkg.manifest.read pkg.resolution.compatible
   {} swap `lock swap put `context context put
-  dup `lock at `packages at dict.keys dup grade at swap (install) fold pop
+  dup `lock at `packages at dict.keys dup grade at (install) fold pop
   context `downloads at port.close
   context `project at ".ecl/packages" replace
   context `project at ".ecl/archives" replace

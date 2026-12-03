@@ -166,8 +166,8 @@ fn sourceFor(entry: ecl.idioms.RegistryEntry, variant: Variant) ![]u8 {
                 allocator,
                 "{s} {s} ({s}) {s}",
                 .{
-                    reductionInput(variant),
                     reductionInitial(operation),
+                    reductionInput(variant),
                     phrase,
                     @tagName(entry.context),
                 },
@@ -816,8 +816,8 @@ test "idioms: a program holds the quotations its combinators apply" {
         .{ .source = "[1 2 3] (|x| x (|y| y 1 +) apply x *) each", .hits = 1 },
         .{ .source = "[1 2 3] (dup ((1 +) (2 *) bi +) dip +) each", .hits = 1 },
         .{ .source = "[1 2 3] [4 5 6] ((1 +) dip *) zip-with", .hits = 1 },
-        .{ .source = "[1 2 3] 0 ((2 *) dip +) fold", .hits = 1 },
-        .{ .source = "[1 2 3] 0 ((+) (-) bi *) scan", .hits = 1 },
+        .{ .source = "0 [1 2 3] ((2 *) dip +) fold", .hits = 1 },
+        .{ .source = "0 [1 2 3] ((+) (-) bi *) scan", .hits = 1 },
         // A quotation longer than a stack summary reads.
         .{ .source = "[1 2 3] (dup (1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 +) dip +) each", .hits = 1 },
         .{ .source = "[1 2 3] ((1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 +) (2 *) bi +) each", .hits = 1 },
@@ -858,35 +858,35 @@ test "idioms: reductions run two-input programs in order" {
     // `fold`, `fold1`, and `scan` feed the accumulator as the program's first
     // input and the element as its second, one element at a time.
     const sources = [_][]const u8{
-        "[1 2 3 4] 0 (-) fold",
-        "[1 2 3 4] 0 (-) scan",
+        "0 [1 2 3 4] (-) fold",
+        "0 [1 2 3 4] (-) scan",
         "[1 2 3 4] (-) fold1",
-        "[1 2 3 4] 0 (swap 2 * +) scan",
-        "[1 2 3 4] 1 (over + *) scan",
-        "[1 2 3] 0.5 (+ 2 *) fold",
-        "[1.5 2.5] 1 (* 1 +) scan",
-        "[1 2 3] 0 (swap pop) scan",
-        "[255 1] 0 (+ 1 +) scan",
-        "[1 2.5 3] 0 (max) scan",
+        "0 [1 2 3 4] (swap 2 * +) scan",
+        "1 [1 2 3 4] (over + *) scan",
+        "0.5 [1 2 3] (+ 2 *) fold",
+        "1 [1.5 2.5] (* 1 +) scan",
+        "0 [1 2 3] (swap pop) scan",
+        "0 [255 1] (+ 1 +) scan",
+        "0 [1 2.5 3] (max) scan",
         "[5] (-) fold1",
-        "[] 0 (2 * +) fold",
-        "[] 0 (2 * +) scan",
+        "0 [] (2 * +) fold",
+        "0 [] (2 * +) scan",
         // A builtin's fault inside the quotation.
-        "[1 2 0 4] 100 (swap div) scan",
+        "100 [1 2 0 4] (swap div) scan",
         "[1 2 0 4] (div) fold1",
         "[1 2 0 4] (1 + div) fold1",
         "[1 2 0 4] (mod) fold1",
-        "[9223372036854775807 1] 0 (+ 1 +) fold",
-        "\"abc\" 0 (2 * +) fold",
-        "\"abc\" \\a (swap pop) scan",
-        "\"\" \\a (swap pop) fold",
+        "0 [9223372036854775807 1] (+ 1 +) fold",
+        "0 \"abc\" (2 * +) fold",
+        "\\a \"abc\" (swap pop) scan",
+        "\\a \"\" (swap pop) fold",
         "\"abc\" (max 1 +) fold1",
-        "\"abc\" \\a (- 1 swap div) scan",
+        "\\a \"abc\" (- 1 swap div) scan",
         // Shapes that a scalar program does not accept.
-        "[1 2 3] `a (2 * +) fold",
-        "[1 b 3] 0 (2 * +) fold",
-        "[1 2 3] [0] (2 * +) fold",
-        "(pop 1) `neg def [1 2 3] 0 (neg +) scan",
+        "`a [1 2 3] (2 * +) fold",
+        "0 [1 b 3] (2 * +) fold",
+        "[0] [1 2 3] (2 * +) fold",
+        "(pop 1) `neg def 0 [1 2 3] (neg +) scan",
     };
     for (sources) |source| {
         compareModesExactly(source) catch |err| {
@@ -894,11 +894,11 @@ test "idioms: reductions run two-input programs in order" {
             return err;
         };
     }
-    try expectHits("[1 2 3] 0 (dup * +) fold", 1);
-    try expectHits("[1 2 3] 0 (2 * -) scan", 1);
+    try expectHits("0 [1 2 3] (dup * +) fold", 1);
+    try expectHits("0 [1 2 3] (2 * -) scan", 1);
     try expectHits("[1 2 3] (-) fold1", 1);
-    try expectHits("\"abc\" 0 (2 * +) fold", 1);
-    try expectHits("(pop 1) `neg def [1 2 3] 0 (neg +) scan", 0);
+    try expectHits("0 \"abc\" (2 * +) fold", 1);
+    try expectHits("(pop 1) `neg def 0 [1 2 3] (neg +) scan", 0);
 }
 
 test "idioms: scalar programs run a block at a time and fault as per element" {
@@ -962,43 +962,43 @@ test "idioms: length each preserves errors dictionaries shadowing and generated 
 test "idioms: transitioning reduction seeds preserve exact scalar semantics" {
     for ([_][]const u8{
         // Empty inputs, and fold1 over one element, never invoke the reducer.
-        "[] 0 (+) fold",                                               "[] 0 (+) scan",                                         "[] `seed (+) fold",
+        "0 [] (+) fold",                                               "0 [] (+) scan",                                         "`seed [] (+) fold",
         "[7] (/) fold1",                                               "[0] (/) fold1",                                         "[1.5] (+) fold1",
         // Promotion, the first scan entry, non-associativity, and signed zero.
-        "[1.5] 0 (+) fold",                                            "[1.5] 0 (+) scan",                                      "[1.5 2.5 3.5] 0 (+) fold",
-        "[1.5 2.5 3.5] 0 (+) scan",                                    "[1e16 1.0 -1e16] 0 (+) fold",                           "[1e16 1.0 -1e16] 0 (+) scan",
-        "[-0.0 -0.0] 0 (+) scan",                                      "[-0.0 1.0] 0 (*) scan",                                 "[0.5 0.25] 8 (-) scan",
-        "[2 4] 16 (/) fold",                                           "[2 4] 16 (/) scan",                                     "[16 2 4] (/) fold1",
-        "[2 3] 2 (pow) scan",                                          "[2 3] 2 (atan2) scan",
+        "0 [1.5] (+) fold",                                            "0 [1.5] (+) scan",                                      "0 [1.5 2.5 3.5] (+) fold",
+        "0 [1.5 2.5 3.5] (+) scan",                                    "0 [1e16 1.0 -1e16] (+) fold",                           "0 [1e16 1.0 -1e16] (+) scan",
+        "0 [-0.0 -0.0] (+) scan",                                      "0 [-0.0 1.0] (*) scan",                                 "8 [0.5 0.25] (-) scan",
+        "16 [2 4] (/) fold",                                           "16 [2 4] (/) scan",                                     "[16 2 4] (/) fold1",
+        "2 [2 3] (pow) scan",                                          "2 [2 3] (atan2) scan",
         // Other reducer quotations stay on the generic path. Comparisons must
         // not convert either seed in advance, because that would lose
         // precision when ints and floats are mixed.
-                                         "[1 0] 0.5 (>) scan",
-        "[1.0 0.0] 0.5 (=) scan",                                      "[9007199254740992.0 1.0] 9007199254740993 (=) scan",    "[9007199254740993 1] 9007199254740992.0 (<) scan",
+                                         "0.5 [1 0] (>) scan",
+        "0.5 [1.0 0.0] (=) scan",                                      "9007199254740993 [9007199254740992.0 1.0] (=) scan",    "9007199254740992.0 [9007199254740993 1] (<) scan",
         // Complete fault dictionaries, including source site and trace, at
         // both the transition and a later stable step.
-        "[0 2] 16 (/) fold",                                           "[0 2] 16 (/) scan",                                     "[2 0] 16 (/) fold",
-        "[2 0] 16 (/) scan",                                           "[-1.0 2.0] 0 (/) scan",                                 "[0.0] 0 (/) scan",
-        "[1e308 1e308] 0 (+) fold",                                    "[1e308 1e308] 0 (+) scan",                              "[1e308] 2 (*) scan",
-        "[inf -inf] 0 (+) fold",                                       "[inf -inf] 0 (+) scan",                                 "[inf 2.0] 0 (*) scan",
+        "16 [0 2] (/) fold",                                           "16 [0 2] (/) scan",                                     "16 [2 0] (/) fold",
+        "16 [2 0] (/) scan",                                           "0 [-1.0 2.0] (/) scan",                                 "0 [0.0] (/) scan",
+        "0 [1e308 1e308] (+) fold",                                    "0 [1e308 1e308] (+) scan",                              "2 [1e308] (*) scan",
+        "0 [inf -inf] (+) fold",                                       "0 [inf -inf] (+) scan",                                 "0 [inf 2.0] (*) scan",
         // Seeds already in the stable class enter the inlined loop directly,
         // with no transition step.
-        "[1e308 1e308] 0.0 (+) fold",                                  "[inf -inf] 0.0 (+) scan",                               "[-0.0 -0.0] -0.0 (+) fold",
-        "[1.0 2.0] 0.0 (max) scan",                                    "[2.0 -1.0] 0.0 (min) fold",                             "[1 2 9223372036854775807] 0 (+) fold",
-        "[1e200 1e200] 1.0 (*) fold",                                  "[-0.0 2.0] 1.0 (*) scan",                               "[inf 0.0] 1.0 (*) scan",
-        "[3037000500 3037000500] 1 (*) fold",
+        "0.0 [1e308 1e308] (+) fold",                                  "0.0 [inf -inf] (+) scan",                               "-0.0 [-0.0 -0.0] (+) fold",
+        "0.0 [1.0 2.0] (max) scan",                                    "0.0 [2.0 -1.0] (min) fold",                             "0 [1 2 9223372036854775807] (+) fold",
+        "1.0 [1e200 1e200] (*) fold",                                  "1.0 [-0.0 2.0] (*) scan",                               "1.0 [inf 0.0] (*) scan",
+        "1 [3037000500 3037000500] (*) fold",
         // Vector reductions write in place to each accumulator that they own,
         // and they never write in place to seeds, scan outputs, nested rows, or
         // dict rows.
                                  "[[1.0 2.0] [3.0 4.0] [5.0 6.0]] (+) fold1",             "[[1 2] [3 4] [0.5 0.5] [1 1]] (+) fold1",
-        "[[1.0 2.0] [3.0 4.0] [1e308 1e308] [1e308 1e308]] (+) fold1", "[1 2 [3]] (+) fold1",                                   "[0.0 0.0] `seed set [[1.0 2.0] [3.0 4.0]] seed (+) fold seed",
-        "[[1.0 2.0] [3.0 4.0]] [0.0 0.0] (+) scan",                    "[[[1 2] [3 4]] [[5 6] [7 8]] [[1 1] [1 1]]] (+) fold1", "[{a 1} {a 2} {a 3}] (+) fold1",
+        "[[1.0 2.0] [3.0 4.0] [1e308 1e308] [1e308 1e308]] (+) fold1", "[1 2 [3]] (+) fold1",                                   "[0.0 0.0] `seed set seed [[1.0 2.0] [3.0 4.0]] (+) fold seed",
+        "[0.0 0.0] [[1.0 2.0] [3.0 4.0]] (+) scan",                    "[[[1 2] [3 4]] [[5 6] [7 8]] [[1 1] [1 1]]] (+) fold1", "[{a 1} {a 2} {a 3}] (+) fold1",
         "[[2.0 3.0] [0.5 0.5] [4.0 4.0]] (*) fold1",                   "[[1.0 5.0] [3.0 2.0] [2.0 4.0]] (max) fold1",
         // Shapes that are not a fixpoint or not a leaf, and words that a
         // program has redefined, stay on the generic path.
-                  "[1.0 2.0] 0 (min) scan",
-        "[1.0 -2.0] 0 (max) scan",                                     "[1 2.0 3] 0 (+) scan",                                  "[[1.0] [2.0]] 0 (+) scan",
-        "[1.0 bad] 0 (+) fold",                                        "[1.0 2.0] 0 (+ dup pop) scan",                          "(pop pop 7) `+ def [1.0 2.0] 0 (+) scan",
+                  "0 [1.0 2.0] (min) scan",
+        "0 [1.0 -2.0] (max) scan",                                     "0 [1 2.0 3] (+) scan",                                  "0 [[1.0] [2.0]] (+) scan",
+        "0 [1.0 bad] (+) fold",                                        "0 [1.0 2.0] (+ dup pop) scan",                          "(pop pop 7) `+ def 0 [1.0 2.0] (+) scan",
     }) |source| compareModesExactly(source) catch |err| {
         std.log.err("transitioning reduction differential failed for `{s}`", .{source});
         return err;
@@ -1006,35 +1006,35 @@ test "idioms: transitioning reduction seeds preserve exact scalar semantics" {
     // Resumption preserves all scan entries, not merely the final value;
     // faults on the far side of a quantum keep their full source metadata.
     for ([_][]const u8{
-        "65537 range 0.0 * 0.1 + 0 (+) scan",
-        "65537 range 0.0 * 65536 inf put 0 (*) fold",
-        "65537 range 0.0 * 65536 inf put 0 (*) scan",
+        "65537 range 0.0 * 0.1 + 0 swap (+) scan",
+        "65537 range 0.0 * 65536 inf put 0 swap (*) fold",
+        "65537 range 0.0 * 65536 inf put 0 swap (*) scan",
     }) |source| try compareModesExactly(source);
 }
 
 test "idioms: boolean folds and fold1 preserve seeds errors and bindings" {
     for ([_][]const u8{
-        "[1 0 1] 1 (and) fold",                   "[0 0 1] 0 (or) fold",
+        "1 [1 0 1] (and) fold",                   "0 [0 0 1] (or) fold",
         "[1 0 1] (and) fold1",                    "[0 0 1] (or) fold1",
-        "[] `seed (and) fold",                    "[7] (and) fold1",
+        "`seed [] (and) fold",                    "[7] (and) fold1",
         "[1 2] (and) fold1",                      "[0 2] (or) fold1",
-        "[[1 0] [0 1]] (or) fold1",               "[1 bad] 0 (and) fold",
-        "[1 bad] 1 (or) fold",                    "[1.0 0.0] (and) fold1",
+        "[[1 0] [0 1]] (or) fold1",               "0 [1 bad] (and) fold",
+        "1 [1 bad] (or) fold",                    "[1.0 0.0] (and) fold1",
         "[9223372036854775807 1] (+) fold1",      "[1 2 3] (-) fold1",
         "[1 2] (pop pop) fold1",                  "[1 2] (pair) fold1",
-        "(pop pop 9) `and def [1 0] (and) fold1", "(pop pop 9) `or def [0 0] 0 (or) fold",
-        "(pop 1) `not def [1 0] 1 (and) fold",    "(pop pop 7) `fold1 def [1 0] (and) fold1",
+        "(pop pop 9) `and def [1 0] (and) fold1", "(pop pop 9) `or def 0 [0 0] (or) fold",
+        "(pop 1) `not def 1 [1 0] (and) fold",    "(pop pop 7) `fold1 def [1 0] (and) fold1",
         // Comparison masks are byte leaves; the int seed widens their 0/1.
-        "5 range 0 >= 1 (and) fold",              "5 range 3 >= 0 (or) fold",
-        "5 range 2 >= 1 (and) scan",              "5 range 3 >= 0 (or) scan",
+        "5 range 0 >= 1 swap (and) fold",         "5 range 3 >= 0 swap (or) fold",
+        "5 range 2 >= 1 swap (and) scan",         "5 range 3 >= 0 swap (or) scan",
         "5 range 2 >= (and) fold1",               "5 range 3 >= (or) fold1",
-        "5 range 2 >= 2 (and) fold",              "5 range 2 >= 1.0 (or) scan",
+        "5 range 2 >= 2 swap (and) fold",         "5 range 2 >= 1.0 swap (or) scan",
     }) |source| compareModesExactly(source) catch |err| {
         std.log.err("reduction comparison failed for {s}", .{source});
         return err;
     };
-    try expectHits("[1 0 1] 1 (and) fold", 1);
-    try expectHits("[0 0 1] 0 (or) fold", 1);
+    try expectHits("1 [1 0 1] (and) fold", 1);
+    try expectHits("0 [0 0 1] (or) fold", 1);
     try expectHits("[1 0 1] (and) fold1", 1);
     try expectHits("[0 0 1] (or) fold1", 1);
 }

@@ -1441,7 +1441,7 @@ test "e2e: M6 combinators parse and contract payloads" {
         },
     });
 
-    var fold_contract = try run(&.{ build_options.ecl_exe, "-e", "[1] 0 (pop pop 7 8) fold" });
+    var fold_contract = try run(&.{ build_options.ecl_exe, "-e", "0 [1] (pop pop 7 8) fold" });
     defer fold_contract.deinit();
     try fold_contract.expect(.{
         .exit_code = 1,

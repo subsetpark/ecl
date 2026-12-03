@@ -311,7 +311,7 @@ const dispatch_free = [_]Case{
     .{
         .name = "fold to a scalar",
         .setup = "{d} range",
-        .workload = "(pop [1 2] 0 (+) fold) each len",
+        .workload = "(pop 0 [1 2] (+) fold) each len",
         .per_element = 0,
     },
     // These cases cover the primitive words systematically rather than by
@@ -534,7 +534,7 @@ const owned_accumulation = [_]Case{
     .{
         .name = "float rows fold from a vector seed",
         .setup = "{d} range (pop [1.0 2.0]) each",
-        .workload = "[0.0 0.0] (*) fold len",
+        .workload = "[0.0 0.0] swap (*) fold len",
         .per_element = 0,
     },
 };

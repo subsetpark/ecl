@@ -491,7 +491,7 @@ fn fullSessionAllocationProbe(allocator: std.mem.Allocator) !void {
         // Each stays two elements long because the sweep replays a snippet once
         // per allocation point.
         "[[1 2] [3]] 10 * pop [0 1] exp pop [0 1] [1 1] atan2 pop " ++
-            "[1 2] 1 + pop [1 2] (1 +) each pop [1 2] 0 (+) fold pop " ++
+            "[1 2] 1 + pop [1 2] (1 +) each pop 0 [1 2] (+) fold pop " ++
             "\"aλ\" 1 + pop \"aλ\" \"bβ\" - pop " ++
             // Straight-line arithmetic and an `each` program, planned and not.
             "[1 2] 2 * 1 + pop [1 2] (2 * 1 +) each pop [1 2] 1.5 min 1 + pop",
@@ -564,8 +564,8 @@ fn fullSessionAllocationProbe(allocator: std.mem.Allocator) !void {
             "[1] [2] (|a b| a) zip-with pop " ++
             "[1] (|x| x pop) for " ++
             "{a 1} (1 + pop) for " ++
-            "[1] 0 (|acc x| acc x +) fold pop " ++
-            "[1] 0 (|acc x| acc x +) scan pop " ++
+            "0 [1] (|acc x| acc x +) fold pop " ++
+            "0 [1] (|acc x| acc x +) scan pop " ++
             "[1] (|x| x) infra pop " ++
             // Two windows each: the second continues the first's application,
             // copied from a typed list or profiled from a boxed one.
@@ -847,9 +847,9 @@ fn stdlibSessionAllocationProbe(
         .transitioning_reductions => try runOk(
             &runtime,
             "oom-transitioning-reductions.ecl",
-            "[1.0 2.0] 0 (+) fold pop [1.0 2.0] 0 (+) scan pop " ++
-                "[2.0] 8 (*) scan pop " ++
-                "([inf -inf] 0 (+) scan) @attempt pop",
+            "0 [1.0 2.0] (+) fold pop 0 [1.0 2.0] (+) scan pop " ++
+                "8 [2.0] (*) scan pop " ++
+                "(0 [inf -inf] (+) scan) @attempt pop",
         ),
         // An adopting step allocates nothing once its claim succeeds, so the
         // nested and dict rows are what reach allocation failure while a
@@ -858,7 +858,7 @@ fn stdlibSessionAllocationProbe(
             &runtime,
             "oom-owned-reductions.ecl",
             "[[1.0 2.0] [3.0 4.0] [5.0 6.0]] (+) fold1 pop [[1 2] [3 4] [0.5 0.5]] (+) fold1 pop " ++
-                "[[1.0 2.0] [3.0 4.0]] [0.0 0.0] (+) fold pop " ++
+                "[0.0 0.0] [[1.0 2.0] [3.0 4.0]] (+) fold pop " ++
                 "[[[1.0] [2.0]] [[3.0] [4.0]] [[5.0] [6.0]]] (+) fold1 pop " ++
                 "[{a 1.0} {a 2.0} {a 3.0}] (+) fold1 pop " ++
                 "([[1.0 2.0] [inf inf] [-inf -inf]] (+) fold1) @attempt pop",
@@ -931,7 +931,7 @@ fn stdlibSessionAllocationProbe(
                 "[[1] []] (len) each pop " ++
                 "[\"a\" [1]] [1 0 1] at pop " ++
                 "[\"a\" 2] [1] at pop " ++
-                "[1 0] 1 (and) fold pop [0 1] (or) fold1 pop " ++
+                "1 [1 0] (and) fold pop [0 1] (or) fold1 pop " ++
                 "[1 2] (pair) fold1 pop " ++
                 "[\"λ😀\" \"λ😀\"] group pop " ++
                 "[[1 1] [\"a\" \"a\"]] group-columns dup dict.keys [] dict.at-or pop " ++

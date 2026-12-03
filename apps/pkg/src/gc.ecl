@@ -81,6 +81,6 @@
  (paths -- count : "Collect the download cache using only explicitly retained resolution inputs.")
  (dup empty? not
   `domain error.new "pkg gc requires retained ecl.lock paths" error.with-message assert
-  [] (retain) fold pkg.project.cache-path
+  [] swap (retain) fold pkg.project.cache-path
   dup empty? (pop pop 0) (swap collect) if) `run def
 ) `pkg.gc @defm

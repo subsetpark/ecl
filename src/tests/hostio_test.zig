@@ -259,7 +259,7 @@ test "hostio: stack prints the visible operand window without changing it" {
         "[0] {\n      type concat\n      left {type empty}\n      right {type epsilon}\n    }\n",
     );
     try expectStackWithOutput(
-        .{ .source = "[3] 10 (io.stack +) fold" },
+        .{ .source = "10 [3] (io.stack +) fold" },
         "13",
         "[0] 10\n[1] 3\n",
     );

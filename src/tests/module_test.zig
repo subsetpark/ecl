@@ -74,7 +74,7 @@ test "session: transferred quotation provenance is absent from another archive" 
     defer destination_session.deinit();
 
     try expectOk(&source_session, "(1)");
-    try expectOk(&destination_session, "[0] 0");
+    try expectOk(&destination_session, "0 [0]");
     try destination_session.pushBorrowed(source_session.stackItems()[0]);
     const outcome = try destination_session.runUnit("destination.ecl", "fold");
     const failure = switch (outcome) {

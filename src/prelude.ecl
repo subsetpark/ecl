@@ -1,12 +1,12 @@
 ### def all?
 (list (p: a -- bool) -- bool :
  "Return 1 when `p` returns 1 for every element of `list`; otherwise return 0.")
-(each 1 (and) fold) `all? def
+(each 1 swap (and) fold) `all? def
 
 ### def any?
 (list (p: a -- bool) -- bool :
  "Return 1 when `p` returns 1 for at least one element of `list`; otherwise return 0.")
-(each 0 (or) fold) `any? def
+(each 0 swap (or) fold) `any? def
 
 ### def assert
 (bool error -- : "Raise `error` unless `bool` is 1.")
@@ -14,7 +14,7 @@
 
 ### def at-path
 (ds path -- x : "Follow `path` through `ds` via `at`; an empty path returns `ds` unchanged.")
-(swap (at) fold) `at-path def
+((at) fold) `at-path def
 
 ### def both
 (x y q -- ... : "Apply `q` to `x` and `y`.")
@@ -171,7 +171,7 @@
 (value count (q: a -- a) -- list :
  "Construct a list containing `value` and the results of `count` successive applications of `q`.")
 (|value count quotation|
- value wrap count range value (pop) quotation cat scan cat) `iterations def
+ value wrap value count range (pop) quotation cat scan cat) `iterations def
 
 ### def parse-one
 (string -- x : "Parse source text describing exactly one form.")
@@ -182,7 +182,7 @@ def
 (list (q: acc a -- acc) -- list :
  "Fold `q` over `list`, using the first element of `list` as the accumulator and returning a list of
   each successive accumulator value.")
-(|xs quotation| xs first wrap xs rest xs first quotation scan cat) `scan1 def
+(|xs quotation| xs first wrap xs first xs rest quotation scan cat) `scan1 def
 
 ### def set
 (... value name -- :
@@ -202,7 +202,7 @@ def
 (|x rs|
  rs (dup type `int match? (0 >) (pop 0) if) all?
  {kind domain msg "to-digits radices must be positive integers"} assert
- rs reverse x [] pair
+ x [] pair rs reverse
  (|st r|
   st 0 at r mod 0 < st r
   (|n st r| st 0 at r div n - st 0 at r mod n r * + wrap st 1 at cat pair) apply)
@@ -288,8 +288,8 @@ def
   Digits pervade: a list of equal-length digit lists, one per position, gives one value per
   column.")
 (|ds base|
- ds base ds len base type `list match?
+ 0 ds base ds len base type `list match?
  (|b n| b len n = {kind shape msg "from-digits needs one radix per digit"} assert b)
  (|b n| b wrap n take)
  if
- zip 0 (|acc p| acc p 1 at * p 0 at +) fold) `from-digits def
+ zip (|acc p| acc p 1 at * p 0 at +) fold) `from-digits def

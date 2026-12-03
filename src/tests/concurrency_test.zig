@@ -272,7 +272,7 @@ test "concurrency: transitioning reductions share inputs and remain cancellable"
     // float list without copying it. The worker-count gates run this case at
     // both one and eight workers.
     try runOk(&runtime, "131073 range 0.0 * 1.0 + `reduction-input set " ++
-        "[0 1 2 3] (pop reduction-input 0 (+) fold reduction-input 0 (+) scan last pair) @each " ++
+        "[0 1 2 3] (pop reduction-input 0 swap (+) fold reduction-input 0 swap (+) scan last pair) @each " ++
         "[[131073.0 131073.0] [131073.0 131073.0] [131073.0 131073.0] [131073.0 131073.0]] match?");
     var actual = try display(&runtime);
     try std.testing.expectEqualStrings("1", actual.bytes());
@@ -280,7 +280,7 @@ test "concurrency: transitioning reductions share inputs and remain cancellable"
     // The child repeats its reductions, so it stays alive whatever the worker
     // speed is. A peer can finish, and then the child can be cancelled and
     // joined.
-    try runOk(&runtime, "pop ((1) (reduction-input 0 (+) fold pop reduction-input 0 (+) scan pop) while) @spawn " ++
+    try runOk(&runtime, "pop ((1) (reduction-input 0 swap (+) fold pop reduction-input 0 swap (+) scan pop) while) @spawn " ++
         "(7) @spawn task.await pop dup task.cancel task.await `err at `kind at");
     actual = try display(&runtime);
     defer actual.deinit();
