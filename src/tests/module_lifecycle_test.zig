@@ -132,10 +132,10 @@ test "definitions: module def and defp accept all four annotation forms" {
     try expectOk(&runtime, "`forms.bare see `forms.effected see " ++
         "`forms.documented see `forms.complete see");
     try std.testing.expectEqualStrings(
-        "(1 +)\n" ++
-            "(n -- n) (2 *)\n" ++
-            "(: \"Subtract three.\") (3 -)\n" ++
-            "(n -- n : \"Divide by four.\") (4 div)\n",
+        "(1 +) `bare def\n" ++
+            "(n -- n) (2 *) `effected def\n" ++
+            "(: \"Subtract three.\") (3 -) `documented def\n" ++
+            "(n -- n : \"Divide by four.\") (4 div) `complete def\n",
         output.written(),
     );
     try expectStack(&runtime, "`forms.documented doc", "\"Subtract three.\"");
@@ -173,7 +173,7 @@ test "definitions: set and setp publish exact captures without synthesized metad
         "1",
     );
     try expectOk(&runtime, "`answer see `spelled see");
-    try std.testing.expectEqualStrings("[42]\n[42]\n", output.written());
+    try std.testing.expectEqualStrings("[42] `answer def\n[42] `spelled def\n", output.written());
     try expectErrorContains(&runtime, "`answer doc", &.{ "kind domain", "documentation" });
     // `setp` behaves the same way in a module root, where the published
     // constant needs no effect declaration in order to register.
@@ -181,7 +181,7 @@ test "definitions: set and setp publish exact captures without synthesized metad
     try expectStack(&runtime, "m.x m.peek", "7 8");
     output.clearRetainingCapacity();
     try expectOk(&runtime, "`m.x see");
-    try std.testing.expectEqualStrings("[7]\n", output.written());
+    try std.testing.expectEqualStrings("[7] `x def\n", output.written());
 }
 
 test "modules: *module* reports the running module's name" {
