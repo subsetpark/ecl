@@ -42,7 +42,7 @@ pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
         .{ .name = "test", .primitive = bind(.test_declaration), .effect = "... body name --", .doc = "Create a test binding of `name` to `body` in the module's namespace. The binding is only visible when run in a test session. A test descriptor for the program will be returned when `tests` is run inside the test session." },
         .{ .name = "doc", .primitive = doc, .effect = "name -- string", .doc = "Return the canonical documentation string of `name`." },
         .{ .name = "effect", .primitive = declaredEffect, .effect = "name -- annotation", .doc = "Return the stack effect of `name`, or `()`." },
-        .{ .name = "see", .primitive = see, .effect = "name --", .doc = "Print `name`'s combined annotation, when present, followed by its body." },
+        .{ .name = "see", .primitive = see, .effect = "name --", .doc = "Print source that recreates `name`'s binding: its combined annotation, when present, its body, `helper` when the body is a helper body, and the `def` or `defp` that binds it. A name that an import created prints as that `import` or `importp`. A builtin or native word has no source body, so it prints its annotation followed by a placeholder." },
     };
     try core.installBuiltins(&definitions);
 }
@@ -620,6 +620,9 @@ const SeeDriver = struct {
 
     const Context = struct {
         resolved: heap.Owned(machine.Reflected),
+        /// The alias that the requested word found, when the word refers to
+        /// an import rather than to a definition of its own.
+        alias: ?env.Alias = null,
         /// The binding's documentation, normalized.
         document: heap.Owned(Value) = .none,
 
@@ -691,6 +694,17 @@ const SeeDriver = struct {
         plan: *@FieldType(State, "plan"),
     ) error{OutOfMemory}!void {
         const resolved = plan.context.resolved.borrow();
+        if (plan.context.alias) |alias| {
+            try self.add(.{ .bytes = "`" });
+            try self.add(.{ .name = intern.moduleId(alias.module) });
+            try self.add(.{ .bytes = " (" });
+            try self.add(.{ .name = intern.bindingId(alias.binding) });
+            try self.add(.{ .bytes = switch (alias.visibility) {
+                .public => ") import",
+                .private => ") importp",
+            } });
+            plan.step = 7;
+        }
         switch (plan.step) {
             // The annotation is written in pieces, so that the
             // documentation keeps its line breaks. The effect words are
@@ -780,9 +794,12 @@ const SeeDriver = struct {
                         .retry => |progress| return progress,
                         .resolved => |definition| definition,
                     }, self.requested.name);
+                    const alias = cursor.borrow().entryAlias();
                     cursor.deinit(fiber.releases, fiber.allocator);
-                    var context: Context = .{ .resolved = .init(resolved) };
-                    const document = resolved.definition.doc orelse {
+                    var context: Context = .{ .resolved = .init(resolved), .alias = alias };
+                    // An import is shown as the `import` that created it, so
+                    // the target's documentation is not needed.
+                    const document = (if (alias == null) resolved.definition.doc else null) orelse {
                         self.state.borrowMut().* = .{ .plan = .{
                             .context = context,
                             .step = 0,
@@ -835,10 +852,18 @@ const SeeDriver = struct {
                 error.InvalidUtf8, error.InvalidSource => unreachable,
             }) {
                 .pending => {},
-                .complete => |rendered| {
+                .complete => |formatted| {
                     const context = format_state.context;
                     format_state.cursor.deinit(fiber.releases, fiber.allocator);
                     format_state.source.deinit(fiber.releases, fiber.allocator);
+                    var owned_formatted: heap.Owned([]u8) = .init(formatted);
+                    // On failure the state still holds the context, and the
+                    // driver's cleanup releases it.
+                    const rendered = appendBindingForm(fiber.allocator, formatted, context, self.requested.name) catch |err| {
+                        owned_formatted.deinit(fiber.releases, fiber.allocator);
+                        return err;
+                    };
+                    if (rendered.ptr != formatted.ptr) owned_formatted.deinit(fiber.releases, fiber.allocator);
                     self.state.borrowMut().* = .{ .write = .{
                         .context = context,
                         .rendered = .init(rendered),
@@ -853,6 +878,46 @@ const SeeDriver = struct {
         return .stepped;
     }
 };
+
+/// Returns the output of `see` for a definition with a source body: the
+/// formatted annotation and body, followed on the same line by the binding
+/// form that recreates the definition, such as `` `name def ``. The binding
+/// form is added after formatting because the formatter would put a
+/// navigation header above a top-level definition. A builtin or native word
+/// has no source body, and an import is already shown as its `import`, so
+/// for those words the function returns `formatted` itself. Otherwise the
+/// caller owns the new buffer and still owns `formatted`. `requested` is the
+/// word that `see` was given.
+fn appendBindingForm(
+    allocator: std.mem.Allocator,
+    formatted: []u8,
+    context: SeeDriver.Context,
+    requested: u32,
+) error{OutOfMemory}![]u8 {
+    const definition = context.resolved.borrow().definition;
+    if (context.alias != null or definition.code() != .source) return formatted;
+    // A module definition records its own name. A core or session
+    // definition is found under the requested word, whose spelling may carry
+    // the `core.` qualifier.
+    const name: u32 = switch (definition.root) {
+        .module => |module| intern.bindingId(module.name),
+        .core, .session => switch (intern.spelling(requested)) {
+            .core => |binding| intern.bindingId(binding),
+            .qualified => |parts| intern.bindingId(parts.binding),
+            .plain, .malformed => requested,
+        },
+    };
+    const body = std.mem.trimEnd(u8, formatted, "\n");
+    return std.mem.concat(allocator, u8, &.{
+        body,
+        if (definition.attribution == .caller) " helper `" else " `",
+        intern.get(name),
+        switch (definition.visibility) {
+            .public => " def\n",
+            .private => " defp\n",
+        },
+    });
+}
 
 fn writeFailure(fiber: *Fiber) MachineError {
     return fiber.fail(.io, "standard output write failed");

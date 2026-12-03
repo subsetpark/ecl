@@ -812,7 +812,7 @@ test "promoted Zig CLI behavior matches the reference snapshot" {
         \\source: 3 `x set `x see
         \\exit: 0
         \\stdout:
-        \\[3]
+        \\[3] `x def
         \\stderr:
         \\<empty>
         \\=== see set ===
@@ -821,7 +821,7 @@ test "promoted Zig CLI behavior matches the reference snapshot" {
         \\stdout:
         \\(... value name -- :
         \\ "Bind `name` to `value` in the current namespace. Accepts an optional annotation below `value` as metadata on the binding.")
-        \\(swap wrap swap def)
+        \\(swap wrap swap def) `set def
         \\stderr:
         \\<empty>
         \\=== setp ===
@@ -1126,7 +1126,7 @@ test "promoted Zig CLI behavior matches the reference snapshot" {
         \\source: (a -- ...) (dup) `f def `f see
         \\exit: 0
         \\stdout:
-        \\(a -- ...) (dup)
+        \\(a -- ...) (dup) `f def
         \\stderr:
         \\<empty>
         \\=== two rows in one portion ===

@@ -3419,7 +3419,12 @@ pub const Fiber = struct {
     }
 
     noinline fn resolveDenoted(self: *Fiber, word: value.Symbol) error{OutOfMemory}!?*env.Definition {
-        var lookup = try ExplicitLookup.init(self, word);
+        // A word that is not linked to its cell may still have a cell whose
+        // definition is cached. Reading it here keeps this path as fast as
+        // dispatch; only an empty cell costs a directory walk.
+        const cell = try self.cellOf(word);
+        if (self.cells.of(@backingInt(cell)).definition.load(.seq_cst)) |definition| return definition;
+        var lookup: ExplicitLookup = .{ .cell = cell };
         defer lookup.deinit();
         return switch (poll_api.drive(binder.Outcome, &lookup, .{self})) {
             .resolved => |definition| definition,
@@ -4481,6 +4486,12 @@ const LookupDispatchDriver = struct {
 /// then asked to store in the cell. Dispatch of a word with an empty cell,
 /// `execute`, and reflection look words up this way. The result is borrowed
 /// for the turn that produced it.
+/// The lookup that the reflection words `doc`, `effect`, and `see` use. It
+/// always resolves the word through the directories rather than reading the
+/// definition cached in the word's cell, so that every reflection word reads
+/// the same source: the directory entry that the word reaches, and the
+/// definition behind it. A completed lookup stores the definition in the
+/// cell, as dispatch does, so that a later call of the word finds it there.
 pub const ExplicitLookup = struct {
     cell: env.CellId,
     resolution: ?struct {
@@ -4490,6 +4501,12 @@ pub const ExplicitLookup = struct {
 
     pub fn init(fiber: *Fiber, word: value.Symbol) error{OutOfMemory}!ExplicitLookup {
         return .{ .cell = try fiber.cellOf(word) };
+    }
+
+    /// Returns the alias that the word's own spelling found, or null when the
+    /// word reached a definition directly. The lookup must have completed.
+    pub fn entryAlias(self: *const ExplicitLookup) ?env.Alias {
+        return self.resolution.?.resolver.entry_alias;
     }
 
     pub fn deinit(self: *ExplicitLookup) void {
@@ -4502,8 +4519,6 @@ pub const ExplicitLookup = struct {
 
     pub fn advance(self: *ExplicitLookup, fiber: *Fiber) binder.Resolver.Progress {
         const resolution = if (self.resolution) |*resolving| resolving else {
-            if (fiber.cells.of(@backingInt(self.cell)).definition.load(.seq_cst)) |definition|
-                return .{ .complete = .{ .resolved = definition } };
             const context = fiber.resolutionContext();
             self.resolution = .{ .context = context, .resolver = .init(&context, self.cell) };
             return .pending;

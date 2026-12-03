@@ -40,6 +40,49 @@ pub const VisibleNameRoot = union(enum) {
 };
 
 pub const VisibleNameProgress = poll.StreamProgress(u32);
+
+/// A cursor over a root's own entries: the session's persistent directory, or
+/// an image's.
+const OwnNames = union(enum) {
+    session: modules.SessionNameCursor,
+    image: env.NameMap.RawEntryCursor,
+
+    const Entry = struct { key: intern.BindingName, value: env.Entry };
+
+    /// Returns the cursor over the own entries of `root`, or null when the
+    /// root has no entries of its own.
+    fn init(root: *VisibleNameRoot) ?OwnNames {
+        return switch (root.*) {
+            .session => |*view| if (view.sessionEntries()) |cursor| .{ .session = cursor } else null,
+            .image => |image| .{ .image = image.entries },
+            .core => null,
+        };
+    }
+
+    fn advance(self: *OwnNames) poll.StreamProgress(Entry) {
+        return switch (self.*) {
+            .session => |*cursor| switch (cursor.advance()) {
+                .pending => .pending,
+                .complete => .complete,
+                .item => |entry| .{ .item = .{ .key = entry.key, .value = entry.value } },
+            },
+            .image => |*cursor| switch (cursor.advance()) {
+                .pending => .pending,
+                .complete => .complete,
+                .item => |entry| .{ .item = .{ .key = entry.key, .value = entry.value } },
+            },
+        };
+    }
+};
+
+/// Releases the registry view that `root` holds.
+fn deinitRoot(root: *VisibleNameRoot) void {
+    switch (root.*) {
+        .session => |*view| view.deinit(),
+        .image => |*image| image.view.deinit(),
+        .core => {},
+    }
+}
 /// The traversal of public names that reflection and Session completion
 /// share. It returns a root's own public names, and then core's.
 pub const VisibleNameCursor = struct {
@@ -49,46 +92,14 @@ pub const VisibleNameCursor = struct {
     core: ?env.CoreMap.RawEntryCursor = null,
     complete: bool = false,
 
-    /// A root's own names: the session's persistent directory, or an image's.
-    const OwnNames = union(enum) {
-        session: modules.SessionNameCursor,
-        image: env.NameMap.RawEntryCursor,
-
-        fn advance(self: *OwnNames) poll.StreamProgress(Entry) {
-            return switch (self.*) {
-                .session => |*cursor| switch (cursor.advance()) {
-                    .pending => .pending,
-                    .complete => .complete,
-                    .item => |entry| .{ .item = .{ .key = entry.key, .value = entry.value } },
-                },
-                .image => |*cursor| switch (cursor.advance()) {
-                    .pending => .pending,
-                    .complete => .complete,
-                    .item => |entry| .{ .item = .{ .key = entry.key, .value = entry.value } },
-                },
-            };
-        }
-    };
-    const Entry = struct { key: intern.BindingName, value: env.Entry };
-
     pub fn init(root: VisibleNameRoot, environment: *env.Env) VisibleNameCursor {
-        return .{
-            .environment = environment,
-            .root = root,
-            .own = switch (root) {
-                .session => |*view| if (view.sessionEntries()) |cursor| .{ .session = cursor } else null,
-                .image => |image| .{ .image = image.entries },
-                .core => null,
-            },
-        };
+        var cursor: VisibleNameCursor = .{ .environment = environment, .root = root, .own = null };
+        cursor.own = OwnNames.init(&cursor.root);
+        return cursor;
     }
 
     pub fn deinit(self: *VisibleNameCursor) void {
-        switch (self.root) {
-            .session => |*view| view.deinit(),
-            .image => |*image| image.view.deinit(),
-            .core => {},
-        }
+        deinitRoot(&self.root);
         self.* = undefined;
     }
 
@@ -125,6 +136,49 @@ pub const VisibleNameCursor = struct {
                 break :result .complete;
             },
         };
+    }
+};
+
+/// The traversal of every name that a root defines itself, public and
+/// private, without core's names. `words` returns these names. For the core
+/// root, the root's own names are core's names.
+pub const OwnNameCursor = struct {
+    root: VisibleNameRoot,
+    own: ?OwnNames,
+    core: ?env.CoreMap.RawEntryCursor,
+
+    pub fn init(root: VisibleNameRoot, environment: *env.Env) OwnNameCursor {
+        var cursor: OwnNameCursor = .{
+            .root = root,
+            .own = null,
+            .core = if (root == .core) environment.coreEntries() else null,
+        };
+        cursor.own = OwnNames.init(&cursor.root);
+        return cursor;
+    }
+
+    pub fn deinit(self: *OwnNameCursor) void {
+        deinitRoot(&self.root);
+        self.* = undefined;
+    }
+
+    pub fn advance(self: *OwnNameCursor) VisibleNameProgress {
+        const progress: VisibleNameProgress = if (self.own) |*own| switch (own.advance()) {
+            .pending => .pending,
+            .complete => .complete,
+            .item => |entry| .{ .item = intern.bindingId(entry.key) },
+        } else if (self.core) |*core| switch (core.advance()) {
+            .pending => .pending,
+            .complete => .complete,
+            .item => |entry| .{ .item = intern.bindingId(entry.key) },
+        } else .complete;
+        // A finished cursor is not advanced again, so the stream stays
+        // complete on every later call.
+        if (progress == .complete) {
+            self.own = null;
+            self.core = null;
+        }
+        return progress;
     }
 };
 

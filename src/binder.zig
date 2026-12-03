@@ -74,6 +74,12 @@ pub const Resolver = struct {
     saved_hop: ?Target = null,
     hops: u64 = 0,
     hop_power: u64 = 1,
+    /// The alias that the word's own spelling found, when the first entry
+    /// that the resolver reached was an alias rather than a definition.
+    /// Aliases that the resolver follows after the first are not recorded.
+    entry_alias: ?env.Alias = null,
+    /// Whether the resolver has followed an alias yet.
+    followed_alias: bool = false,
 
     const Target = struct { module: intern.ModuleName, binding: intern.BindingName };
 
@@ -181,6 +187,8 @@ pub const Resolver = struct {
     fn followAlias(self: *Resolver, context: *const Context, alias: env.Alias, require_public: bool) Progress {
         if (require_public and alias.visibility != .public)
             return self.miss(.{ .unresolved = .qualified });
+        if (!self.followed_alias) self.entry_alias = alias;
+        self.followed_alias = true;
         // `core` is a root, not a registered module, so an alias into it
         // resolves the same way that the spelling `core.x` does.
         if (intern.isReservedRegistryBytes(intern.get(intern.moduleId(alias.module)))) {

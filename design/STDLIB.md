@@ -740,7 +740,7 @@ they keep the order of their first occurrence:
 ```
 
 ### see
-`( name -- )` — Print `name`'s combined annotation, when present, followed by its body.
+`( name -- )` — Print source that recreates `name`'s binding: its combined annotation, when present, its body, `helper` when the body is a helper body, and the `def` or `defp` that binds it. A name that an import created prints as that `import` or `importp`. A builtin or native word has no source body, so it prints its annotation followed by a placeholder.
 
 ### shape
 `( vec -- shape )` — Given a rectangular n-dimensional vector `vec`, return a list of `n` elements, where each element is the length of `vec` along the associated dimension.
@@ -902,7 +902,7 @@ Copy the operand stack into a bottom-to-top list while leaving every original va
 ```
 
 ### words
-`( -- )` — Print all visible words in sorted order.
+`( -- names )` — Return the words defined in the current namespace, public and private, as a list of symbols in codepoint order. In the session, the list contains the session's definitions and imports. In a module's code, the list contains that module's definitions and imports. The list does not contain core's words, which `` `core exports `` returns.
 
 ### wrap
 `( value -- list )` — Wrap `value` in a list.
