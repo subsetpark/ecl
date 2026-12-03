@@ -73,6 +73,18 @@ test "combinators: isolated iteration broadcast reduction and infra" {
     });
 }
 
+test "for: the quotation runs in place on the whole stack" {
+    try support.expectStacks(&.{
+        .{ .name = "two running totals", .source = "0 0 [3 5 7] (|sum count x| sum x + count 1 +) for", .expected = "15 3" },
+        .{ .name = "running minimum and maximum", .source = "inf -inf [4 1 9] (|lo hi x| lo x min hi x max) for", .expected = "1 9" },
+        .{ .name = "dict values update the state", .source = "0 {a 1 b 2} (+) for", .expected = "3" },
+        .{ .name = "an empty collection leaves the state", .source = "7 [] (pop pop) for", .expected = "7" },
+        .{ .name = "dict values follow insertion order", .source = "0 {first 10 second 20} (swap 10 * +) for", .expected = "120" },
+        .{ .name = "a quotation may leave values", .source = "[1 2 3] () for", .expected = "1 2 3" },
+        .{ .name = "a quotation may consume beneath its element", .source = "5 6 [1] (pop pop) for", .expected = "5" },
+    });
+}
+
 test "combinators: update applies isolated quotations through pervasive selectors" {
     try support.expectStacks(&.{
         .{
@@ -172,19 +184,7 @@ test "combinators: contracts and conformability are structural errors" {
         },
         .{ .name = "each no result", .source = "[10] (pop) each", .kind = "contract", .word = "each" },
         .{ .name = "dict each no result", .source = "{a 10} (pop) each", .kind = "contract", .word = "each" },
-        .{ .name = "for result", .source = "[10] (dup) for", .kind = "contract", .word = "for" },
-        .{ .name = "dict for result", .source = "{a 10} (dup) for", .kind = "contract", .word = "for" },
-        .{
-            .name = "dict for follows insertion order",
-            .source = "{first 10 second 20} (dup 20 = (pop 1) (pop) if) for",
-            .kind = "contract",
-            .word = "for",
-            .data = &.{
-                .{ .name = "index", .expected = .{ .int = 1 } },
-                .{ .name = "seeded", .expected = .{ .int = 1 } },
-                .{ .name = "observed", .expected = .{ .int = 1 } },
-            },
-        },
+        .{ .name = "for body underflows the whole stack", .source = "[1] (pop pop) for", .kind = "underflow", .word = "pop" },
         .{ .name = "fold extra result", .source = "0 [10] (dup) fold", .kind = "contract", .word = "fold" },
         .{ .name = "scan extra result", .source = "0 [10] (dup) scan", .kind = "contract", .word = "scan" },
         .{

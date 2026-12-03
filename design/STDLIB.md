@@ -448,7 +448,7 @@ wrap (net.local-address `port at 0 >) @give task.await
 `( list (acc a -- acc) -- value )` — Reduce a nonempty list left to right from its first element.
 
 ### for
-`( collection (a --) -- )` — Evaluate `q` against every element in `collection`. `q` must leave no results.
+`( ... collection (q: ... a -- ...) -- ... )` — Push each element of `collection` in order, and evaluate `q` on the stack after each push. A dict supplies its values. `q` runs on the whole stack, so the values beneath `collection` can hold running state. `for` does not check what `q` consumes or leaves.
 
 ### getenv
 `( name -- value )` — Return the value of the variable `name` in the process environment.

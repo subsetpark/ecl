@@ -85,7 +85,7 @@ pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
         .{ .name = "cond", .primitive = cond, .effect = "clauses -- ...", .doc = "Conditionally evaluate the first action in `clauses` whose predicate is true.\n\n`clauses` consists of an odd number of quotations; every odd quotation (except the last) is a predicate, and is directly followed by its associated action. If no predicate evaluates to true, then evaluate the last quotation (`else`). Each quotation runs against the same view of the stack." },
         .{ .name = "each", .primitive = each, .effect = "collection (q: a -- b) -- collection", .doc = "Evaluate `q` against every element in `collection`, collecting the results of each application in order in a collection of the same type. When `collection` is a dict, then `a` is a value in `collection`, and it's mapped back to the same key in the result." },
         .{ .name = "zip-with", .primitive = zipWith, .effect = "left right (q: a b -- c) -- list", .doc = "Conform `left` and `right`, and apply `q` to an element from each side, collecting the results in a list." },
-        .{ .name = "for", .primitive = forWord, .effect = "collection (a --) --", .doc = "Evaluate `q` against every element in `collection`. `q` must leave no results." },
+        .{ .name = "for", .primitive = forWord, .effect = "... collection (q: ... a -- ...) -- ...", .doc = "Push each element of `collection` in order, and evaluate `q` on the stack after each push. A dict supplies its values. `q` runs on the whole stack, so the values beneath `collection` can hold running state. `for` does not check what `q` consumes or leaves." },
         .{ .name = "fold", .primitive = fold, .effect = "accumulator list (acc a -- acc) -- accumulator", .doc = "Reduce left-to-right from the supplied accumulator." },
         .{ .name = "fold1", .primitive = fold1, .effect = "list (acc a -- acc) -- value", .doc = "Reduce a nonempty list left to right from its first element." },
         .{ .name = "lex-cmp-with", .primitive = lexCmpWith, .effect = "left right (left-element right-element -- order) -- order", .doc = "Compare two lists lexicographically with a comparator that returns −1, 0, or 1. The comparator runs only through the first differing pair; when the shared prefix is equal, the lists are ordered by length." },
@@ -1360,7 +1360,13 @@ const IterationState = struct {
         return application_value;
     }
     fn step(self: *IterationState, seeded: u32) ApplicationStep {
-        return .{ .apply = .{ .quotation = self.quotation.borrow(), .seeded = seeded, .launch = .isolated } };
+        return .{ .apply = .{ .quotation = self.quotation.borrow(), .seeded = seeded, .launch = self.launch() } };
+    }
+    /// `for` runs its quotation in place, with every value beneath its
+    /// element reachable. Every other iteration runs its quotation isolated on
+    /// its seeded inputs.
+    fn launch(self: *const IterationState) machine.Launch {
+        return if (self.kind == .for_word) .in_place else .isolated;
     }
 
     pub fn resumeApplication(
@@ -1372,6 +1378,7 @@ const IterationState = struct {
         fiber.active_word = self.word;
         fiber.chargeContinuationStep();
         const base: usize = window.base();
+        if (self.kind == .for_word) return self.resumeFor(fiber);
         const observed = window.observed(fiber.stack.items.len) orelse
             return fiber.applicationContractError(
                 site,
@@ -1381,8 +1388,7 @@ const IterationState = struct {
                     .seeded = 0,
                     .expected = switch (self.kind) {
                         .each, .zip_with, .fold, .scan, .lex_cmp => 1,
-                        .for_word => 0,
-                        .infra => unreachable,
+                        .for_word, .infra => unreachable,
                     },
                     .observed = 0,
                 },
@@ -1390,7 +1396,7 @@ const IterationState = struct {
             );
         return switch (self.kind) {
             .each, .zip_with => self.resumeCollect(fiber, site, observed),
-            .for_word => self.resumeFor(fiber, site, observed),
+            .for_word => unreachable,
             .fold, .scan => self.resumeFold(fiber, site, observed),
             .lex_cmp => self.resumeLexCompare(fiber, site, observed),
             .infra => resumeInfra(fiber, base),
@@ -1424,21 +1430,9 @@ const IterationState = struct {
         return self.step(@intCast(seeded));
     }
 
-    fn resumeFor(
-        self: *IterationState,
-        fiber: *Fiber,
-        site: *machine.ApplicationContractSite,
-        observed: usize,
-    ) MachineError!?ApplicationStep {
-        if (observed != 0) {
-            return fiber.applicationContractError(
-                site,
-                self.quotation.borrow(),
-                self.expected.?.borrow(),
-                .{ .seeded = 1, .expected = 0, .observed = observed },
-                self.index,
-            );
-        }
+    /// Pushes the next element for a `for` quotation. The quotation runs in
+    /// place with no stack contract, so whatever it left stays on the stack.
+    fn resumeFor(self: *IterationState, fiber: *Fiber) MachineError!?ApplicationStep {
         self.index += 1;
         if (self.index == self.count) return null;
         try self.pushInputs(fiber);
@@ -2577,21 +2571,20 @@ fn startUnaryIteration(fiber: *Fiber, kind: IterationKind) MachineError!void {
         if (kind == .each) try pushGenericEmpty(fiber);
         return;
     }
-    var expected = heap.OwnedValue.init(
+    // A `for` quotation has no stack contract, so only `each` reports an
+    // expected effect.
+    var expected: ?heap.OwnedValue = if (kind == .each) heap.OwnedValue.init(
         fiber.releases,
-        try effectValue(
-            fiber.allocator,
-            if (kind == .each) &.{ "a", "--", "b" } else &.{ "a", "--" },
-        ),
-    );
-    defer expected.deinit();
+        try effectValue(fiber.allocator, &.{ "a", "--", "b" }),
+    ) else null;
+    defer if (expected) |*owned| owned.deinit();
     var state_owner: ?*IterationState = try createIteration(
         fiber,
         kind,
         &input,
         null,
         &quotation,
-        &expected,
+        if (expected) |*owned| owned else null,
         count,
     );
     errdefer if (state_owner) |state| heap.destroyDriver(fiber.releases, fiber.allocator, state);
@@ -2599,7 +2592,7 @@ fn startUnaryIteration(fiber: *Fiber, kind: IterationKind) MachineError!void {
     if (kind == .each) state.results = .init(try .init(fiber.releases, count));
     try state.pushInputs(fiber);
     state_owner = null;
-    try fiber.beginApplication(state.application(1), .isolated);
+    try fiber.beginApplication(state.application(1), state.launch());
 }
 
 fn zipWith(fiber: *Fiber) MachineError!void {
