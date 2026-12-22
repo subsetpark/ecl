@@ -85,7 +85,7 @@
 ### def unless
 (... test else -- ... :
  "Evaluate `test` and then restore any consumed elements. Evaluate `else` when `test` pushes 0.")
-(|test else| test () else if) `unless def
+(() swap if) `unless def
 
 ### def when
 (... test then -- ... :

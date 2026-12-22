@@ -18,6 +18,7 @@ const env = @import("env.zig");
 const machine = @import("machine.zig");
 const intern = @import("intern.zig");
 const combinators = @import("combinators.zig");
+const prims = @import("prims.zig");
 const stack_summary = @import("stack_summary.zig");
 
 const Header = value.ListHandle;
@@ -66,8 +67,8 @@ pub const Guard = struct {
     /// The number of values that the expansion takes from the stack, which
     /// must be above the floor.
     needed: u16,
-    /// Whether those values must be above every enclosing soft floor's guard
-    /// too, so that using them admits nothing. This is set for an `if`, whose
+    /// Whether the current floor must be a hard floor. This is set for an
+    /// `if`, because a soft floor records what an evaluation consumes, and a
     /// test does not consume what it reads.
     held: bool = false,
     /// Whether the phrase is an application or a call in tail position, to
@@ -585,6 +586,7 @@ const Rewrite = struct {
             pending.items[pending.count] = item;
             pending.count += 1;
         }
+        const entered = self.count;
         var locals: Locals = .{};
         // The literals just appended. A binding that follows immediately
         // takes them, because nothing has run since they were pushed.
@@ -611,6 +613,13 @@ const Rewrite = struct {
                 continue;
             }
             const called = form == .symbol and !env.isQuoted(form.symbol.link) and env.localOperand(form.symbol.link) == null;
+            // The guard of an inlined word has just checked the publication, so
+            // until another form is appended, `swap` still has core's meaning.
+            // Exchanging the pending literals has the same result as running it.
+            if (called and prefix.len != 0 and self.count == entered and pending.count >= 2 and try self.isSwap(form.symbol)) {
+                std.mem.swap(Item, &pending.items[pending.count - 1], &pending.items[pending.count - 2]);
+                continue;
+            }
             if (called and pending.count != 0) {
                 if (try self.phrase(&pending, form.symbol, origin, site, depth, within, index + 1 == length)) |neutral| {
                     if (!neutral) locals.forget();
@@ -629,6 +638,13 @@ const Rewrite = struct {
             if (!self.emit(form, origin)) return false;
         }
         return self.flush(&pending, &top, &top_count);
+    }
+
+    fn isSwap(self: *Rewrite, word: value.Symbol) error{OutOfMemory}!bool {
+        return switch (try self.fiber.summaryTarget(word)) {
+            .builtin => |builtin| prims.shuffle(builtin.primitive) == .swap,
+            .none, .source => false,
+        };
     }
 
     /// Appends the pending forms as ordinary values, and records which

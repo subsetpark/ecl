@@ -989,7 +989,10 @@ stay on the stack, such as a stored boolean or a comparison of locals:
 `(|n limit| n limit > ("over") ("under") branch)`. A test quotation could not
 refer to `n` or `limit`, because a local is not visible in a nested quotation.
 
-Tail calls are guaranteed: through word calls, `if`, `branch`, and every combinator's
+When a test does not leave a 0/1 boolean, `if`, `cond`, `while`, and `linrec`
+all raise `` `type `` at the form that called the word.
+
+Tail calls are guaranteed: through word calls, `if`, `cond`, `branch`, and every combinator's
 documented tail position, iteration and tail recursion run in constant space
 and never exhaust a host call stack.
 

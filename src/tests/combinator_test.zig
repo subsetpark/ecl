@@ -1403,6 +1403,40 @@ test "if: a test reads the stack and the chosen branch runs on it unchanged" {
     });
 }
 
+test "tests: if, cond, while and linrec report a failing test in the same way" {
+    // Each word calls the same test at the same column, so the reports differ
+    // only in the word.
+    const Case = struct { @"test": []const u8, kind: []const u8 };
+    const words = [_]struct { word: []const u8, before: []const u8, after: []const u8 }{
+        .{ .word = "if", .before = "(", .after = ") (1) (2)     " },
+        .{ .word = "cond", .before = "[(", .after = ") (1) (2)]   " },
+        .{ .word = "while", .before = "(", .after = ") (1)         " },
+        .{ .word = "linrec", .before = "(", .after = ") (1) (2) () " },
+    };
+    const cases = [_]Case{
+        .{ .@"test" = "dup", .kind = "type" },
+        .{ .@"test" = "2", .kind = "type" },
+        .{ .@"test" = "", .kind = "type" },
+        .{ .@"test" = "pop pop", .kind = "underflow" },
+        .{ .@"test" = "pop", .kind = "underflow" },
+    };
+    for (words) |word| for (cases) |case| {
+        const phrase = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}{s}", .{ word.before, case.@"test", word.after });
+        defer std.testing.allocator.free(phrase);
+        const source = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "((5 {s}{s}) `w def w) @attempt `err at dup `kind at swap `data at `col at",
+            .{ phrase, word.word },
+        );
+        defer std.testing.allocator.free(source);
+        // `pop pop` fails inside the test, at its second word.
+        const column = if (std.mem.eql(u8, case.@"test", "pop pop")) 5 + word.before.len + 4 else 5 + phrase.len;
+        const expected = try std.fmt.allocPrint(std.testing.allocator, "{s} {d}", .{ case.kind, column });
+        defer std.testing.allocator.free(expected);
+        try support.expectStacks(&.{.{ .name = source, .source = source, .expected = expected }});
+    };
+}
+
 test "if: a definition made during the test" {
     // A new definition with the same effect does not disturb the test.
     try support.expectStacks(&.{

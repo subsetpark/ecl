@@ -1108,6 +1108,8 @@ test "frames: tail position reuses control" {
     // an `if` runs its test, two frames exist: the test's application and the
     // evaluation that calls the chosen branch.
     try std.testing.expect(try maxFrames("((0 >) (1 - countdown) (pop) if) `countdown def 20000 countdown") <= 2);
+    try std.testing.expect(try maxFrames("([(0 >) (1 - countdown) (pop)] cond) `countdown def 20000 countdown") <= 2);
+    try std.testing.expect(try maxFrames("((0 =) (1 - countdown) unless) `countdown def 20000 countdown") <= 2);
     const module = "(( n -- ) ((0 >) (1 - countdown) (pop) if) `countdown def) `m @defm ";
     try std.testing.expectEqual(try maxFrames(module ++ "20 m.countdown"), try maxFrames(module ++ "20000 m.countdown"));
     // `linrec`'s pending applications are a count, and an iteration's

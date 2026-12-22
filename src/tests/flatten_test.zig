@@ -175,7 +175,7 @@ test "flatten: an `if` over literals computes and fails as the word does" {
         .{ .source = "(5 (0 >) (len) when) `w def w", .expected = "{kind type msg \"len expected a list\" word len trace (`len `when) data {source \"<command>\" line 1 col 11 sites ({source \"<command>\" line 1 col 11} {source \"<command>\" line 1 col 16})}}" },
         .{ .source = "(5 (0 <) (len) unless 1) `w def w", .expected = "{kind type msg \"len expected a list\" word len trace (`len `unless `w) data {source \"<command>\" line 1 col 11 sites ({source \"<command>\" line 1 col 11} {source \"<command>\" line 1 col 16} {source \"<command>\" line 1 col 33})}}" },
         .{ .source = "((0 >) (1) (2) if) apply", .expected = "{kind underflow msg \"> needs 2 stack values, but found 1\" word > trace (`>) data {needed 2 available 1 source \"<command>\" line 1 col 5 sites ({source \"<command>\" line 1 col 5})}}" },
-        .{ .source = "(5 0 > (1) (2) if) apply", .expected = "{kind type msg \"if expected a test quotation and two quotation branches\" word if trace (`if) data {source \"<command>\" line 1 col 16 sites ({source \"<command>\" line 1 col 16})}}" },
+        .{ .source = "(5 0 > (1) (2) if) apply", .expected = "{kind type msg \"if expected three quotations\" word if trace (`if) data {source \"<command>\" line 1 col 16 sites ({source \"<command>\" line 1 col 16})}}" },
         .{ .source = "(5 (len) (1) (2) if) helper `h def (h) `w def w", .expected = "{kind type msg \"len expected a list\" word len trace (`len `h) data {source \"<command>\" line 1 col 37 sites ({source \"<command>\" line 1 col 5} {source \"<command>\" line 1 col 37})}}" },
     });
 }

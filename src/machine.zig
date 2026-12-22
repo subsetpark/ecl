@@ -3579,8 +3579,8 @@ pub const Fiber = struct {
     ///
     /// 1. The list was flattened in the current publication.
     /// 2. The values that the expansion takes from the stack are above the
-    ///    floor. For an `if`, they must also be values that no enclosing soft
-    ///    floor would have to admit, because a test does not consume them.
+    ///    floor. For an `if`, that floor must also be a hard floor, because a
+    ///    soft floor would record the values that the test reads as consumed.
     /// 3. The phrase is not a tail application that must receive the
     ///    evaluation's tail authority.
     ///
@@ -3593,7 +3593,7 @@ pub const Fiber = struct {
         if (row >= record.guards.len) return self.fail(.domain, "a flattened phrase's guard has no entry");
         const guard = record.guards[row];
         const owed = guard.tail and (current.effect_tail != .none or current.application_tail != .none);
-        const present = if (guard.held) self.available() >= guard.needed else floor_api.reachable(self, guard.needed);
+        const present = if (guard.held) self.floor.soft == null and self.available() >= guard.needed else floor_api.reachable(self, guard.needed);
         if (!owed and record.publication == self.currentPublication() and present) return;
         const after = switch (current.position) {
             .source => |index| index,
@@ -3657,29 +3657,28 @@ pub const Fiber = struct {
     }
 
     /// Begins the test of a flattened `if`. The test runs on copies of its
-    /// `consumed` inputs, and a local holds the stack depth beneath the copies
-    /// until `chooseFlattened` reads it.
+    /// `consumed` inputs, above a hard floor, and a local holds the base of the
+    /// floor beneath until `chooseFlattened` restores it.
     fn beginFlattenedTest(self: *Fiber, consumed: usize) MachineError!void {
-        const depth = self.stack.items.len;
         try self.locals.ensureUnusedCapacity(self.allocator, 1);
-        try floor_api.copyInputs(self, depth, consumed);
-        self.locals.appendAssumeCapacity(.{ .int = @intCast(depth) });
+        const beneath = try floor_api.beginTest(self, consumed);
+        self.locals.appendAssumeCapacity(.{ .int = @intCast(beneath) });
     }
 
     /// Ends the test of a flattened `if` and calls the branch that the test
     /// chose. `row` is the phrase's guard, whose operands are the test and the
-    /// two branches. The stack depth differs from the test's summary only if
-    /// a word that the test calls was redefined with another effect, and the
-    /// phrase then fails as an `if` running by its test's summary fails.
+    /// two branches. The test leaves a number of values other than one only if
+    /// a word that it calls was redefined with another effect after the guard
+    /// ran.
     fn chooseFlattened(self: *Fiber, row: u32) MachineError!void {
         const record = self.flattened.record(self.current.?.code) orelse
             return self.fail(.domain, "a flattened phrase's choice outside a flattened list");
         if (row >= record.guards.len) return self.fail(.domain, "a flattened phrase's choice has no entry");
         const guard = record.guards[row];
         self.active_word = .plain(guard.word.name);
-        const depth: usize = @intCast(self.locals.items[self.locals.items.len - 1].int);
+        const beneath: usize = @intCast(self.locals.items[self.locals.items.len - 1].int);
         self.unbindLocals(1);
-        if (self.stack.items.len != depth + 1) return stack_summary.failDefinitionsChanged(self);
+        if (floor_api.endTest(self, beneath) != 1) return stack_summary.failDefinitionsChanged(self);
         var result = try self.popValue();
         defer result.deinit();
         const selected = switch (result.borrow()) {
