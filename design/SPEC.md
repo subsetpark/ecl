@@ -989,8 +989,9 @@ stay on the stack, such as a stored boolean or a comparison of locals:
 `(|n limit| n limit > ("over") ("under") branch)`. A test quotation could not
 refer to `n` or `limit`, because a local is not visible in a nested quotation.
 
-When a test does not leave a 0/1 boolean, `if`, `cond`, `while`, and `linrec`
-all raise `` `type `` at the form that called the word.
+`if`, `cond`, `while`, and `linrec` report a bad test result in the same way, at
+the form that called the word. They raise `` `type `` when the top value is not a
+0/1 boolean, and `` `underflow `` when the stack holds no value to read.
 
 Tail calls are guaranteed: through word calls, `if`, `cond`, `branch`, and every combinator's
 documented tail position, iteration and tail recursion run in constant space
