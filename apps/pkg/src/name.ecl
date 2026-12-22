@@ -27,7 +27,7 @@
 
  ### defp segment?
  (text -- bool : "Return 1 for a valid package-name segment.")
- (dup empty? (pop 0) ((first lead-chars in?) (segment-chars chars-in?) bi and) if) `segment? defp
+ ((empty?) (pop 0) ((first lead-chars in?) (segment-chars chars-in?) bi and) if) `segment? defp
 
  ### def valid?
  (value -- bool :
@@ -47,13 +47,13 @@
 
  ### defp port-suffix?
  (suffix -- bool : "Accept no port or a colon followed by zero or more ASCII decimal digits.")
- (dup empty? (pop 1)
+ ((empty?) (pop 1)
   (dup ":" str.starts? swap 1 drop ("0123456789" in?) all? and) if) `port-suffix? defp
 
  ### defp hostname?
  (authority -- bool : "Require a host before an optional port, including bracketed IPv6 hosts.")
- (dup "[" str.starts?
-  (1 drop "]" str.split dup len 2 =
+ (("[" str.starts?)
+  (1 drop "]" str.split (len 2 =)
    (|parts| parts first empty? not parts 1 at port-suffix? and) (pop 0) if)
   (dup ":" str.split first
    (|authority host| host empty? not authority host len drop port-suffix? and) apply)
@@ -61,7 +61,7 @@
 
  ### def url?
  (value -- bool : "Return 1 for a nonempty HTTPS URL.")
- (dup str.str?
+ ((str.str?)
   (|url|
    url "https://" str.starts? url len 8 > and
    url "@" str.contains? not and
@@ -72,7 +72,7 @@
 
  ### def commit?
  (value -- bool : "Return 1 for a full lowercase SHA-1 Git commit identifier.")
- (dup str.str? ((len 40 =) (hex-chars chars-in?) bi and) (pop 0) if) `commit? def
+ ((str.str?) ((len 40 =) (hex-chars chars-in?) bi and) (pop 0) if) `commit? def
 
  ### def owns?
  (package-name module-name -- bool :

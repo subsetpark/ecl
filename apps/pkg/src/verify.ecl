@@ -11,7 +11,7 @@
  (state member -- state : "Compare one regular installed file with its sealed source archive.")
  (|state member|
   member `kind at `file match?
-  state member pair (file) cat state () cons if) `check-member defp
+  state member pair (file) cat state () cons branch) `check-member defp
 
  ### defp file
  (state member -- state : "Require a regular file and compare its exact bytes.")
@@ -35,7 +35,7 @@
   state `count at 100000 < require
   state `count state `count at 1 + put
   state `current at entry `name at pair path.join path.normalize
-  entry `kind at `file match? (`files) (`pending) if append-path) `entry defp
+  entry `kind at `file match? (`files) (`pending) branch append-path) `entry defp
 
  ### defp append-path
  (state path key -- state : "Append one discovered file or pending directory.")

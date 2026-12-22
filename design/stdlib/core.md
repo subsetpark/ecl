@@ -66,6 +66,15 @@ wrap (net.local-address `port at 0 >) @give task.await
 # => [30 10]
 ```
 
+### branch
+
+#### Examples
+
+```ecl
+5 3 > ("over") ("under") branch
+# => "over"
+```
+
 ### bytes
 
 #### Examples
@@ -239,6 +248,17 @@ they keep the order of their first occurrence:
 ```ecl
 [a b a] group
 # => {a [0 2] b [1]}
+```
+
+### if
+
+#### Examples
+
+```ecl
+5 (0 >) (10 *) (pop 0) if
+# => 50
+-5 (0 >) (10 *) (pop 0) if
+# => 0
 ```
 
 ### in?
@@ -482,6 +502,28 @@ they keep the order of their first occurrence:
 ```ecl
 1 (5 <) (1 +) while-values
 # => [1 2 3 4 5]
+```
+
+### unless
+
+#### Examples
+
+```ecl
+5 (0 >) (neg) unless
+# => 5
+-5 (0 >) (neg) unless
+# => 5
+```
+
+### when
+
+#### Examples
+
+```ecl
+5 (10 >) (pop 10) when
+# => 5
+15 (10 >) (pop 10) when
+# => 10
 ```
 
 ### @each

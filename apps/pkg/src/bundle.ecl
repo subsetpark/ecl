@@ -16,7 +16,7 @@
   member `path at ".ecl-package.tgz" match? not require
   member `path at ".ecl-package.catalog" match? not require
   member `path at "ecl.pkg" match?
-  member (`kind at `file match? require) cons when) `member-policy defp
+  member (`kind at `file match? require) cons () branch) `member-policy defp
 
  ### defp manifest-member
  (state member -- state : "Bound the package's members and keep the single root manifest.")
@@ -28,7 +28,7 @@
   `size swap put
   member `path at "ecl.pkg" match?
   member (read-manifest) cons
-  () if) `manifest-member defp
+  () branch) `manifest-member defp
 
  ### defp read-manifest
  (state member -- state : "The root manifest must be a regular UTF-8 file.")
@@ -69,7 +69,7 @@
  (state member -- state : "Inspect selected files and skip ordinary data members.")
  (|state member|
   state member member state `manifest at selected?
-  (source-artifact) (pop) if) `inspect-member defp
+  (source-artifact) (pop) branch) `inspect-member defp
 
  ### defp scan-sources
  (members manifest -- artifacts :

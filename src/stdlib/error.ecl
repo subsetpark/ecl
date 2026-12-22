@@ -7,7 +7,7 @@
 
  ### defp text?
  (value -- bool : "Return 1 when a value is a string without loading the str module.")
- (dup type `list match? ((type `char match?) all?) (pop 0) if) `text? defp
+ ((type `list match?) ((type `char match?) all?) (pop 0) if) `text? defp
 
  ### defp checked
  (error -- error : "Validate and return an error dictionary.")

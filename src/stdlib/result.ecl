@@ -8,7 +8,7 @@
   assert
   dup dict.size 1 =
   `type error.new "a result must carry exactly one of `ok or `err" error.with-message assert
-  dup `ok has?
+  (`ok has?)
   (dup `ok at type `list match?
    `type error.new "an ok result must carry a list of success values" error.with-message assert)
   (dup `err has?
@@ -46,18 +46,18 @@
  ### def or-raise
  (result -- values :
   "If `result` is successful, extract the success values; otherwise raise its error.")
- (checked dup `ok has? (`ok at) (`err at raise) if) `or-raise def
+ (checked (`ok has?) (`ok at) (`err at raise) if) `or-raise def
 
  ### def or-default
  (result default -- value :
   "If `result` is successful, extract the success values; otherwise return `default`.")
- (swap checked swap over `ok has? (pop `ok at) (nip) if) `or-default def
+ (swap checked swap (over `ok has?) (pop `ok at) (nip) if) `or-default def
 
  ### def map
  (result quotation -- result :
   "If `result` is successful, then apply `quotation` to its values in a new unit and return a new
    result. Otherwise return `result` unchanged.")
- (swap checked swap over `ok has?
+ (swap checked swap (over `ok has?)
   (swap `ok at swap cat @attempt)
   (pop)
   if) `map def
@@ -66,9 +66,9 @@
  (result (q: error -- error) -- result :
   "If `result` is successful, return it unchanged. Otherwise apply `q` to its error and return a new
    unsuccessful result.")
- (swap checked swap over `err has?
+ (swap checked swap (over `err has?)
   (swap `err at swap cons @attempt
-   dup `ok has?
+   (`ok has?)
    (`ok at dup len 1 =
     `contract error.new "result.map-err expects ( error -- error )" error.with-message assert
     first dup error.valid?
@@ -82,7 +82,7 @@
  (result quotation -- result :
   "If `result` is successful, return it unchanged. Otherwise apply `quotation` to its error and
    return a new result.")
- (swap checked swap over `err has?
+ (swap checked swap (over `err has?)
   (swap `err at swap cons @attempt)
   (pop)
   if) `recover def
@@ -99,10 +99,10 @@
   (type `symbol match?
    `type error.new "result.recover-kinds expects a list of kind symbols" error.with-message assert)
   for
-  result kinds over `err has? (swap `err at swap error.kind-in?) (pop pop 0) if
+  result kinds (over `err has?) (swap `err at swap error.kind-in?) (pop pop 0) if
   result handler pair (recover) cat
   result wrap
-  if) `recover-kinds def
+  branch) `recover-kinds def
 
  ### def either
  (result on-ok on-err -- ... :
@@ -112,7 +112,7 @@
   result `ok has?
   result (`ok at) cons on-ok cat
   result (`err at) cons on-err cat
-  if) `either def
+  branch) `either def
 
  ### def all
  (results -- result :
@@ -120,7 +120,7 @@
    success values of all of `results`.")
  (checked-all
   dup (`err has?) each where
-  dup len 0 >
+  (len 0 >)
   (first at)
   (pop (`ok at) each ok)
   if) `all def

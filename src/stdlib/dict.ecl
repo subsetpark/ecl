@@ -9,8 +9,8 @@
  (dict keys -- bools : "Test each element of `keys` for membership in `dict`.")
  (|d requested|
   requested type `list match?
-  (`type error.new "dict.has? expects a list of keys" error.with-message raise)
-  unless
+  () (`type error.new "dict.has? expects a list of keys" error.with-message raise)
+  branch
   requested d (swap dict.core.has?) cons each) `has? def
 
  ### def in?
@@ -28,8 +28,8 @@
 
  ### def from-pairs
  (pairs -- dict : "Construct a dictionary from a list of `[key value]` pairs.")
- (dup type `list match?
-  (dup (dup type `list match? (len 2 =) (pop 0) if) all?
+ ((type `list match?)
+  ((((type `list match?) (len 2 =) (pop 0) if) all?)
    (raze dict.core.from-kvs)
    (pop `shape error.new "dict.from-pairs expects two-element pairs" error.with-message raise)
    if)
@@ -54,7 +54,7 @@
  (|d key default transform|
   d key
   d key default dict.core.get transform
-  d key dict.core.has? (apply) (pop) if
+  d key dict.core.has? (apply) (pop) branch
   core.put) `update-or def
 
  ### def map

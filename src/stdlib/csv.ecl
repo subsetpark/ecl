@@ -13,7 +13,7 @@
 
  ### defp refuse-unless
  (holds kind message -- : "Raise an error of a kind with a message unless a condition holds.")
- (|holds kind message| kind message holds (pop pop) (refuse) if) `refuse-unless defp
+ (|holds kind message| kind message holds (pop pop) (refuse) branch) `refuse-unless defp
 
  ### defp shifted
  (mask fill -- mask : "Each position's predecessor, with a fill before the first.")
@@ -42,7 +42,7 @@
 
  ### defp verify
  (splits newlines bad base -- : "Raise for the first set position of a mask, if any.")
- (|s n bad base| s n bad first-where base 0 bad (or) fold (malformed) (pop pop pop pop) if)
+ (|s n bad base| s n bad first-where base 0 bad (or) fold (malformed) (pop pop pop pop) branch)
  `verify defp
 
  ### defp rows-of
@@ -53,7 +53,7 @@
 
  ### defp unclosed
  (splits newlines open base inside -- : "Raise at the last opening quote when it is never closed.")
- (last 1 = (|s n open base| s n open where last base malformed) (pop pop pop pop) if)
+ (last 1 = (|s n open base| s n open where last base malformed) (pop pop pop pop) branch)
  `unclosed defp
 
  ### defp checked
@@ -106,7 +106,7 @@
  ### defp ended
  (state block inside -- state : "Hold a block, or lex through its last record end.")
  (|state block e|
-  state block e block "\n" first = e not and where dup len 0 = (pop held) (last 1 + divided) if)
+  state block e block "\n" first = e not and where (len 0 =) (pop held) (last 1 + divided) if)
  `ended defp
 
  ### defp step
@@ -117,11 +117,11 @@
  ### defp tail
  (chunks count text -- chunks : "Lex a final record that no newline ends.")
  (|chunks count text|
-  chunks text text 13 char = last ("\u{d}\n") ("\n") if cat count lexed wrap cat) `tail defp
+  chunks text text 13 char = last ("\u{d}\n") ("\n") branch cat count lexed wrap cat) `tail defp
 
  ### defp finished
  (state -- rows : "Lex what follows the last record end and join the row chunks.")
- (|state| state 2 at state 3 at state 0 at raze dup len 0 = (pop pop) (tail) if raze)
+ (|state| state 2 at state 3 at state 0 at raze (len 0 =) (pop pop) (tail) if raze)
  `finished defp
 
  ### defp uneven
@@ -136,7 +136,7 @@
 
  ### defp rectangular
  (rows -- rows : "Reject a record whose width differs from the first record's.")
- (dup (len) each dup distinct len 2 < (pop) (ragged) if) `rectangular defp
+ (dup (len) each (distinct len 2 <) (pop) (ragged) if) `rectangular defp
 
  ### def parse
  (input -- rows :
@@ -149,7 +149,7 @@
  ### defp measured
  (lists message -- lengths : "Each element's length, or a type error when one is not a list.")
  (|lists message|
-  message lists ((len) each) cons @attempt dup result.ok? (`ok at first nip) (pop `type swap refuse)
+  message lists ((len) each) cons @attempt (result.ok?) (`ok at first nip) (pop `type swap refuse)
   if)
  `measured defp
 

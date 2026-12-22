@@ -494,7 +494,7 @@ const dispatch_free = [_]Case{
     .{
         .name = "conditional",
         .setup = "{d} range",
-        .workload = "(pop 1 (2) (3) if) each len",
+        .workload = "(pop 1 (2) (3) branch) each len",
         .per_element = 0,
     },
     .{

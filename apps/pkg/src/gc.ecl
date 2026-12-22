@@ -15,14 +15,14 @@
 
  ### defp archive-name?
  (name -- bool : "Recognize only the application's flat exact-hash cache filenames.")
- (dup ".tgz" str.ends?
+ ((".tgz" str.ends?)
   (dup len 4 - take "sha256-" swap cat pkg.name.hash?) (pop 0) if) `archive-name? defp
 
  ### defp removed
  (result -- count :
   "Count only this collector's removal and tolerate another collector winning first.")
- (dup result.ok? (pop 1)
-  (`err at dup `data {} dict.get `reason `none dict.get `not-found match? (pop 0) (raise) if) if)
+ ((result.ok?) (pop 1)
+  (`err at (`data {} dict.get `reason `none dict.get `not-found match?) (pop 0) (raise) if) if)
  `removed
  defp
 
@@ -42,7 +42,7 @@
  (|state entry|
   entry `kind at `file match? entry `name at archive-name? and
   state `retained at entry `name at (match?) cons any? not and
-  state entry `name at pair (remove) cat state () cons if) `entry defp
+  state entry `name at pair (remove) cat state () cons branch) `entry defp
 
  ### def collect-at
  (directory hashes -- count :
@@ -69,18 +69,20 @@
   result result.ok?
   result hashes pair (|result hashes| result `ok at first dup hashes collect-at swap port.close)
   cat
-  result (missing-cache) cons if) `collect-result defp
+  result (missing-cache) cons branch) `collect-result defp
 
  ### defp missing-cache
  (result -- count : "Accept only the documented absent-directory case.")
- (`err at dup `kind at `io match? over `data {} dict.get `reason `none dict.get `not-found match?
-  and
-  (pop 0) (raise) if) `missing-cache defp
+ (`err at
+  ((`kind at `io match?) (`data {} dict.get `reason `none dict.get `not-found match?) bi and)
+  (pop 0)
+  (raise)
+  if) `missing-cache defp
 
  ### def run
  (paths -- count : "Collect the download cache using only explicitly retained resolution inputs.")
  (dup empty? not
   `domain error.new "pkg gc requires retained ecl.lock paths" error.with-message assert
   [] swap (retain) fold pkg.project.cache-path
-  dup empty? (pop pop 0) (swap collect) if) `run def
+  (empty?) (pop pop 0) (swap collect) if) `run def
 ) `pkg.gc @defm

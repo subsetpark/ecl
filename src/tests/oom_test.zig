@@ -560,6 +560,8 @@ fn fullSessionAllocationProbe(allocator: std.mem.Allocator) !void {
         "oom-combinators.ecl",
         "[(1) (111) (222)] cond pop " ++
             "1 (dup 0 =) () (1 -) () linrec pop " ++
+            // The first test has a summary, and the second does not.
+            "1 (0 >) (2 *) () if (1 pack len) (id) () if pop " ++
             "[1 2 3] (|x| x x *) each pop " ++
             "[1] [2] (|a b| a) zip-with pop " ++
             "[1] (|x| x pop) for " ++

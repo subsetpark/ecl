@@ -11,14 +11,14 @@
  (state result -- state reply :
   "Split a successful result stack into the new state and an ok reply, or keep the state and reply a
    domain error when the stack is empty.")
- (`ok at dup len 0 =
+ (`ok at (len 0 =)
   (pop {kind domain msg "agent.call quotation left nothing to return"} result.err)
   (nip dup -1 drop swap last wrap result.ok)
   if) `settle-ok defp
 
  ### defp settle
  (state result -- state reply : "Decide the new state and the reply from one application's result.")
- (dup result.ok? (settle-ok) () if) `settle defp
+ ((result.ok?) (settle-ok) () if) `settle defp
 
  ### defp reply
  (reply address -- : "Send a reply, ignoring a caller whose helper has already gone.")
@@ -30,9 +30,9 @@
    address, and return the next state.")
  (|state message|
   state state message `quot at cat @attempt message
-  dup `from has?
+  (`from has?)
   (`from at rollup settle rolldown reply)
-  (pop dup result.ok? (nip `ok at) (pop) if)
+  (pop (result.ok?) (nip `ok at) (pop) if)
   if) `apply-message defp
 
  ### def serve
@@ -53,13 +53,13 @@
   (task.receive) @spawn dup task.address
   {} `quot quotation put `from rolldown put
   address swap pair (task.send) cat @attempt
-  dup result.ok? (pop task.await `ok at first) (swap task.cancel `err at raise) if) `exchange defp
+  (result.ok?) (pop task.await `ok at first) (swap task.cancel `err at raise) if) `exchange defp
 
  ### def call
  (address quotation -- result :
   "Apply `quotation` to the agent's stack in a unit and return the top value. Errors are
    re-raised.")
- (exchange dup result.ok? (`ok at first) (`err at raise) if) `call def
+ (exchange (result.ok?) (`ok at first) (`err at raise) if) `call def
 
  ### defp check-deadline
  (milliseconds -- milliseconds :
@@ -79,8 +79,8 @@
   milliseconds check-deadline pop
   address quotation pair (exchange) cat @spawn
   dup milliseconds task.await-for swap task.cancel
-  dup result.ok? (`ok at first) (`err at raise) if
-  dup result.ok? (`ok at first) (`err at raise) if) `call-for def
+  (result.ok?) (`ok at first) (`err at raise) if
+  (result.ok?) (`ok at first) (`err at raise) if) `call-for def
 
  ### def send
  (address quotation -- : "Apply `quotation` to the agent's stack in a unit.")

@@ -43,8 +43,8 @@ pub const Policy = struct {
     /// The greatest depth to which a walk descends through quotation
     /// literals.
     max_depth: usize,
-    /// Whether the walk reads `if` applied to two literals. When this is
-    /// enabled, the walk accepts the `if` only when both branches have the
+    /// Whether the walk reads `branch` and `if` applied to literals. When this
+    /// is enabled, the walk accepts them only when both branches have the
     /// same counts, and the values that they leave are then known only by
     /// count.
     branches: bool,
@@ -252,6 +252,26 @@ pub fn Walker(comptime Mode: type) type {
             }
         }
 
+        /// Reads two quotations of which one will run.
+        fn branches(self: *Self, then: *Header, otherwise: *Header, depth: usize) (Stop || error{OutOfMemory})!void {
+            const before = self.stack;
+            const start = self.height;
+            const beneath = self.low;
+            self.low = start;
+            try self.run(otherwise, depth + 1);
+            const left = self.counts(start);
+            self.stack = before;
+            self.height = start;
+            self.low = start;
+            try self.run(then, depth + 1);
+            // Which branch runs depends on data. Therefore the counts are
+            // known only when the branches agree, and the values are not known
+            // at all.
+            if (!std.meta.eql(left, self.counts(start))) return error.Unread;
+            @memset(self.stack[self.low..self.height], .{});
+            self.low = @min(beneath, self.low);
+        }
+
         /// Reads a combinator applied to quotation literals by reading the
         /// quotations that it would run. A quotation consumes what it needed
         /// from beneath the height where it started, and it leaves the values
@@ -289,22 +309,30 @@ pub fn Walker(comptime Mode: type) type {
                     const otherwise = try self.operand();
                     const then = try self.operand();
                     _ = try self.pop();
+                    return self.branches(then, otherwise, depth);
+                },
+                .tested_branch => {
+                    if (!policy.branches) return error.Unread;
+                    const otherwise = try self.operand();
+                    const then = try self.operand();
+                    const predicate = try self.operand();
                     const before = self.stack;
                     const start = self.height;
                     const beneath = self.low;
                     self.low = start;
-                    try self.run(otherwise, depth + 1);
-                    const left = self.counts(start);
+                    try self.run(predicate, depth + 1);
+                    const reached = self.low;
+                    // A test that leaves nothing takes its result from
+                    // beneath, which the counts do not describe.
+                    if (self.height == reached) return error.Unread;
                     self.stack = before;
                     self.height = start;
-                    self.low = start;
-                    try self.run(then, depth + 1);
-                    // Which branch runs depends on data. Therefore the
-                    // counts are known only when the branches agree, and
-                    // the values are not known at all.
-                    if (!std.meta.eql(left, self.counts(start))) return error.Unread;
-                    @memset(self.stack[self.low..self.height], .{});
-                    self.low = @min(beneath, self.low);
+                    self.low = beneath;
+                    try self.branches(then, otherwise, depth);
+                    // A test does not consume what it reads. Counts cannot
+                    // describe a value that the quotation reads from beneath
+                    // but never consumes.
+                    if (reached < self.low) return error.Unread;
                 },
                 // A measured word leaves its quotation's results and the
                 // inputs that the quotation consumed.

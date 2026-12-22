@@ -21,18 +21,18 @@
 
  ### defp int-arg
  (value word expected -- value : "Return an int argument or raise a type error reporting the word.")
- (rolldown dup type `int match? (nip nip) (pop type-error) if) `int-arg defp
+ (rolldown (type `int match?) (nip nip) (pop type-error) if) `int-arg defp
 
  ### defp unix?
  (value -- bool : "Return 1 when a value is exactly a {unix milliseconds} timestamp.")
- (dup type `dict match?
-  (dup dict.size 1 = (dup `unix has? (dup `unix at type `int match?) (0) if) (0) if nip)
+ ((type `dict match?)
+  ((dict.size 1 =) ((`unix has?) (dup `unix at type `int match?) (0) if) (0) if nip)
   (pop 0)
   if) `unix? defp
 
  ### defp millis
  (timestamp word -- milliseconds : "Unwrap a timestamp or raise a type error reporting the word.")
- (swap dup unix? (nip `unix at) (pop "a {unix milliseconds} timestamp" type-error) if) `millis defp
+ (swap (unix?) (nip `unix at) (pop "a {unix milliseconds} timestamp" type-error) if) `millis defp
 
  ### defp tag
  (milliseconds -- timestamp : "Tag an int millisecond count as a Unix timestamp.")
@@ -45,18 +45,18 @@
   word
   word chars " left the millisecond range" cat
   values quotation cat @attempt
-  dup `ok has?
+  (`ok has?)
   (`ok at first nip nip)
-  (`err at dup `kind at `overflow match? (pop swap `overflow rollup fail) (nip nip raise) if)
+  (`err at (`kind at `overflow match?) (pop swap `overflow rollup fail) (nip nip raise) if)
   if) `checked defp
 
  ### defp fdiv
  (dividend divisor -- quotient : "Divide by a positive divisor, rounding toward negative infinity.")
- (dup2 mod 0 < (div 1 -) (div) if) `fdiv defp
+ ((mod 0 <) (div 1 -) (div) if) `fdiv defp
 
  ### defp fmod
  (dividend divisor -- remainder : "Return the nonnegative remainder by a positive divisor.")
- (dup (mod) dip over 0 < (+) (pop) if) `fmod defp
+ (dup (mod) dip (over 0 <) (+) (pop) if) `fmod defp
 
  ### defp leap?
  (year -- bool : "Apply the proleptic Gregorian leap-year rule.")
@@ -77,8 +77,8 @@
  (|year month day|
   year 400 fdiv
   year 400 fmod
-  month 2 <= (dup 0 = (pop 399 swap 1 - swap) (1 -) if) when
-  month dup 2 > (3 -) (9 +) if 153 * 2 + 5 div day + 1 -
+  month 2 <= ((0 =) (pop 399 swap 1 - swap) (1 -) if) () branch
+  month (2 >) (3 -) (9 +) if 153 * 2 + 5 div day + 1 -
   swap dup 365 * over 4 div + swap 100 div - +) `era-parts defp
 
  ### defp day-milliseconds
@@ -100,7 +100,7 @@
   dup 365 * over 4 div + over 100 div - day-of-era swap -
   dup 5 * 2 + 153 div
   dup 153 * 2 + 5 div rolldown swap - 1 +
-  swap dup 10 < (3 +) (9 -) if
+  swap (10 <) (3 +) (9 -) if
   rolldown over 2 <= era 400 * + +
   rollup swap) `civil-date defp
 
@@ -134,7 +134,7 @@
  (|year month day hour minute second millisecond|
   year 0 < year 9999 > or
   (`domain "time.format requires a year from 0000 through 9999" `time.format fail)
-  when
+  () branch
   year 4 pad0 "-" cat month 2 pad0 cat "-" cat day 2 pad0 cat
   "T" cat hour 2 pad0 cat ":" cat minute 2 pad0 cat ":" cat second 2 pad0 cat
   "." cat millisecond 3 pad0 cat "Z" cat) `render defp
@@ -156,14 +156,14 @@
 
  ### defp check-field
  (pair -- : "Validate one calendar field entry for from-utc.")
- (dup first
-  dup type `symbol match? (`time.from-utc "symbol field names" type-error) unless
-  field-names in?
+ ((first
+   (type `symbol match?) (`time.from-utc "symbol field names" type-error) unless
+   field-names in?)
   (`domain
    "time.from-utc accepts only year, month, day, hour, minute, second, millisecond, and weekday fields"
    `time.from-utc fail)
   unless
-  1 at type `int match? (`time.from-utc "integer calendar fields" type-error) unless)
+  1 at type `int match? () (`time.from-utc "integer calendar fields" type-error) branch)
  `check-field defp
 
  ### defp from-utc-fail
@@ -174,21 +174,21 @@
  (year month day hour minute second millisecond weekday? weekday -- timestamp :
   "Validate decoded from-utc fields and build their timestamp.")
  (|year month day hour minute second millisecond weekday? weekday|
-  month 1 < month 12 > or ("time.from-utc month must be 1 through 12" from-utc-fail) when
+  month 1 < month 12 > or ("time.from-utc month must be 1 through 12" from-utc-fail) () branch
   day 1 < day year month days-in-month > or ("time.from-utc day is outside its month" from-utc-fail)
-  when
-  hour 0 < hour 23 > or ("time.from-utc hour must be 0 through 23" from-utc-fail) when
-  minute 0 < minute 59 > or ("time.from-utc minute must be 0 through 59" from-utc-fail) when
+  () branch
+  hour 0 < hour 23 > or ("time.from-utc hour must be 0 through 23" from-utc-fail) () branch
+  minute 0 < minute 59 > or ("time.from-utc minute must be 0 through 59" from-utc-fail) () branch
   second 0 < second 59 > or
   ("time.from-utc second must be 0 through 59; leap seconds are not representable" from-utc-fail)
-  when
+  () branch
   millisecond 0 < millisecond 999 > or
   ("time.from-utc millisecond must be 0 through 999" from-utc-fail)
-  when
+  () branch
   year month day era-parts
   dup 719465 - 7 fmod weekday not= weekday? and
   ("time.from-utc weekday disagrees with the date" from-utc-fail)
-  when
+  () branch
   hour minute second millisecond time-of-day 3 pack
   (|era day-of-era since-midnight| era 146097 * day-of-era + 719468 - since-midnight
    day-milliseconds)
@@ -205,7 +205,7 @@
 
  ### defp text?
  (value -- bool : "Return 1 when a value is a string.")
- (dup type `list match? ((type `char match?) all?) (pop 0) if) `text? defp
+ ((type `list match?) ((type `char match?) all?) (pop 0) if) `text? defp
 
  ### defp shaped?
  (char pattern -- bool :
@@ -219,38 +219,38 @@
 
  ### defp shaped
  (text pattern -- : "Require text of the pattern's length to match it character by character.")
- ((shaped?) zip-with (1 =) all? (malformed) unless) `shaped defp
+ ((shaped?) zip-with (1 =) all? () (malformed) branch) `shaped defp
 
  ### defp fraction-digits
  (digits -- millisecond rest : "Read a fraction's digits, keeping the first three.")
  (|digits|
   digits (digit? not) each first-where
-  dup 0 = (malformed) when
+  (0 =) (malformed) when
   digits over 3 min take "000" cat 3 take int
   swap digits swap drop) `fraction-digits defp
 
  ### defp fraction
  (rest -- millisecond rest : "Read an optional fraction after the seconds.")
- (dup len 0 = (0 swap) (dup first \. match? (1 drop fraction-digits) (0 swap) if) if) `fraction defp
+ ((len 0 =) (0 swap) ((first \. match?) (1 drop fraction-digits) (0 swap) if) if) `fraction defp
 
  ### defp offset
  (rest -- milliseconds : "Read a numeric offset that ends the text.")
  (|rest|
-  rest first \+ match? rest first \- match? or (malformed) unless
-  rest len 6 < (malformed) when
+  rest first \+ match? rest first \- match? or () (malformed) branch
+  rest len 6 < (malformed) () branch
   rest 1 drop 5 take "dd:dd" shaped
   rest 1 drop 2 take int
   rest 4 drop 2 take int
-  over 23 > over 59 > or (out-of-range) when
+  (59 > swap 23 > or) (out-of-range) when
   swap 3600000 * swap 60000 * +
-  rest len 6 > (malformed) when
-  rest first \- match? (neg) when) `offset defp
+  rest len 6 > (malformed) () branch
+  rest first \- match? (neg) () branch) `offset defp
 
  ### defp zone
  (rest -- milliseconds : "Read the UTC designator or numeric offset that ends the text.")
- (dup len 0 = (malformed) when
-  dup first dup \Z match? swap \z match? or
-  (len 1 = (malformed) unless 0)
+ ((len 0 =) (malformed) when
+  (first dup \Z match? swap \z match? or)
+  (len 1 = () (malformed) branch 0)
   (offset)
   if) `zone defp
 
@@ -258,9 +258,9 @@
  (millisecond offset year month day hour minute second -- timestamp :
   "Validate parsed RFC 3339 fields and convert them to UTC.")
  (|millisecond offset year month day hour minute second|
-  month 1 < month 12 > or (out-of-range) when
-  day 1 < day year month days-in-month > or (out-of-range) when
-  hour 23 > minute 59 > or second 59 > or (out-of-range) when
+  month 1 < month 12 > or (out-of-range) () branch
+  day 1 < day year month days-in-month > or (out-of-range) () branch
+  hour 23 > minute 59 > or second 59 > or (out-of-range) () branch
   year month day era-parts swap 146097 * + 719468 -
   hour minute second millisecond time-of-day day-milliseconds
   offset - tag) `parsed-instant defp
@@ -326,12 +326,12 @@
    month's length in that year, hour 0 through 23, minute and second 0 through 59, and millisecond 0
    through 999; anything else is `` `domain ``. `to-utc` output round-trips exactly.")
  (|fields|
-  fields type `dict match? (`time.from-utc "a dictionary of UTC calendar fields" type-error)
-  unless
+  fields type `dict match? () (`time.from-utc "a dictionary of UTC calendar fields" type-error)
+  branch
   fields dict.pairs (check-field) for
   fields `year has? fields `month has? and fields `day has? and
-  ("time.from-utc requires year, month, and day" from-utc-fail)
-  unless
+  () ("time.from-utc requires year, month, and day" from-utc-fail)
+  branch
   fields `year at
   fields `month at
   fields `day at
@@ -362,10 +362,10 @@
    designator, trailing characters, a non-ASCII scalar, or an empty fraction, is `` `parse ``; a
    well-formed field outside its range, including second `60`, is `` `domain ``.")
  (|text|
-  text text? (`time.parse "a string" type-error) unless
-  text len 35 > (malformed) when
-  text (int 127 >) each (1 =) any? (malformed) when
-  text len 19 < (malformed) when
+  text text? () (`time.parse "a string" type-error) branch
+  text len 35 > (malformed) () branch
+  text (int 127 >) each (1 =) any? (malformed) () branch
+  text len 19 < (malformed) () branch
   text 19 take "dddd-dd-ddTdd:dd:dd" shaped
   text 19 drop fraction zone
   text 4 take int

@@ -18,26 +18,26 @@
 
  ### defp string-list?
  (value -- bool : "Return 1 for a list of strings.")
- (dup type `list match? ((str.str?) all?) (pop 0) if) `string-list? defp
+ ((type `list match?) ((str.str?) all?) (pop 0) if) `string-list? defp
 
  ### defp header-pair?
  (pair -- bool :
   "Return 1 for a [name values] entry with a lowercased string name and a list of string values.")
- (dup first dup str.str? (dup str.lower match?) (pop 0) if (1 at string-list?) (pop 0) if)
+ ((first (str.str?) (dup str.lower match?) (pop 0) if) (1 at string-list?) (pop 0) if)
  `header-pair? defp
 
  ### defp headers?
  (value -- bool : "Return 1 for a dict from ASCII-lowercased string names to lists of strings.")
- (dup type `dict match? (dict.pairs (header-pair?) all?) (pop 0) if) `headers? defp
+ ((type `dict match?) (dict.pairs (header-pair?) all?) (pop 0) if) `headers? defp
 
  ### defp params?
  (value -- bool : "Return 1 for a dict from string names to string values.")
- (dup type `dict match? (dup dict.keys (str.str?) all? swap dict.vals (str.str?) all? and) (pop 0)
+ ((type `dict match?) (dup dict.keys (str.str?) all? swap dict.vals (str.str?) all? and) (pop 0)
   if) `params? defp
 
  ### defp string-field?
  (name request -- bool : "Return 1 when an optional request field is absent or a string.")
- (swap dup2 has? (at str.str?) (pop pop 1) if) `string-field? defp
+ (swap (has?) (at str.str?) (pop pop 1) if) `string-field? defp
 
  ### def valid?
  (value -- bool :
@@ -46,9 +46,9 @@
    dictionary from ASCII-lowercased string names to lists of strings; a byte-list `` `body ``; a ``
    `params `` dictionary from string names to string values; and a 0 or 1 `` `follow-redirects ``.
    Every field is optional. Return 0 for any other value; `valid?` never raises.")
- (dup type `dict match?
-  (dup dict.keys [method target path query headers body peer params follow-redirects] in? (1 match?)
-   all?
+ ((type `dict match?)
+  ((dict.keys [method target path query headers body peer params follow-redirects] in? (1 match?)
+    all?)
    (dup [method target path query peer] swap (string-field?) cons all?
     over `headers {} dict.get headers? and
     over `body [] dict.get bytes? and
@@ -157,7 +157,7 @@
   "Return the request with a value added under the ASCII-lowercased header name. The value is a
    string or a list of strings, and it is appended to the values already there. A name that is not a
    string, or a value of another kind, raises `` `type ``.")
- (dup str.str? (wrap) () if
+ ((str.str?) (wrap) () if
   dup string-list? "http.request.with-header expects a string or a list of strings" type-error
   assert
   swap "http.request.with-header expects a string header name" checked-string str.lower
@@ -171,7 +171,7 @@
  (request body -- request :
   "Return the request with a new body: a byte list as given, or a string encoded as UTF-8. A value
    of another kind raises `` `type ``.")
- (dup str.str? (bytes) () if
+ ((str.str?) (bytes) () if
   dup bytes? "http.request.with-body expects a string or byte list" type-error assert
   swap checked `body rolldown put) `with-body def
 

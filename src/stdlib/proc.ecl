@@ -204,7 +204,7 @@
    process and return the result.")
  (|spec process stdout-limit stderr-limit|
   process stdin spec `stdin [] dict.get pair
-  (dup len 0 > (over swap stream.write) (pop) if port.finish {}) cat @spawn
+  ((len 0 >) (over swap stream.write) (pop) if port.finish {}) cat @spawn
   process stdout stdout-limit pair
   (capture `stdout swap pair dict.from-kvs) cat @spawn
   process stderr stderr-limit pair
@@ -239,7 +239,7 @@
  (task spec -- result :
   "Await `task`, with the deadline from `spec`'s `` `timeout-ms `` field when it is present. The
    caller cancels and awaits the task afterward in every case.")
- (dup `timeout-ms has?
+ ((`timeout-ms has?)
   (`timeout-ms at task.await-for)
   (pop task.await)
   if) `run-wait defp
@@ -285,8 +285,8 @@
   dup (run-body) cons @spawn dup rolldown pair (run-wait) cat @attempt
   swap dup task.cancel task.await pop
   result.or-raise first
-  dup `err has?
-  (dup `err at dup `kind at `timeout match?
+  (`err has?)
+  (dup `err at (`kind at `timeout match?)
    ("process deadline expired" error.with-message raise)
    (pop) if)
   when result.or-raise first) `run def

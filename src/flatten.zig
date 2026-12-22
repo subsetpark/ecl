@@ -7,7 +7,9 @@
 //! depend on which list ran. The one difference that a program can detect is
 //! that a flattened cleave, spread, `above`, or `below` fails with `domain`
 //! when a publication occurs between its quotations
-//! (`Fiber.recheckFlattened`), as a cleave that runs by its summaries does.
+//! (`Fiber.recheckFlattened`), as a cleave that runs by its summaries does. A
+//! flattened `if` fails that way only when its test leaves a stack depth other
+//! than its summary's (`Fiber.chooseFlattened`).
 const std = @import("std");
 const value = @import("value.zig");
 const heap = @import("heap.zig");
@@ -64,6 +66,10 @@ pub const Guard = struct {
     /// The number of values that the expansion takes from the stack, which
     /// must be above the floor.
     needed: u16,
+    /// Whether those values must be above every enclosing soft floor's guard
+    /// too, so that using them admits nothing. This is set for an `if`, whose
+    /// test does not consume what it reads.
+    held: bool = false,
     /// Whether the phrase is an application or a call in tail position, to
     /// which the original list would have given the evaluation's tail
     /// authority.
@@ -645,6 +651,8 @@ const Rewrite = struct {
         /// The given number of quotations, each a separate form.
         cleave: usize,
         spread: usize,
+        /// A test and two branches, each a separate form.
+        tested_branch,
         /// One literal list of quotations.
         cleave_list,
         spread_list,
@@ -679,6 +687,7 @@ const Rewrite = struct {
                     .above => Shape.above,
                     .below => Shape.below,
                 },
+                .tested_branch => .tested_branch,
                 .branch => return null,
                 .declared => if (combinators.listSharing(builtin.primitive)) |sharing| switch (sharing) {
                     .cleave => Shape.cleave_list,
@@ -691,6 +700,7 @@ const Rewrite = struct {
         const operand_forms: usize = switch (shape) {
             .apply, .dip, .above, .below, .cleave_list, .spread_list => 1,
             .cleave, .spread => |count| count,
+            .tested_branch => 3,
         };
         if (pending.count < operand_forms) return null;
         const start = self.mark();
@@ -700,17 +710,23 @@ const Rewrite = struct {
         // A quotation with a summary leaves no local bound. `dip` holds its
         // protected value in a local across its quotation, so `dip` needs that
         // guarantee. A cleave or a spread already has it for every quotation.
-        // A measured word needs to know what its quotation consumes, and a
-        // summary states that before the quotation runs.
+        // A measured word and an `if` need to know what their quotation or
+        // test consumes, and a summary states that before the quotation runs.
+        // An `if` holds a local across its test, so it needs the guarantee too,
+        // but its branches may leave a local bound.
         const applied_summary: ?stack_summary.Summary = switch (shape) {
-            .apply, .dip, .above, .below => try counted(self.fiber, applied[0].literal),
+            .apply, .dip, .above, .below, .tested_branch => try counted(self.fiber, applied[0].literal),
             .cleave, .spread, .cleave_list, .spread_list => null,
         };
         const neutral = switch (shape) {
             .apply, .dip, .above, .below => applied_summary != null,
             .cleave, .spread, .cleave_list, .spread_list => true,
+            .tested_branch => false,
         };
-        if (shape != .apply and !neutral) return null;
+        if (shape == .tested_branch) {
+            const summary = applied_summary orelse return null;
+            if (summary.produced != 1) return null;
+        } else if (shape != .apply and !neutral) return null;
         // A quotation applied as a value binds its locals outside any word's
         // body, and a quotation that is short of values fails as such a
         // quotation. If it ran in place, it would be part of the body that
@@ -719,7 +735,7 @@ const Rewrite = struct {
         // flattened.
         const binds = switch (shape) {
             .apply, .dip => bindsLocals(self.fiber, applied[0].literal),
-            .above, .below, .cleave, .spread, .cleave_list, .spread_list => false,
+            .above, .below, .cleave, .spread, .cleave_list, .spread_list, .tested_branch => false,
         };
         if (binds and applied_summary == null) return null;
         const bound_inputs: usize = if (binds) applied_summary.?.consumed else 0;
@@ -765,6 +781,18 @@ const Rewrite = struct {
                     if (consumed != 0 and !self.operation(words.drop, consumed, at)) break :expanded false;
                     break :measured consumed;
                 },
+                // Run the test on copies of its inputs, and then call the branch
+                // that it chose. The branch is called rather than expanded, so
+                // a call in tail position remains a tail call. The test is
+                // never in tail position, because the evaluation goes on to
+                // make that call.
+                .tested_branch => tested: {
+                    const consumed = applied_summary.?.consumed;
+                    if (!self.operation(words.@"test", consumed, at)) break :expanded false;
+                    if (!try self.body(applied[0].literal, &.{}, site, depth + 1, .{ .continues = true, .tail = false, .word = within.word })) break :expanded false;
+                    if (!self.operation(words.choose, @intCast(row), at)) break :expanded false;
+                    break :tested consumed;
+                },
                 .cleave, .spread, .cleave_list, .spread_list => counted: {
                     var quotations: Quotations = .{};
                     switch (shape) {
@@ -778,7 +806,7 @@ const Rewrite = struct {
                                 else => break :expanded false,
                             };
                         },
-                        .apply, .dip, .above, .below => unreachable,
+                        .apply, .dip, .above, .below, .tested_branch => unreachable,
                     }
                     for (quotations.items[0..quotations.count], 0..) |quotation, index| {
                         const summary = try counted(self.fiber, quotation) orelse break :expanded false;
@@ -788,11 +816,12 @@ const Rewrite = struct {
                     break :counted switch (shape) {
                         .cleave, .cleave_list => try self.cleave(&quotations, site, depth, at, inside),
                         .spread, .spread_list => try self.spread(&quotations, site, depth, at, inside),
-                        .apply, .dip, .above, .below => unreachable,
+                        .apply, .dip, .above, .below, .tested_branch => unreachable,
                     } orelse break :expanded false;
                 },
             };
             self.guards[row].needed = @intCast(needed);
+            self.guards[row].held = shape == .tested_branch;
             self.guards[row].tail = shape == .apply and last;
             self.guards[row].skip = @intCast(self.count - after_guard);
             self.guards[row].word = word;

@@ -51,7 +51,7 @@
   "Run one descriptor, print its result to stderr, and return 1 exactly on failure.")
  (|descriptor|
   descriptor @test descriptor pair
-  dup first `ok has?
+  (first `ok has?)
   (1 at
    dup `module at swap `name at pair (chars) each
    "ok {}.{}" str.format io.eprint
@@ -73,5 +73,5 @@
   (report) each sum 0 >
   (1 exit)
   ()
-  if) `run-module def
+  branch) `run-module def
 ) `pkg.test.support @defm

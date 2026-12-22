@@ -51,7 +51,7 @@ test "flatten: apply and dip over literals compute what the words do" {
         .{ .name = "(1 2 (|a b| a b +) apply) apply", .source = "(1 2 (|a b| a b +) apply) apply", .expected = "3" },
         .{ .name = "(1 2 3 (|a b| a b -) dip) apply", .source = "(1 2 3 (|a b| a b -) dip) apply", .expected = "-1 3" },
         .{ .name = "(() apply 1 () dip) apply", .source = "(() apply 1 () dip) apply", .expected = "1" },
-        .{ .name = "(5 6 (dup 0 > (1 -) (1 +) if) dip) apply", .source = "(5 6 (dup 0 > (1 -) (1 +) if) dip) apply", .expected = "4 6" },
+        .{ .name = "(5 6 ((0 >) (1 -) (1 +) if) dip) apply", .source = "(5 6 ((0 >) (1 -) (1 +) if) dip) apply", .expected = "4 6" },
         .{ .name = "(1 2 (+) (apply) apply) apply", .source = "(1 2 (+) (apply) apply) apply", .expected = "3" },
         .{ .name = "(3 4 ((1 +) apply) dip) `w def w w", .source = "(3 4 ((1 +) apply) dip) `w def w w", .expected = "4 4 4 4" },
         .{ .name = "([1 2 3] (dup (1 +) dip +) each) apply", .source = "([1 2 3] (dup (1 +) dip +) each) apply", .expected = "[3 5 7]" },
@@ -133,7 +133,7 @@ test "flatten: cleaves, spreads and measured words over literals compute what th
         .{ .name = "(1 2 3 (|a| a a) (|a b| b) bracket) apply", .source = "(1 2 3 (|a| a a) (|a b| b) bracket) apply", .expected = "1 1 3" },
         .{ .name = "(1 2 3 4 ((+) (-) bracket) ((*) (max) bracket) bi) apply", .source = "(1 2 3 4 ((+) (-) bracket) ((*) (max) bracket) bi) apply", .expected = "3 -1 2 4" },
         .{ .name = "(1 2 3 4 ((+) (-) bi) ((*) (max) bi) bracket) apply", .source = "(1 2 3 4 ((+) (-) bi) ((*) (max) bi) bracket) apply", .expected = "3 -1 12 4" },
-        .{ .name = "(5 (1 +) (dup 0 > (pop) (dup) if) bi) apply", .source = "(5 (1 +) (dup 0 > (pop) (dup) if) bi) apply", .expected = "6" },
+        .{ .name = "(5 (1 +) ((0 >) (pop) (dup) if) bi) apply", .source = "(5 (1 +) ((0 >) (pop) (dup) if) bi) apply", .expected = "6" },
         .{ .name = "2 (3 (1 +) (2 *) bi + 4 5 (neg) (1 +) bracket) times", .source = "2 (3 (1 +) (2 *) bi + 4 5 (neg) (1 +) bracket) times", .expected = "10 -4 6 10 -4 6" },
         .{ .name = "(5 ((1 +) (2 *) bi) below 5 ((1 +) (2 *) bi) above) apply", .source = "(5 ((1 +) (2 *) bi) below 5 ((1 +) (2 *) bi) above) apply", .expected = "5 6 10 6 10 5" },
         .{ .name = "(1 +) `inc def (5 (inc) (inc inc) bi) `w def w w", .source = "(1 +) `inc def (5 (inc) (inc inc) bi) `w def w w", .expected = "6 7 6 7" },
@@ -149,10 +149,34 @@ test "flatten: cleaves, spreads and measured words over literals compute what th
         .{ .name = "(1 2 ((+) below) ((+) above) bi) apply", .source = "(1 2 ((+) below) ((+) above) bi) apply", .expected = "1 2 3 3 1 2" },
         .{ .name = "(1 2 3 ((+) dip 5) below) apply", .source = "(1 2 3 ((+) dip 5) below) apply", .expected = "1 2 3 3 3 5" },
         .{ .name = "(1 2 (|a b| a b + a) above) apply", .source = "(1 2 (|a b| a b + a) above) apply", .expected = "3 1 1 2" },
-        .{ .name = "(5 (dup 0 > (pop) (dup) if) below) apply", .source = "(5 (dup 0 > (pop) (dup) if) below) apply", .expected = "5" },
+        .{ .name = "(5 ((0 >) (pop) (dup) if) below) apply", .source = "(5 ((0 >) (pop) (dup) if) below) apply", .expected = "5" },
         .{ .name = "(1 2 3 4 ((+) below) below) apply", .source = "(1 2 3 4 ((+) below) below) apply", .expected = "1 2 3 4 3 4 7" },
         .{ .name = "(1 +) `inc def 2 (5 (inc) below (inc inc) above) times", .source = "(1 +) `inc def 2 (5 (inc) below (inc inc) above) times", .expected = "5 8 6 5 8 6" },
         .{ .name = "([1 2 3] (2 (+) below + +) each) apply", .source = "([1 2 3] (2 (+) below + +) each) apply", .expected = "[6 8 10]" },
+    });
+}
+
+test "flatten: an `if` over literals computes and fails as the word does" {
+    try support.expectStacks(&.{
+        .{ .name = "(5 (0 >) (10 *) (pop 0) if) apply", .source = "(5 (0 >) (10 *) (pop 0) if) apply", .expected = "50" },
+        .{ .name = "(1 2 (|a b| a b <) (|a b| a) (nip) if) apply", .source = "(1 2 (|a b| a b <) (|a b| a) (nip) if) apply", .expected = "1" },
+        .{ .name = "(5 (0 >) (1 +) when (0 >) (1 +) unless) apply", .source = "(5 (0 >) (1 +) when (0 >) (1 +) unless) apply", .expected = "6" },
+        .{ .name = "((0 >) (1 - w) (pop 7) if) `w def 4 w", .source = "((0 >) (1 - w) (pop 7) if) `w def 4 w", .expected = "7" },
+        .{ .name = "2 (5 (0 >) (1 -) () if) times", .source = "2 (5 (0 >) (1 -) () if) times", .expected = "4 4" },
+        .{ .name = "(|x| x (2 >) (|y| y y) (pop) if x) `w def 3 w", .source = "(|x| x (2 >) (|y| y y) (pop) if x) `w def 3 w", .expected = "3 3 3" },
+        .{ .name = "(1 2 3 (+ (0 >) (1 -) () if) below) apply", .source = "(1 2 3 (+ (0 >) (1 -) () if) below) apply", .expected = "1 2 3 4" },
+        .{ .name = "(9 5 ((9 >) (pop 1) () if) dip) apply", .source = "(9 5 ((9 >) (pop 1) () if) dip) apply", .expected = "9 5" },
+    });
+    try expectFailures(&.{
+        .{ .source = "(len) `g def (5 (g 1 =) (1) (2) if) `w def w", .expected = "{kind type msg \"len expected a list\" word len trace (`len `g `w) data {source \"<command>\" line 1 col 2 sites ({source \"<command>\" line 1 col 2} {source \"<command>\" line 1 col 18} {source \"<command>\" line 1 col 44})}}" },
+        .{ .source = "(5 (dup) (1) (2) if) `w def w", .expected = "{kind type msg \"if expected a 0/1 bool\" word if trace (`if `w) data {source \"<command>\" line 1 col 18 sites ({source \"<command>\" line 1 col 18} {source \"<command>\" line 1 col 29})}}" },
+        .{ .source = "(5 (0 >) (len) (1) if) `w def w", .expected = "{kind type msg \"len expected a list\" word len trace (`len `w) data {source \"<command>\" line 1 col 11 sites ({source \"<command>\" line 1 col 11} {source \"<command>\" line 1 col 31})}}" },
+        .{ .source = "(5 (0 >) (len) (1) if 1) `w def w", .expected = "{kind type msg \"len expected a list\" word len trace (`len `w) data {source \"<command>\" line 1 col 11 sites ({source \"<command>\" line 1 col 11} {source \"<command>\" line 1 col 33})}}" },
+        .{ .source = "(5 (0 >) (len) when) `w def w", .expected = "{kind type msg \"len expected a list\" word len trace (`len `when) data {source \"<command>\" line 1 col 11 sites ({source \"<command>\" line 1 col 11} {source \"<command>\" line 1 col 16})}}" },
+        .{ .source = "(5 (0 <) (len) unless 1) `w def w", .expected = "{kind type msg \"len expected a list\" word len trace (`len `unless `w) data {source \"<command>\" line 1 col 11 sites ({source \"<command>\" line 1 col 11} {source \"<command>\" line 1 col 16} {source \"<command>\" line 1 col 33})}}" },
+        .{ .source = "((0 >) (1) (2) if) apply", .expected = "{kind underflow msg \"> needs 2 stack values, but found 1\" word > trace (`>) data {needed 2 available 1 source \"<command>\" line 1 col 5 sites ({source \"<command>\" line 1 col 5})}}" },
+        .{ .source = "(5 0 > (1) (2) if) apply", .expected = "{kind type msg \"if expected a test quotation and two quotation branches\" word if trace (`if) data {source \"<command>\" line 1 col 16 sites ({source \"<command>\" line 1 col 16})}}" },
+        .{ .source = "(5 (len) (1) (2) if) helper `h def (h) `w def w", .expected = "{kind type msg \"len expected a list\" word len trace (`len `h) data {source \"<command>\" line 1 col 37 sites ({source \"<command>\" line 1 col 5} {source \"<command>\" line 1 col 37})}}" },
     });
 }
 

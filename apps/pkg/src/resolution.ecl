@@ -69,7 +69,7 @@
   seen name (match?) cons any?
   seen () cons
   lock name path seen 4 pack (descend) cat
-  if) `visit defp
+  branch) `visit defp
 
  ### defp root-manifest
  (lock -- manifest : "Validate the exact root requirements retained as the lock's input.")
@@ -104,7 +104,7 @@
   requirement `package del
   (|selection declared|
    selection `version at declared `version at match?
-   selection declared pair (same? require) cat when)
+   selection declared pair (same? require) cat () branch)
   apply) `check-pin defp
 
  ### def check-manifest
@@ -112,7 +112,7 @@
  (|lock manifest|
   manifest pkg.manifest.validate pop
   lock manifest lock `root at manifest `name at match?
-  (pop pop) (check-identity) if
+  (pop pop) (check-identity) branch
   manifest `requires at minimums lock `requires at manifest `name at at same? require
   manifest `requires at dict.vals lock (check-pin) cons for) `check-manifest def
 
@@ -143,10 +143,10 @@
 
  ### defp canonical
  (value -- value : "Sort all metadata dictionary keys while preserving list order.")
- (dup dict?
+ ((dict?)
   (|holder| holder dict.keys dup (str) each grade at
    holder (canonical-entry) cons each dict.from-pairs)
-  (dup type `list match? ((canonical) each) () if)
+  ((type `list match?) ((canonical) each) () if)
   if) `canonical defp
 
  ### def write

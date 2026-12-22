@@ -33,6 +33,9 @@ pub const Flow = union(enum) {
     dip,
     /// Runs one of two quotations.
     branch,
+    /// Runs a test, puts back what the test consumed, and then runs one of two
+    /// quotations.
+    tested_branch,
     /// Runs its quotation and puts back the values it consumed, either above
     /// its results or below them.
     measured: enum { above, below },
@@ -45,7 +48,8 @@ pub const Flow = union(enum) {
 pub fn flow(primitive: env.PrimitiveImpl) Flow {
     if (primitive == &call) return .apply;
     if (primitive == &dip) return .dip;
-    if (primitive == &ifWord) return .branch;
+    if (primitive == &branchWord) return .branch;
+    if (primitive == &ifWord) return .tested_branch;
     if (primitive == &above) return .{ .measured = .above };
     if (primitive == &below) return .{ .measured = .below };
     if (primitive == &bi) return .{ .cleave = 2 };
@@ -69,7 +73,8 @@ pub const max_counted = 8;
 pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
     const definitions = comptime [_]env.BuiltinWord{
         .{ .name = "apply", .primitive = call, .effect = "quotation -- ...", .doc = "Run `quotation` on the current stack." },
-        .{ .name = "if", .primitive = ifWord, .effect = "bool then else -- ...", .doc = "Run `then` when the condition is 1, `else` when it is 0." },
+        .{ .name = "if", .primitive = ifWord, .effect = "... test then else -- ...", .doc = "Evaluate `test` and then restore any consumed elements. If `test` pushes 1, evaluate `then`. If `test` pushes 0, evaluate `else`. The chosen quotation runs on the stack as it was before `test`, without the boolean. To choose by a boolean that is already on the stack, use `branch`." },
+        .{ .name = "branch", .primitive = branchWord, .effect = "bool then else -- ...", .doc = "Consume `bool`. Evaluate `then` when it is 1, and `else` when it is 0." },
         .{ .name = "while", .primitive = whileWord, .effect = "cond body -- ...", .doc = "Evaluate `cond` and then restore any consumed elements. If `cond` pushes 1, consume the boolean, evaluate `body` in place and loop. If `cond` pushes 0, consume the boolean and exit." },
         .{ .name = "linrec", .primitive = linrec, .effect = "predicate base pre post -- ...", .doc = "Linear recursion. Evaluate `predicate` and then restore any consumed elements. If `predicate` pushes 1, consume the boolean and evaluate `base`. If `predicate` pushes 0, consume the boolean, evaluate `pre`, recurse from `pre`'s resulting stack, then evaluate `post`." },
         .{ .name = "dip", .primitive = dip, .effect = "x (q: ... -- ...) -- ... x", .doc = "Run a quotation beneath a protected top stack value: evaluate `q` with `x` removed, then push `x` on top of its results." },
@@ -104,7 +109,7 @@ fn call(fiber: *Fiber) MachineError!void {
     try fiber.callOwned(quotation.take().list);
 }
 
-fn ifWord(fiber: *Fiber) MachineError!void {
+fn branchWord(fiber: *Fiber) MachineError!void {
     try fiber.require(3);
     var otherwise = try fiber.popValue();
     defer otherwise.deinit();
@@ -117,6 +122,152 @@ fn ifWord(fiber: *Fiber) MachineError!void {
     const selected_then = try boolValue(fiber, &predicate);
     try fiber.callOwned(if (selected_then) then.take().list else otherwise.take().list);
 }
+
+fn ifWord(fiber: *Fiber) MachineError!void {
+    try fiber.require(3);
+    var otherwise = try fiber.popValue();
+    defer otherwise.deinit();
+    var then = try fiber.popValue();
+    defer then.deinit();
+    var predicate = try fiber.popValue();
+    defer predicate.deinit();
+    if (predicate.borrow() != .list or then.borrow() != .list or otherwise.borrow() != .list)
+        return fiber.typeError("a test quotation and two quotation branches");
+    const counts = try countedTest(fiber, predicate.borrow().list);
+    if (counts) |summary| try floor_api.copyInputs(fiber, fiber.stack.items.len, summary.consumed);
+    const site = fiber.applicationSite();
+    const tested = predicate.borrow().list;
+    const choice: Choice = .{
+        .predicate = predicate.take().list,
+        .then = then.take().list,
+        .otherwise = otherwise.take().list,
+        .word = fiber.active_word,
+        .index = fiber.active_index,
+    };
+    if (counts) |summary| {
+        const housed = try fiber.houseApplication(CountedIf{
+            .choice = .init(choice),
+            .produced = summary.produced,
+            .expected = fiber.stack.items.len - summary.consumed + summary.produced,
+        });
+        return fiber.beginKeepingCaller(housed.application(tested, site, summary.consumed), .isolated);
+    }
+    const state = fiber.allocator.create(MeasuredIf) catch |err| {
+        var unused = choice;
+        unused.retire(fiber.releases);
+        return err;
+    };
+    state.* = .{ .choice = .init(choice), .measured = .init(.init(.discarded)), .word = choice.word };
+    try fiber.beginKeepingCaller(
+        machine.typedApplication(state, tested, site, 0),
+        .{ .measured = &state.measured.borrowMut().floor },
+    );
+}
+
+/// Returns the counts of a test that can run over copies of its inputs, or
+/// null when the test must run over a soft floor. A test does not consume its
+/// inputs, so copying them must not make an enclosing soft floor admit them.
+/// Therefore every input must already lie above that floor's guard.
+fn countedTest(fiber: *Fiber, quotation: *Header) MachineError!?stack_summary.Summary {
+    const summary = try stack_summary.of(fiber, quotation) orelse return null;
+    if (summary.produced == 0) return null;
+    return if (fiber.available() >= summary.consumed) summary else null;
+}
+
+/// The three quotations of one `if`, and the position that its chosen branch
+/// is called from.
+const Choice = struct {
+    predicate: *Header,
+    then: *Header,
+    otherwise: *Header,
+    word: intern.TraceWord,
+    index: u32,
+
+    /// Returns the step that calls the branch that the test selected.
+    fn call(self: *const Choice, selected: bool) ApplicationStep {
+        const quotation = if (selected) self.then else self.otherwise;
+        heap.incRef(quotation);
+        return .{ .call = .{ .quotation = quotation, .index = self.index } };
+    }
+
+    pub fn retire(self: *Choice, releases: *heap.ReleaseDomain) void {
+        releases.releaseHeader(self.predicate);
+        releases.releaseHeader(self.then);
+        releases.releaseHeader(self.otherwise);
+    }
+};
+
+/// The application state of an `if` whose test has a stack summary. The test
+/// runs over copies of its inputs, above a hard floor, so the stack beneath
+/// the copies does not change. Afterwards the test's results are dropped.
+const CountedIf = struct {
+    choice: heap.Owned(Choice),
+    produced: u32,
+    /// The stack depth that the test leaves, according to its summary.
+    expected: usize,
+
+    pub fn resumeApplication(
+        fiber: *Fiber,
+        self: *CountedIf,
+        _: StackWindow,
+        _: *machine.ApplicationContractSite,
+    ) MachineError!?ApplicationStep {
+        fiber.active_word = self.choice.borrow().word;
+        errdefer fiber.failKeptCaller(self.choice.borrow().index);
+        fiber.chargeContinuationStep();
+        // The depth differs only if a word that the test calls was redefined
+        // with another effect after the summary was read.
+        if (fiber.stack.items.len != self.expected) return stack_summary.failDefinitionsChanged(fiber);
+        var result = try fiber.popValue();
+        defer result.deinit();
+        const selected = try boolValue(fiber, &result);
+        fiber.discard(self.produced - 1);
+        return self.choice.borrow().call(selected);
+    }
+
+    pub const ownership: heap.DriverOwnership = .fields;
+    pub const housed_application = true;
+};
+
+/// The application state of an `if` whose test runs over a soft floor. The
+/// test takes only the values that its words require, and those values are
+/// restored, as bounded work, before the branch is called.
+const MeasuredIf = struct {
+    choice: heap.Owned(Choice),
+    measured: heap.Owned(floor_api.Region),
+    word: intern.TraceWord,
+    selected: bool = false,
+    phase: enum { predicate, restored } = .predicate,
+
+    fn work(self: *MeasuredIf, fiber: *Fiber) MachineError!bool {
+        return self.measured.borrowMut().advance(fiber);
+    }
+    fn resumeAfter(self: *MeasuredIf, _: @FieldType(MeasuredIf, "phase")) ?ApplicationStep {
+        return self.choice.borrow().call(self.selected);
+    }
+
+    pub fn resumeApplication(
+        fiber: *Fiber,
+        self: *MeasuredIf,
+        window: StackWindow,
+        _: *machine.ApplicationContractSite,
+    ) MachineError!?ApplicationStep {
+        fiber.active_word = self.word;
+        errdefer fiber.failKeptCaller(self.choice.borrow().index);
+        fiber.chargeContinuationStep();
+        switch (self.phase) {
+            .predicate => {
+                const region = self.measured.borrowMut();
+                region.base = window.base();
+                self.selected = try popTestResult(fiber, region);
+                return finishWork(MeasuredIf, self, fiber, .restored);
+            },
+            .restored => return self.resumeAfter(.restored),
+        }
+    }
+
+    pub const ownership: heap.DriverOwnership = .fields;
+};
 
 fn whileWord(fiber: *Fiber) MachineError!void {
     try fiber.require(2);

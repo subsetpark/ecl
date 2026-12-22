@@ -22,7 +22,7 @@
  (state child -- state : "Enqueue each package once, bounding path search by the selected graph.")
  (|state child|
   state `seen at child (match?) cons any?
-  state () cons state child pair (enqueue-new) cat if) `enqueue defp
+  state () cons state child pair (enqueue-new) cat branch) `enqueue defp
 
  ### defp enqueue-new
  (state child -- state : "Record one canonical shortest path to an unseen child.")
@@ -40,7 +40,7 @@
  (state -- state : "Stop at the first canonical shortest owner path.")
  (|state|
   state `current state `pending at first put `pending state `pending at 1 drop put
-  dup `current at last over `target at match?
+  ((`current at last) (`target at) bi match?)
   (`found over `current at put) (expand) if) `step defp
 
  ### defp path
@@ -55,7 +55,7 @@
  (|name lock|
   name lock `root at match? name () cons
   name lock pair (|name lock| name lock `packages at name at `version at pair "{} {}" str.format)
-  cat if)
+  cat branch)
  `node defp
 
  ### def why

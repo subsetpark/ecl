@@ -25,7 +25,7 @@
    need to join them first. A string raises `` `type ``; use `io.write` to encode and write text. A
    byte element outside `0...255` raises `` `domain ``. A write to a finished stream, or a transport
    failure, raises `` `io ``.")
- (dup type `list match? (dup empty? (dup first type `list match? (raze) when) unless) when
+ ((type `list match?) ((empty?) ((first type `list match?) (raze) when) unless) when
   stream.core.write) `write def
 
 ) `stream @defm

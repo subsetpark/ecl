@@ -38,7 +38,7 @@
   package required version 3 pack
   (|attempt-result package required version| package required version malformed-version)
   cat
-  if) `resolve-version-checked defp
+  branch) `resolve-version-checked defp
 
  ### defp precheck-requirement-value
  (requirement pair package -- : "Validate the version held by a requirement value.")
@@ -57,7 +57,7 @@
   requirement `version has?
   and
   requirement pair package 3 pack (precheck-requirement-value) cat
-  when) `precheck-present-requirement defp
+  () branch) `precheck-present-requirement defp
 
  ### defp precheck-own-version
  (candidate package -- : "Validate one manifest's own version with package provenance.")
@@ -75,7 +75,7 @@
   requirements type `dict match?
   requirements package pair (precheck-requirements-dict) cat
   ()
-  if) `precheck-requirements-value defp
+  branch) `precheck-requirements-value defp
 
  ### defp precheck-manifest-requirements
  (candidate package -- : "Validate the version spellings in one manifest's requirements.")
@@ -98,10 +98,10 @@
  (|candidate package|
   candidate `version has?
   candidate package pair (precheck-own-version) cat
-  when
+  () branch
   candidate `requires has?
   candidate package pair (precheck-manifest-requirements) cat
-  when
+  () branch
   candidate pkg.manifest.validate) `precheck-and-validate-manifest defp
 
  ### defp missing-manifest
@@ -128,7 +128,7 @@
   left-package right-package cmp -1 =
   left-package left-hash right-package right-hash 4 pack (declaration-pairs) cat
   right-package right-hash left-package left-hash 4 pack (declaration-pairs) cat
-  if
+  branch
   raise-hash-conflict) `hash-conflict defp
 
  ### defp declaration-pairs
@@ -218,7 +218,7 @@
    package requirement `hash at)
   infra
   (hash-conflict) cat
-  when
+  () branch
   prior `git-commit prior `git-commit at requirement `source at `commit "" dict.get merge-commit put
   `source prior requirement canonical-source put
   `requirer prior `requirer at package lex-min put) `merge-source defp
@@ -228,7 +228,7 @@
  (|left right|
   left empty? right empty? or left right match? or
   `domain error.new "one package version has conflicting Git commits" error.with-message assert
-  left empty? right () cons left () cons if) `merge-commit defp
+  left empty? right () cons left () cons branch) `merge-commit defp
 
  ### defp canonical-source
  (prior requirement -- source : "Reject conflicting Git commits and order equivalent mirrors.")
@@ -238,13 +238,13 @@
  (left right -- source : "Choose a source by canonical encoding after checking Git identity.")
  (|left right|
   left pkg.manifest.write-source right pkg.manifest.write-source cmp 1 =
-  right () cons left () cons if) `canonical-source-pair defp
+  right () cons left () cons branch) `canonical-source-pair defp
 
  ### defp lex-min
  (left right -- minimum : "Return the lexicographically lesser of two strings.")
  (|left right|
   left right cmp 1 =
-  right () cons left () cons if) `lex-min defp
+  right () cons left () cons branch) `lex-min defp
 
  ### defp existing-source
  (sources node name requirement package -- record : "Merge a declaration into an existing node.")
@@ -258,7 +258,7 @@
   sources node has?
   sources node name requirement package 5 pack (existing-source) cat
   requirement package pair (source-record) cat
-  if) `source-for defp
+  branch) `source-for defp
 
  ### defp record-source
  (state package name requirement -- state :
@@ -288,7 +288,7 @@
   match?
   state (root-manifest) cons
   state package version requirer 4 pack (catalog-manifest) cat
-  if
+  branch
   package version matching-manifest) `manifest-for defp
 
  ### defp root-manifest
@@ -311,7 +311,7 @@
   and
   state package version 3 pack (catalog-value) cat
   requirer package version 3 pack (missing-manifest) cat
-  if) `catalog-manifest defp
+  branch) `catalog-manifest defp
 
  ### defp matching-manifest
  (candidate package version -- manifest :
@@ -353,11 +353,11 @@
  (|state node requirer package requirement|
   state `active at node node-member?
   state node pair (raise-cycle) cat
-  when
+  () branch
   state `visited at node node-member?
   state () cons
   state node requirer package requirement 5 pack (visit-new-node) cat
-  if) `visit-node defp
+  branch) `visit-node defp
 
  ### defp visit-new-node
  (state node requirer package requirement -- state :
@@ -451,7 +451,7 @@
  (state -- lock : "Build and validate the portable lock for a completed graph traversal.")
  (|state|
   state [root name] at-path state selected-names cons
-  dup pkg.name.collides? (prefix-collision) (pop) if
+  dup pkg.name.collides? (prefix-collision) (pop) branch
   state wrap
   (|state|
    `format 3
@@ -474,7 +474,7 @@
  (state name -- state : "Skip already reached names before adding selected dependency edges.")
  (|state name|
   state `seen at name (match?) cons any?
-  state () cons state name pair (reach-new) cat if) `reach-name defp
+  state () cons state name pair (reach-new) cat branch) `reach-name defp
 
  ### defp reach-new
  (state name -- state : "Record one selected package and enqueue its direct dependencies.")

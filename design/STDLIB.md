@@ -177,6 +177,16 @@ wrap (net.local-address `port at 0 >) @give task.await
 ### bracket
 `( ... p q -- ... )` — Apply `q` to the inputs it takes from the top of the stack and `p` to the inputs it takes from what remains. Push `p`'s results, followed by `q`'s results, in place of everything they consumed. `q` runs first. `(p) (q) bracket` is `[(p) (q)] spread`.
 
+### branch
+`( bool then else -- ... )` — Consume `bool`. Evaluate `then` when it is 1, and `else` when it is 0.
+
+#### Examples
+
+```ecl
+5 3 > ("over") ("under") branch
+# => "over"
+```
+
 ### bsl
 `( x count -- y )` — Shift the bit pattern left by `count` places, truncating bits shifted off the top.
 
@@ -511,7 +521,16 @@ they keep the order of their first occurrence:
 `( x -- x )` — Return the top value unchanged. Inside a measured quotation it takes the value from beneath, so `(pop id)` selects the second value.
 
 ### if
-`( bool then else -- ... )` — Run `then` when the condition is 1, `else` when it is 0.
+`( ... test then else -- ... )` — Evaluate `test` and then restore any consumed elements. If `test` pushes 1, evaluate `then`. If `test` pushes 0, evaluate `else`. The chosen quotation runs on the stack as it was before `test`, without the boolean. To choose by a boolean that is already on the stack, use `branch`.
+
+#### Examples
+
+```ecl
+5 (0 >) (10 *) (pop 0) if
+# => 50
+-5 (0 >) (10 *) (pop 0) if
+# => 0
+```
 
 ### import
 `( module-name bindings -- )` — For each value in `bindings`, create a public alias in the current namespace from <value> to <module-name>.<value>.
@@ -853,7 +872,16 @@ Copy the operand stack into a bottom-to-top list while leaving every original va
 ```
 
 ### unless
-`( bool else -- ... )` — Call `else` when the condition is 0.
+`( ... test else -- ... )` — Evaluate `test` and then restore any consumed elements. Evaluate `else` when `test` pushes 0.
+
+#### Examples
+
+```ecl
+5 (0 >) (neg) unless
+# => 5
+-5 (0 >) (neg) unless
+# => 5
+```
 
 ### update
 `( collection selector (q: value -- value) -- collection )` — Apply `q` at the selected positions. A list collection's selector pervades with the same nested shape as `at` and is processed left to right, so repeated indices observe earlier updates. A dictionary selector is one whole-value key.
@@ -866,7 +894,16 @@ Copy the operand stack into a bottom-to-top list while leaving every original va
 ```
 
 ### when
-`( bool then -- ... )` — Call `then` when the condition is 1.
+`( ... test then -- ... )` — Evaluate `test` and then restore any consumed elements. Evaluate `then` when `test` pushes 1.
+
+#### Examples
+
+```ecl
+5 (10 >) (pop 10) when
+# => 5
+15 (10 >) (pop 10) when
+# => 10
+```
 
 ### where
 `( counts -- indices )` — For each element `e` at index `i` of `counts`: collect `e` copies of `i` into a list.

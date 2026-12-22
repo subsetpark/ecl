@@ -15,12 +15,12 @@
 
  ### def lines
  (stream -- strings : "Read a byte endpoint to EOF and split the decoded text at every newline.")
- (read "\n" str.split dup empty? (dup last "" match? (-1 drop) when) unless) `lines def
+ (read "\n" str.split (empty?) ((last "" match?) (-1 drop) when) unless) `lines def
 
  ### def write
  (stream chardata -- :
   "Encode string or list of strings `chardata` as UTF-8 and write it to a byte endpoint.")
- (dup empty? (bytes) (dup first type `list match? ((bytes) each raze) (bytes) if) if stream.write)
+ ((empty?) (bytes) ((first type `list match?) ((bytes) each raze) (bytes) if) if stream.write)
  `write def
 
  ### def write-line

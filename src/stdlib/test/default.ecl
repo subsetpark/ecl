@@ -9,7 +9,7 @@
   "Run one descriptor, print its total result, and return 1 exactly on failure.")
  (|descriptor|
   descriptor @test descriptor pair
-  dup first `ok has?
+  (first `ok has?)
   (1 at
    dup `module at swap `name at pair (chars) each
    "ok {}.{}" str.format io.eprint
@@ -26,7 +26,7 @@
   "Discover every module's tests and invoke them sequentially, printing one `ok` or `FAIL` line to
    stderr for every result. Exit with status code 1 if any test failed.")
  (tests (report) each sum
-  dup 0 >
+  (0 >)
   (pop 1 exit)
   (pop)
   if) `run def

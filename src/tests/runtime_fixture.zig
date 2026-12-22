@@ -72,7 +72,7 @@ pub fn expectCancelledAcrossTurns(runtime: *session.Session, source: []const u8)
         "(",
         source,
         ") @spawn `cancel-victim set (cancel-victim task.cancel) @spawn task.await pop " ++
-            "cancel-victim task.await dup `err has? (`err at `kind at) () if",
+            "cancel-victim task.await (`err has?) (`err at `kind at) () if",
     });
     defer std.testing.allocator.free(program);
     switch (try runtime.runUnit("<cancel-across-turns>", program)) {

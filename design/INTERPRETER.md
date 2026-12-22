@@ -1056,6 +1056,14 @@ because the caller's executable may hold the last reference to the callee.
 Combinators mark their documented tail positions (SPEC, *Application contexts*)
 in the same machinery.
 
+An `if` must run its test before it can call a branch, and that call must still
+be a tail call. Therefore `if` keeps the calling evaluation suspended beneath the
+test, even when that evaluation has no forms left
+(`machine.Fiber.beginKeepingCaller`). When the test finishes, the evaluation
+becomes current again and calls the branch itself, with the tail position and
+the tail authority that it had before the test. As a result, a tail-recursive
+`if` holds a constant number of frames.
+
 ### 7.5 An activation keeps a word's trace entry, call site, and attribution together
 
 An activation (`machine.Activation`) stores the word that the trace reports, the
@@ -1114,10 +1122,15 @@ a fixed-size table whose entries hold their quotations (`stack_summary.Cache`),
 and body summaries by definition (`stack_summary.Bodies`).
 
 Code that acts on a summary must leave the stack, the failures, and every
-enclosing floor exactly as the soft floor would have left them. Only a cleave or
-a spread uses summaries directly: when every quotation has one and the inputs
-are above the hard floor, each quotation runs in place over copies of its inputs
-(`CountedCleave`). The other measured words keep the soft floor, because reading
+enclosing floor exactly as the soft floor would have left them. A cleave, a
+spread, and an `if` use summaries directly. When every quotation of a cleave or
+a spread has a summary and the inputs are above the hard floor, each quotation
+runs in place over copies of its inputs (`CountedCleave`). When the test of an
+`if` has a summary, the test runs over copies of its inputs (`CountedIf`).
+However, a test does not consume its inputs, so an enclosing soft floor must not
+admit them. Therefore an `if` uses the summary only when its inputs are already
+above that floor, and a quotation whose test reads deeper than its branches
+consume has no summary. The other measured words keep the soft floor, because reading
 a summary would cost as much as the admission that it replaces. §7.8 states the
 one effect that a program can detect.
 
@@ -1135,7 +1148,8 @@ from changing what a failure reports:
 
 1. Each flattened phrase begins with a guard, which runs the phrase as written
    when the list was flattened under an earlier publication, when the values
-   that the expansion takes are not above the floor, or when a tail application
+   that the expansion takes are not above the floor (for an `if`, not already
+   above the innermost soft floor), or when a tail application
    must receive the evaluation's tail authority. A guard never fails, so any
    failure is the one the written phrase would have reported.
 2. A record beside the flattened list (`flatten.Flattened`) states where each
@@ -1157,7 +1171,10 @@ spread that runs by its summaries, and a flattened cleave, spread, `above`, or
 quotation (`machine.Fiber.recheckFlattened` for a flattened phrase). When a
 publication occurs between two of its quotations, the phrase fails with `domain`
 rather than running on counts read under another publication, although the list
-as written, running over a soft floor, would not fail.
+as written, running over a soft floor, would not fail. An `if` checks the stack
+depth that its test leaves instead of the publication, because a definition made
+by an unrelated task must not make a conditional fail. It fails with `domain`
+only when the depth differs from the test's summary.
 
 ### 7.9 A failure unwinds in bounded steps through one driver
 
@@ -1387,7 +1404,7 @@ registers (`kernel_numeric.ScalarProgram`) and run one block at a time through
 the typed kernels. It is compiled by the same walk (`lower.zig`) that computes a
 stack summary (§7.7), keeping a register for each value where a summary keeps
 only its position. Therefore a program accepts exactly the combinators over
-quotation literals that a summary reads, except `if`, and compiles each applied
+quotation literals that a summary reads, except `if` and `branch`, and compiles each applied
 quotation literal at the combinator's position, so a fault reports the quotation
 that the operation was written in. A source word cannot appear in a program,
 because nothing that a fault would report keeps the word's body alive.

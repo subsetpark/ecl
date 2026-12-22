@@ -835,7 +835,7 @@ test "idioms: a program holds the quotations its combinators apply" {
         .{ .source = "[4 0 2] ((1 +) (8 swap div) bi +) each", .hits = 1 },
         .{ .source = "[4 0 2] (2 (div) below + +) each", .hits = 1 },
         // Shapes that a scalar program does not accept.
-        .{ .source = "[1 2 3] (dup 0 > (1 +) (1 -) if) each", .hits = 0 },
+        .{ .source = "[1 2 3] ((0 >) (1 +) (1 -) if) each", .hits = 0 },
         .{ .source = "(1 +) `inc def [1 2 3] (inc 2 *) each", .hits = 0 },
         .{ .source = "(1 +) `inc def [1 2 3] (dup (inc) dip +) each", .hits = 0 },
         .{ .source = "(apply) `run def [1 2 3] ((1 +) run 2 *) each", .hits = 0 },
@@ -1104,9 +1104,11 @@ fn maxFrames(source: []const u8) !usize {
 }
 
 test "frames: tail position reuses control" {
-    // A named tail call keeps no frame, at the root or inside a module.
-    try std.testing.expect(try maxFrames("(dup 0 > (1 - countdown) (pop) if) `countdown def 20000 countdown") <= 1);
-    const module = "(( n -- ) (dup 0 > (1 - countdown) (pop) if) `countdown def) `m @defm ";
+    // A named tail call keeps no frame, at the root or inside a module. While
+    // an `if` runs its test, two frames exist: the test's application and the
+    // evaluation that calls the chosen branch.
+    try std.testing.expect(try maxFrames("((0 >) (1 - countdown) (pop) if) `countdown def 20000 countdown") <= 2);
+    const module = "(( n -- ) ((0 >) (1 - countdown) (pop) if) `countdown def) `m @defm ";
     try std.testing.expectEqual(try maxFrames(module ++ "20 m.countdown"), try maxFrames(module ++ "20000 m.countdown"));
     // `linrec`'s pending applications are a count, and an iteration's
     // finished continuations do not accumulate.

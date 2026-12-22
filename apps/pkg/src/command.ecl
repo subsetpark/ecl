@@ -9,7 +9,7 @@
 
  ### defp offline
  (arguments -- bool : "Recognize the single optional offline flag.")
- (dup len 1 <= require dup empty? (pop 0)
+ (dup len 1 <= require (empty?) (pop 0)
   (first "--offline" match? dup require) if) `offline defp
 
  ### defp project-close
@@ -44,7 +44,7 @@
 
  ### defp init
  (arguments -- : "Initialize an ordinary local-source project and portable empty lock.")
- (dup len 1 <= require dup empty? (pop host.cwd path.basename) (first) if
+ (dup len 1 <= require (empty?) (pop host.cwd path.basename) (first) if
   dup pkg.name.valid? require
   {} `path host.cwd put `directory host.cwd fs.open-dir put
   (|name project|
@@ -115,7 +115,7 @@
   "Resolve an explicit Git selector and obtain identity from the source manifest.")
  (|arguments|
   arguments 1 at ["--tag" "--commit"] swap (match?) cons any? require
-  arguments first arguments 1 at "--tag" match? (`tag) (`commit) if arguments 2 at pkg.fetch.git
+  arguments first arguments 1 at "--tag" match? (`tag) (`commit) branch arguments 2 at pkg.fetch.git
   arguments first (git-snapshot) cons apply) `git-requirement defp
 
  ### defp git-snapshot
@@ -134,7 +134,7 @@
   (|arguments project|
    project pkg.project.lock
    arguments first pkg.name.url?
-   arguments (git-requirement) cons arguments (archive-requirement) cons if
+   arguments (git-requirement) cons arguments (archive-requirement) cons branch
    project (record) cons apply port.close project project-close) apply) `add defp
 
  ### defp record

@@ -189,7 +189,7 @@ test "combinators: contracts and conformability are structural errors" {
         .{ .name = "scan extra result", .source = "0 [10] (dup) scan", .kind = "contract", .word = "scan" },
         .{
             .name = "fold1 counts from the original list",
-            .source = "[10 20 30] (dup 20 = (pop pop 1 2) (+) if) fold1",
+            .source = "[10 20 30] ((20 =) (pop pop 1 2) (+) if) fold1",
             .kind = "contract",
             .word = "fold1",
             .data = &.{
@@ -286,7 +286,7 @@ test "cleave: summarized and measured quotations agree" {
         .{ .name = "a quotation applied from a local", .source = "1 (2 +) (|q| 1 q apply) (pop) bi", .expected = "1 3" },
         .{ .name = "a quotation that binds its own locals inside one that does", .source = "1 2 (|a| (|b| b 1 +) apply a) (id) bi", .expected = "2 2 2" },
         .{ .name = "a session word written with locals", .source = "(|a b| a b +) `ladd def (|x| x x ladd) `dbl def 5 (dbl) (dbl dbl) bi", .expected = "10 20" },
-        .{ .name = "branches that agree and branches that do not", .source = "1 2 (dup 0 > (10 +) (20 +) if) (id) bi 1 2 (dup 0 > (10 +) (pop pop 5) if) (id) bi", .expected = "1 12 2 1 12 2" },
+        .{ .name = "branches that agree and branches that do not", .source = "1 2 ((0 >) (10 +) (20 +) if) (id) bi 1 2 ((0 >) (10 +) (pop pop 5) if) (id) bi", .expected = "1 12 2 1 12 2" },
         .{ .name = "measured words inside a quotation", .source = "1 2 ((+) above) ((+) below) bi", .expected = "3 1 2 1 2 3" },
         .{ .name = "a nested cleave", .source = "1 2 ((+) (-) bi *) (pop) bi", .expected = "-3" },
         .{ .name = "a prelude word's body", .source = "1 2 ((dup *) both) (+) bi", .expected = "1 4 3" },
@@ -307,10 +307,10 @@ test "cleave: summarized and measured quotations agree" {
         .{ .name = "a definition replaced through a quotation-taking word", .source = "(id) `f def 1 ([0] (pop (1 (id) times) `f def) for) (f) bi", .expected = "1" },
         .{ .name = "a definition changed in the first of three quotations", .source = "(id) `f def 5 6 (((pop) `f def) @attempt pop) (f) (f) tri", .expected = "5" },
         .{ .name = "a body that leaves a local bound", .source = "((pop)) (|b|) 1 take cat `leak def (()) (|a| leak a apply) cat `f def 42 (f) () bi", .expected = "" },
-        .{ .name = "a word that reaches itself", .source = "(dup 0 > (1 - down) () if) `down def 3 (down) (id) bi", .expected = "0 3" },
+        .{ .name = "a word that reaches itself", .source = "((0 >) (1 - down) () if) `down def 3 (down) (id) bi", .expected = "0 3" },
         .{ .name = "one quotation applied again after its word is redefined", .source = "(1 +) `f def 5 6 2 ((f) (id) bi (dup) `f def) times", .expected = "5 7 6 6 6" },
         .{ .name = "more nested cleaves than a fiber keeps in place", .source = "1 (((((id) (id) bi pop) (id) bi pop) (id) bi pop) (id) bi pop) (id) bi", .expected = "1 1" },
-        .{ .name = "a quotation with no summary applied again", .source = "1 2 2 (1 2 (+) (dup 0 > (pop) (dup) if) bi pop) times", .expected = "1 2" },
+        .{ .name = "a quotation with no summary applied again", .source = "1 2 2 (1 2 (+) ((0 >) (pop) (dup) if) bi pop) times", .expected = "1 2" },
         .{ .name = "a session word with a combinator in its body", .source = "((+) dip) `under def 1 2 3 (under) (+ +) bi", .expected = "3 3 6" },
         .{
             .name = "module words, across the boundary and within it",
@@ -763,7 +763,7 @@ test "linrec: depth is a count under one frame and cancellation reaches guard re
     }
 
     try support.expectStack(
-        "(200 (dup 100 = dup (task.cancel-self) () if pop dup 0 =) " ++
+        "(200 ((100 =) (task.cancel-self) () if dup 0 =) " ++
             "(pop) (1 -) () linrec) @spawn task.await `err at `kind at",
         "cancelled",
     );
@@ -949,7 +949,7 @@ test "programs: a body of combinators over literal quotations or of locals runs 
         // word, and a quotation that is the element, not a literal.
         .{ .source = "[1 2 3] (2 (pop id) (+) bi -) each", .expected = "[-2 -2 -2]" },
         .{ .source = "[(1 +) (2 *)] (5 swap apply) each", .expected = "[6 10]" },
-        .{ .source = "[1 2 3] (dup 2 > (10 +) (20 +) if) each", .expected = "[21 22 13]" },
+        .{ .source = "[1 2 3] ((2 >) (10 +) (20 +) if) each", .expected = "[21 22 13]" },
     };
     var automatic_heap: test_heap.SessionHeap = .init;
     defer test_heap.retire(&automatic_heap);
@@ -1298,7 +1298,7 @@ test "idioms: a rebound name keeps recognition off" {
     defer between_applications.deinit();
     try expectStack(
         &between_applications,
-        "[1 2] (dup 1 = (((a -- b) (pop 42) `f def) `m @defm) () if `m.f execute) each",
+        "[1 2] ((1 =) (((a -- b) (pop 42) `f def) `m @defm) () if `m.f execute) each",
         "[42 42]",
     );
 }
@@ -1387,6 +1387,34 @@ test "bindings: a word the implementation built for itself runs core's binding e
         "(id) @attempt `err at `word at (pop 42) `id def 5 swap dup (execute) dip execute 5 `id execute",
         "5 42",
     );
+}
+
+test "if: a test reads the stack and the chosen branch runs on it unchanged" {
+    try support.expectStacks(&.{
+        .{ .name = "the value stays for either branch", .source = "5 (0 >) (10 *) (pop 0) if -5 (0 >) (10 *) (pop 0) if", .expected = "50 0" },
+        .{ .name = "a test that rearranges and leaves extra values", .source = "1 2 (swap + 7 8 1) (+) (-) if", .expected = "3" },
+        .{ .name = "a test that leaves nothing reads the value beneath", .source = "1 () (2) (3) if", .expected = "1 2" },
+        .{ .name = "a test without a summary", .source = "1 2 3 (3 pack len 3 =) (+ +) () if", .expected = "6" },
+        .{ .name = "when and unless", .source = "5 (0 >) (neg) when (0 >) (1 -) unless", .expected = "-6" },
+        .{ .name = "inside a quotation", .source = "(4 5 (>) (pop) (nip) if) apply", .expected = "5" },
+        .{ .name = "a test that reads deeper than the branches consume", .source = "1 2 3 ((+ 4 >) (pop 9) (pop 8) if) (id) bi", .expected = "1 9 3" },
+        .{ .name = "the same quotation built at run time", .source = "1 2 3 (((+ 4 >)) first ((pop 9)) first ((pop 8)) first if) (id) bi", .expected = "1 9 3" },
+        .{ .name = "branch consumes a boolean", .source = "5 1 (10 *) (pop 0) branch 0 (7) (8) branch", .expected = "50 8" },
+    });
+}
+
+test "if: a definition made during the test" {
+    // A new definition with the same effect does not disturb the test.
+    try support.expectStacks(&.{
+        .{ .name = "same effect", .source = "(1 +) `f def (5 (((2 +) `f def) @attempt pop f 0 >) (1) (2) if) apply", .expected = "5 1" },
+        .{ .name = "nested in a word", .source = "(0 >) `f def (5 (f (((0 <) `f def) @attempt pop) dip) (1) (2) if) apply", .expected = "5 1" },
+    });
+}
+
+test "if: a test deeper than one turn's budget is restored" {
+    try support.expectStacks(&.{
+        .{ .name = "restore", .source = "20000 range (id) for (20000 pack len 20000 =) (20000 pack sum) () if", .expected = "199990000" },
+    });
 }
 
 test "while restores a checkpoint deeper than one turn's budget" {

@@ -812,6 +812,16 @@ pub const ApplicationStep = union(enum) {
     /// beneath that work, so the nested application returns to it instead of
     /// replacing it.
     suspend_inline: *const ApplicationSuspension,
+    /// The application is finished, and the evaluation that it kept suspended
+    /// calls `quotation`. Only an application that `beginKeepingCaller`
+    /// launched may return this step.
+    call: struct {
+        /// The step owns this reference.
+        quotation: *Header,
+        /// The position of the form that launched the application, which is
+        /// the position that the call is made from.
+        index: u32,
+    },
 };
 const ApplicationSuspension = opaque {};
 /// How an application's quotation accesses the stack beneath it. The three
@@ -2803,6 +2813,19 @@ pub const Fiber = struct {
             pending.site = .{ .token = .{ .code = code, .index = index } };
         };
     }
+    /// Makes the evaluation that `beginKeepingCaller` suspended current again,
+    /// at the form that launched the application. The application's own frame
+    /// must already have been popped.
+    fn resumeKeptCaller(self: *Fiber, index: u32) void {
+        self.current = self.popFrame(.eval);
+        self.active_index = index;
+    }
+    /// Reports the pending failure of an application that `beginKeepingCaller`
+    /// launched at the form that launched it, as a failure of that form.
+    pub fn failKeptCaller(self: *Fiber, index: u32) void {
+        self.resumeKeptCaller(index);
+        self.setFailureSite(self.current.?.code, index);
+    }
     pub fn setWorkDriverSite(self: *Fiber, code: *Header, index: u32) void {
         if (self.workDriver()) |driver| driver.site = .{ .code = code, .index = index };
     }
@@ -3234,6 +3257,15 @@ pub const Fiber = struct {
     pub fn beginApplication(self: *Fiber, application: Application, launch: Launch) MachineError!void {
         return self.launchApplication(.fresh, application, launch, .none);
     }
+    /// Starts an application as `beginApplication` does, but keeps the running
+    /// evaluation suspended beneath it even when that evaluation has no forms
+    /// left. The application can then end with a `call` step, which the
+    /// evaluation makes as if the application had never run. Therefore a call
+    /// in tail position remains a tail call, and it receives the evaluation's
+    /// tail authority.
+    pub fn beginKeepingCaller(self: *Fiber, application: Application, launch: Launch) MachineError!void {
+        return self.launchApplication(.keeping_caller, application, launch, .none);
+    }
     /// Launches an application by pushing its frame and starting its first
     /// quotation. Takes ownership of `application` and `inherited` on every
     /// path.
@@ -3241,8 +3273,9 @@ pub const Fiber = struct {
         self: *Fiber,
         /// A fresh application suspends the running evaluation and takes the
         /// activation that it passes on. A relaunch brings its frame's
-        /// activation.
-        comptime kind: enum { fresh, relaunch },
+        /// activation. An application that keeps its caller suspends the
+        /// running evaluation without retiring it.
+        comptime kind: enum { fresh, keeping_caller, relaunch },
         application: Application,
         launch: Launch,
         /// A relaunch's activation, which is moved into the frame on every
@@ -3277,6 +3310,14 @@ pub const Fiber = struct {
                 application.discard(self.releases, self.allocator);
                 return error.OutOfMemory;
             } else Activation.none,
+            .keeping_caller => kept: {
+                const lent = self.lentPastFlattened(&self.current.?);
+                self.pushCurrent() catch {
+                    application.discard(self.releases, self.allocator);
+                    return error.OutOfMemory;
+                };
+                break :kept lent;
+            },
         };
         // From here the frame owns the activation, so a failed append
         // releases the activation with the rest of the frame.
@@ -3521,6 +3562,8 @@ pub const Fiber = struct {
         }
         if (name == locals.guard) return self.guardFlattened(operand);
         if (name == locals.recheck) return self.recheckFlattened();
+        if (name == locals.@"test") return self.beginFlattenedTest(operand);
+        if (name == locals.choose) return self.chooseFlattened(operand);
         return self.fail(.domain, "a locals operand on a word that is not a locals operation");
     }
 
@@ -3536,7 +3579,8 @@ pub const Fiber = struct {
     ///
     /// 1. The list was flattened in the current publication.
     /// 2. The values that the expansion takes from the stack are above the
-    ///    floor.
+    ///    floor. For an `if`, they must also be values that no enclosing soft
+    ///    floor would have to admit, because a test does not consume them.
     /// 3. The phrase is not a tail application that must receive the
     ///    evaluation's tail authority.
     ///
@@ -3549,7 +3593,8 @@ pub const Fiber = struct {
         if (row >= record.guards.len) return self.fail(.domain, "a flattened phrase's guard has no entry");
         const guard = record.guards[row];
         const owed = guard.tail and (current.effect_tail != .none or current.application_tail != .none);
-        if (!owed and record.publication == self.currentPublication() and floor_api.reachable(self, guard.needed)) return;
+        const present = if (guard.held) self.available() >= guard.needed else floor_api.reachable(self, guard.needed);
+        if (!owed and record.publication == self.currentPublication() and present) return;
         const after = switch (current.position) {
             .source => |index| index,
             .invocation, .replay, .redispatch => return self.fail(.domain, "a flattened list was resumed at a guard"),
@@ -3609,6 +3654,44 @@ pub const Fiber = struct {
         const word = list.atUnchecked(.{ .list = origin.code }, origin.index);
         if (word == .symbol) self.active_word = .plain(word.symbol.name);
         return stack_summary.failDefinitionsChanged(self);
+    }
+
+    /// Begins the test of a flattened `if`. The test runs on copies of its
+    /// `consumed` inputs, and a local holds the stack depth beneath the copies
+    /// until `chooseFlattened` reads it.
+    fn beginFlattenedTest(self: *Fiber, consumed: usize) MachineError!void {
+        const depth = self.stack.items.len;
+        try self.locals.ensureUnusedCapacity(self.allocator, 1);
+        try floor_api.copyInputs(self, depth, consumed);
+        self.locals.appendAssumeCapacity(.{ .int = @intCast(depth) });
+    }
+
+    /// Ends the test of a flattened `if` and calls the branch that the test
+    /// chose. `row` is the phrase's guard, whose operands are the test and the
+    /// two branches. The stack depth differs from the test's summary only if
+    /// a word that the test calls was redefined with another effect, and the
+    /// phrase then fails as an `if` running by its test's summary fails.
+    fn chooseFlattened(self: *Fiber, row: u32) MachineError!void {
+        const record = self.flattened.record(self.current.?.code) orelse
+            return self.fail(.domain, "a flattened phrase's choice outside a flattened list");
+        if (row >= record.guards.len) return self.fail(.domain, "a flattened phrase's choice has no entry");
+        const guard = record.guards[row];
+        self.active_word = .plain(guard.word.name);
+        const depth: usize = @intCast(self.locals.items[self.locals.items.len - 1].int);
+        self.unbindLocals(1);
+        if (self.stack.items.len != depth + 1) return stack_summary.failDefinitionsChanged(self);
+        var result = try self.popValue();
+        defer result.deinit();
+        const selected = switch (result.borrow()) {
+            .int => |integer| if (integer == 0 or integer == 1) integer == 1 else return self.typeError("a 0/1 bool"),
+            else => return self.typeError("a 0/1 bool"),
+        };
+        // A branch is a literal, or a read of a local that holds a literal.
+        const operand = record.operands[guard.operands_start + @as(u32, if (selected) 1 else 2)];
+        const read = if (operand == .symbol) env.localOperand(operand.symbol.link) else null;
+        const branch = if (read) |index| self.locals.items[self.locals.items.len - 1 - index] else operand;
+        heap.retainValue(branch);
+        return self.callOwned(branch.list);
     }
 
     /// Returns where a form that the machine is running was written. A
@@ -4849,7 +4932,9 @@ fn resumeFrames(self: *Fiber) MachineError!bool {
                 base,
                 @ptrCast(&application_selection),
             ) catch |err| {
-                if (activation.traced()) |word| self.setFailureTraceParent(word, activation.attribution);
+                // An application that restored its caller fails as that
+                // caller, which reports its own words.
+                if (self.current == null) if (activation.traced()) |word| self.setFailureTraceParent(word, activation.attribution);
                 activation.release(self.releases);
                 driver.deinit(self.releases, self.allocator);
                 return err;
@@ -4891,6 +4976,13 @@ fn resumeFrames(self: *Fiber) MachineError!bool {
                     application_selection = .{};
                     defer suspended.deinit(self.releases, self.allocator);
                     try self.appendFrame(&suspended);
+                    return true;
+                },
+                .call => |call| {
+                    activation.release(self.releases);
+                    driver.deinit(self.releases, self.allocator);
+                    self.resumeKeptCaller(call.index);
+                    try self.callOwned(call.quotation);
                     return true;
                 },
             };

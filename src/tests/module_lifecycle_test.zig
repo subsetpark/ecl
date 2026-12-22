@@ -256,7 +256,7 @@ test "modules: dotted names qualify dynamically and split executable words at th
     try expectOk(&runtime, "((41) `f def (42) `g def) `base.utils @defm");
     try expectStack(&runtime, "base.utils base.utils.f", "1 41");
     try expectStack(&runtime, "`base.utils `f qualify dup type swap execute", "symbol 41");
-    try expectStack(&runtime, "`base.utils 1 (`f) (`g) if qualify execute", "41");
+    try expectStack(&runtime, "`base.utils 1 (`f) (`g) branch qualify execute", "41");
     try expectOk(&runtime, "`base.utils (g) import");
     try expectStack(&runtime, "g", "42");
     try expectOk(&runtime, "((43) `f def) `base.utils @defm");
@@ -457,7 +457,7 @@ test "concurrency: a reload that drops a word leaves escaped quotations undefine
             &runtime,
             "[1] 64 take (pop ((held apply) @attempt) @spawn) each " ++
                 "((2) `j def) `reloaded @defm (task.await) each " ++
-                "(`ok at first dup `ok has? (`ok at first 1 =) " ++
+                "(`ok at first (`ok has?) (`ok at first 1 =) " ++
                 "(`err at dup `kind at `undefined-word match? swap `word at `k match? and) if) all?",
             "1",
         );

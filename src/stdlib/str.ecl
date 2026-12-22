@@ -52,7 +52,7 @@
 
  ### defp trim-left-valid
  (string -- string : "Remove leading ASCII whitespace from a validated string.")
- (dup blanks in? not where dup len 0 =
+ (dup blanks in? not where (len 0 =)
   (pop pop "")
   (first drop)
   if) `trim-left-valid defp
@@ -63,7 +63,7 @@
 
  ### defp trim-right-valid
  (string -- string : "Remove trailing ASCII whitespace from a validated string.")
- (dup blanks in? not where dup len 0 =
+ (dup blanks in? not where (len 0 =)
   (pop pop "")
   (last 1 + take)
   if) `trim-right-valid defp
@@ -86,7 +86,7 @@
 
  ### defp starts-valid?
  (string prefix -- bool : "Return 1 when a validated string starts with a validated prefix.")
- (|s p| s p s len p len >= (opens-with?) (pop pop 0) if) `starts-valid? defp
+ (|s p| s p s len p len >= (opens-with?) (pop pop 0) branch) `starts-valid? defp
 
  ### def starts?
  (string prefix -- bool : "Return 1 when `string` starts with `prefix`.")
@@ -94,7 +94,7 @@
 
  ### defp ends-valid?
  (string suffix -- bool : "Return 1 when a validated string ends with a validated suffix.")
- (|s p| s p s len p len >= (closes-with?) (pop pop 0) if) `ends-valid? defp
+ (|s p| s p s len p len >= (closes-with?) (pop pop 0) branch) `ends-valid? defp
 
  ### def ends?
  (string suffix -- bool : "Return 1 when `string` ends with `suffix`.")
@@ -115,7 +115,7 @@
   "Return the index of `needle`'s first occurrence in `string`, or the length of `string` when
    `needle` does not occur. Return 0 when `needle` is \"\".")
  ("str.index-of expects a string and a string needle" checked-pair
-  dup len 0 = (pop pop 0) (split first len) if) `index-of def
+  (len 0 =) (pop pop 0) (split first len) if) `index-of def
 
  ### defp replace-valid
  (string needle replacement -- string : "Replace occurrences in validated strings.")
@@ -133,7 +133,7 @@
  ("str.repeat expects a string and an integer count" checked-string-int
   dup 0 >=
   `domain error.new "str.repeat requires a nonnegative count" error.with-message assert
-  over len 0 > over 0 > and
+  (0 > swap len 0 > and)
   (over len * take)
   (pop pop "")
   if) `repeat def

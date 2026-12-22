@@ -857,7 +857,7 @@ test "fs: the live-operation quota is released after each operation" {
     try scratch.write("big", big);
     try runCase(options, .{ .worker_pool = 2 },
         \\(`root "big" fs.read-bytes len) @spawn (`root "big" fs.read-bytes len) @spawn
-        \\pair (task.await) each (dup `ok has? (pop `ok) (`err at `data at `reason at) if) each
+        \\pair (task.await) each ((`ok has?) (pop `ok) (`err at `data at `reason at) if) each
         \\(`ok match?) all?
         \\`root "file" fs.read-text
     , .{ .stack = "1 \"x\"" });
@@ -1018,7 +1018,7 @@ test "fs: direct writer finalization joins admitted chunks" {
         try runCase(scratch.filesystem(), config, "`root \"raced\" fs.open-writer `writer set writer [65] fs.write-chunk " ++
             "32 range (pop (writer [66] fs.write-chunk 1) @spawn) each `tasks set " ++
             "writer fs.commit-file tasks " ++
-            "(task.await dup `ok has? (`ok at first) " ++
+            "(task.await (`ok has?) (`ok at first) " ++
             "(`err at `kind at `io match? {kind user msg \"unadmitted write error\"} assert 0) if) each " ++
             "sum 1 + `root \"raced\" fs.read-bytes len =", .{ .stack = "1" });
         try scratch.expectNoStaging(".");
@@ -1065,6 +1065,6 @@ test "fs: concurrent symlink replacement cannot escape retained roots" {
         thread.join();
     }
     try expectStack(.{ .roots = &.{.{ .name = "root", .absolute_path = root_path }} }, "100 ((`root \"pointer/file\" fs.read-text) @attempt " ++
-        "dup `ok has? (`ok at first \"inside\" match? {kind user msg \"confined content\"} assert) " ++
+        "(`ok has?) (`ok at first \"inside\" match? {kind user msg \"confined content\"} assert) " ++
         "(`err at `kind at `io match? {kind user msg \"portable race failure\"} assert) if) times", "");
 }

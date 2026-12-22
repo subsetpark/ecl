@@ -32,7 +32,7 @@
  ### def write
  (text path -- : "Create or replace a working-directory-relative text file.")
  (|text path|
-  `cwd path text `cwd path fs.exists? (fs.replace-text) (fs.create-text) if) `write def
+  `cwd path text `cwd path fs.exists? (fs.replace-text) (fs.create-text) branch) `write def
 
  ### def exists?
  (path -- bool : "Report whether a working-directory-relative entry exists.")

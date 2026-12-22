@@ -742,7 +742,7 @@ test "binding: every word resolves against the definitions current when it runs"
         // and every later one.
         .{
             .name = "iteration sees a redefinition",
-            .source = "((1) `x def) `m @defm (dup 1 = (((2) `x def) `m @defm) () if pop m.x) `q set " ++
+            .source = "((1) `x def) `m @defm ((1 =) (((2) `x def) `m @defm) () if pop m.x) `q set " ++
                 "[1 2] q each",
             .expected = "[2 2]",
         },
@@ -762,7 +762,7 @@ test "binding: every word resolves against the definitions current when it runs"
         .{ .name = "cleave over literals", .source = "1 2 (+) (*) bi 1 2 (+) (*) (-) tri", .expected = "3 2 3 2 -1" },
         .{
             .name = "a resolved word sees a later redefinition",
-            .source = "((1) `x def) `m @defm (dup 1 = (((2) `x def) `m @defm) () if pop m.x) `q set " ++
+            .source = "((1) `x def) `m @defm ((1 =) (((2) `x def) `m @defm) () if pop m.x) `q set " ++
                 "0 q apply [1 2] q each",
             .expected = "1 [2 2]",
         },
@@ -856,8 +856,8 @@ test "binding: a module's definitions are published together when it is sealed" 
     try support.expectStacks(&.{
         .{
             .name = "forward and mutual",
-            .source = "(( n -- b ) (dup 0 = (pop 1) (1 - odd?) if) `even? def " ++
-                "( n -- b ) (dup 0 = (pop 0) (1 - even?) if) `odd? def) `parity @defm 4 parity.even? 3 parity.even?",
+            .source = "(( n -- b ) ((0 =) (pop 1) (1 - odd?) if) `even? def " ++
+                "( n -- b ) ((0 =) (pop 0) (1 - even?) if) `odd? def) `parity @defm 4 parity.even? 3 parity.even?",
             .expected = "1 0",
         },
         .{

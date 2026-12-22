@@ -63,8 +63,8 @@ test "word cells: a session definition may refer to a word defined later" {
     try expectOk(&runtime, "(2) `later def");
     try expectStack(&runtime, "early", "3");
     // Two session words may call each other.
-    try expectOk(&runtime, "(dup 0 = (pop 1) (1 - odd?) if) `even? def");
-    try expectOk(&runtime, "(dup 0 = (pop 0) (1 - even?) if) `odd? def");
+    try expectOk(&runtime, "((0 =) (pop 1) (1 - odd?) if) `even? def");
+    try expectOk(&runtime, "((0 =) (pop 0) (1 - even?) if) `odd? def");
     try expectStack(&runtime, "4 even? 3 even?", "1 0");
 }
 
@@ -88,7 +88,7 @@ test "word cells: an unresolved word in a body fails where it is reached" {
     try expectErrorContains(&runtime, "m.g", &.{ "kind undefined-word", "word missing", "trace (`missing `m.g)", "scope module" });
     try std.testing.expectEqualStrings("ran\nran\n", output.written());
     // A branch that is not taken never reaches its word.
-    try expectOk(&runtime, "(1 (2) (missing) if) `h def");
+    try expectOk(&runtime, "(1 (2) (missing) branch) `h def");
     try expectStack(&runtime, "h", "2");
 }
 

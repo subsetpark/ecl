@@ -104,10 +104,10 @@ test "embedded prelude exposes source bodies and derived dataflow" {
         },
         .{
             .name = "derived control and scalar",
-            .source = "1 (7) when 0 (8) when 0 (9) unless 1 (10) unless " ++
+            .source = "1 (0 >) (pop 7) when 0 (0 >) (8) when 0 (0 >) (pop 9) unless 1 (0 >) (10) unless " ++
                 "3 [1 (10) 3 (30) (90)] case (foo) first [foo (70) (90)] case " ++
                 "-5 signum 0 signum 3 signum 5 1 4 clamp",
-            .expected = "7 9 30 70 -1 0 1 4",
+            .expected = "7 0 9 1 30 70 -1 0 1 4",
         },
         .{
             .name = "case-with dispatches on a key and keeps the subject",
