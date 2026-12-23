@@ -25,7 +25,7 @@
 
  ### defp poppable?
  (parts -- bool : "Return 1 when the last retained component is real rather than a leading `..`.")
- (dup len 0 > (last ".." match? not) (pop 0) if) `poppable? defp
+ ((len 0 >) (last ".." match? not) (pop 0) if) `poppable? defp
 
  ### defp pop-component
  (parts -- parts : "Drop the last retained component.")
@@ -38,14 +38,14 @@
  ### defp parent-step
  (state -- state :
   "Apply one `..` component: pop a real component, clamp at an absolute root, or retain it.")
- (dup `parts at dup poppable?
+ (dup `parts at (poppable?)
   (pop-component `parts swap put)
-  (pop dup `absolute at () (".." append-part) if)
+  (pop (`absolute at) () (".." append-part) if)
   if) `parent-step defp
 
  ### defp clean-step
  (state part -- state : "Apply one raw component to the normalized component list.")
- (dup skip-component? (pop) (dup ".." match? (pop parent-step) (append-part) if) if) `clean-step
+ ((skip-component?) (pop) ((".." match?) (pop parent-step) (append-part) if) if) `clean-step
  defp
 
  ### def normalize
@@ -60,8 +60,8 @@
   over `absolute swap `parts [] 4 pack dict.from-kvs
   swap (clean-step) fold
   `parts at "/" str.join
-  swap ("/" swap cat) () if
-  dup "" match? (pop ".") () if) `normalize def
+  swap ("/" swap cat) () branch
+  ("" match?) (pop ".") () if) `normalize def
 
  ### def join
  (segments -- path :
@@ -80,23 +80,23 @@
    `dirname` of `/a` is `/`.")
  ("path.dirname expects a string path" checked
   "/" str.split
-  dup len 1 =
+  (len 1 =)
   (pop ".")
   (pop-component "/" str.join "/" cat normalize)
   if) `dirname def
 
  ### defp strip-trailing-slashes
  (path -- path : "Remove every trailing slash.")
- (dup "/" str.ends? (pop-component strip-trailing-slashes) () if) `strip-trailing-slashes defp
+ (("/" str.ends?) (pop-component strip-trailing-slashes) () if) `strip-trailing-slashes defp
 
  ### def basename
  (path -- name :
   "Return the last element after trailing slashes are removed: `/` for a path of only slashes and
    `.` for an empty path.")
  ("path.basename expects a string path" checked
-  dup "" match?
+  ("" match?)
   (pop ".")
-  (strip-trailing-slashes dup "" match? (pop "/") ("/" str.split last) if)
+  (strip-trailing-slashes ("" match?) (pop "/") ("/" str.split last) if)
   if) `basename def
 
  ### def extension
@@ -106,7 +106,7 @@
    `a.`.")
  ("path.extension expects a string path" checked
   "/" str.split last "." str.split
-  dup len 1 =
+  (len 1 =)
   (pop "")
   (last "." swap cat)
   if) `extension def
@@ -117,7 +117,7 @@
    yield an empty list; retained leading `..` components remain; absoluteness is observable only
    through `absolute?`.")
  ("path.components expects a string path" checked normalize
-  dup "." match? (pop []) ("/" str.split ("" match? not) filter) if) `components def
+  ("." match?) (pop []) ("/" str.split ("" match? not) filter) if) `components def
 
  ### defp valid-component?
  (component -- bool : "Test one component of the canonical `fs` grammar.")
@@ -130,8 +130,8 @@
    components separated by single slashes with no `.`, `..`, or NUL component and no leading or
    trailing slash. This predicate never normalizes; normalize first when accepting untrusted text.")
  ("path.valid-relative? expects a string path" checked
-  dup "." match?
+  ("." match?)
   (pop 1)
-  (dup "" match? (pop 0) ("/" str.split (valid-component?) all?) if)
+  (("" match?) (pop 0) ("/" str.split (valid-component?) all?) if)
   if) `valid-relative? def
 ) `path @defm

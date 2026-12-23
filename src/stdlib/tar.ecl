@@ -10,9 +10,10 @@
  (stage member -- stage :
   "Create one validated member beneath the stage: a directory, or a file and its missing parents.")
  (|stage member|
-  stage member `path at dup path.dirname member `kind at `directory match? (pop) (nip) if fs.mkdirs
+  stage member `path at dup path.dirname member `kind at `directory match? (pop) (nip) branch
+  fs.mkdirs
   stage member `path at member `bytes at
-  member `kind at `file match? (fs.create-bytes) (pop pop pop) if
+  member `kind at `file match? (fs.create-bytes) (pop pop pop) branch
   stage) `install defp
 
  ### defp publish

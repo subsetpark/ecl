@@ -17,7 +17,7 @@
   segment len 0 >
   segment "." match? not and
   segment ".." match? not and
-  segment dup "**" match?
+  segment ("**" match?)
   (pop 1)
   ("**" str.contains? not)
   if
@@ -25,11 +25,11 @@
 
  ### defp glob-valid?
  (candidate -- bool : "Return 1 for a nonempty portable package-relative glob.")
- (dup str.str?
+ ((str.str?)
   (|candidate|
    candidate len 0 >
    candidate "\\" str.contains? not and
-   candidate dup len 2 >=
+   candidate (len 2 >=)
    (|text|
     text first "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" in?
     text 1 at \: = and)
@@ -41,7 +41,7 @@
 
  ### defp source-globs-valid?
  (candidate -- bool : "Return 1 for a list of distinct portable source globs.")
- (dup type `list match?
+ ((type `list match?)
   (|candidate|
    candidate (glob-valid?) all?
    candidate distinct len candidate len = and)
@@ -65,7 +65,7 @@
  (|source|
   source type `dict match?
   `type error.new "a package source is a dict" error.with-message assert
-  source dup `kind at `archive match? (archive-source?) (git-source?) if
+  source (`kind at `archive match?) (archive-source?) (git-source?) if
   `domain error.new "a source is an archive URL or Git URL and full lowercase commit ID"
   error.with-message assert
   source `url at pkg.name.url?
@@ -75,7 +75,7 @@
  ### def write-source
  (source -- text : "Render a validated source in canonical field order.")
  (pkg.manifest.validate-source
-  dup `kind at `archive match?
+  (`kind at `archive match?)
   (`url at str wrap "{{kind archive url {}}}" str.format)
   ((`url at str) (`commit at str) bi pair
    "{{kind git url {} commit {}}}" str.format)

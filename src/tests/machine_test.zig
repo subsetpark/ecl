@@ -80,7 +80,7 @@ test "twenty-thousand-deep named recursion remains flat" {
     var runtime = try session.Session.init(runtime_heap.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
     const source =
-        "(dup 0 > (1 - countdown) (pop) if) `countdown def " ++
+        "((0 >) (1 - countdown) (pop) if) `countdown def " ++
         "20000 countdown";
     try std.testing.expect((try runtime.runUnit("countdown.ecl", source)) == .ok);
     try std.testing.expectEqual(@as(usize, 0), runtime.stackItems().len);
@@ -139,7 +139,7 @@ test "errors: lazy trace is innermost-first and retains recursive activations" {
     var runtime = try session.Session.init(runtime_heap.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
     const source =
-        "(dup 0 > (1 - f pop) (pop missing) if) `f def 1 f";
+        "((0 >) (1 - f pop) (pop missing) if) `f def 1 f";
     const failure = (try runtime.runUnit("recursive.ecl", source)).err;
     defer runtime.release(failure);
     const trace = try field(allocator, failure, "trace");
@@ -734,9 +734,9 @@ test "trace sites record each call and helpers report at their caller" {
     // A tail-recursive helper holds one call site, however deep it runs.
     try expectReportedAt(
         &runtime,
-        "(dup 0 = ({kind t} raise) (1 - countdown) if) helper `countdown def 100000 countdown",
+        "((0 =) ({kind t} raise) (1 - countdown) if) helper `countdown def 100000 countdown",
         1,
-        76,
+        74,
     );
     // A helper keeps its mark through module construction.
     try expectReportedAt(&runtime, "((0 {kind t} assert) helper `check def) `checks @defm checks.check", 1, 55);

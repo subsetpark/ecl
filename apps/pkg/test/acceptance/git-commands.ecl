@@ -7,7 +7,7 @@
  ### defp forwarded
  (-- env : "Forward only the startup settings the installed application reads.")
  ({} ["ECL_CACHE" "XDG_CACHE_HOME" "HOME" "TMPDIR" "ECL_GIT_CA_FILE" "ECL_PATH" "ECL_WORKERS"]
-  (|acc name| acc name name pkg.project.environment dup empty? (pop pop) (put) if) fold)
+  (|acc name| acc name name pkg.project.environment (empty?) (pop pop) (put) if) fold)
  `forwarded defp
 
  ### defp invoke

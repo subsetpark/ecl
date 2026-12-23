@@ -4,8 +4,8 @@
  ### defp optional
  (result -- bytes :
   "Treat unavailable optimization inputs as misses while preserving cancellation.")
- (dup result.ok? (`ok at first)
-  (`err at dup `kind at `io match? (pop []) (raise) if) if) `optional defp
+ ((result.ok?) (`ok at first)
+  (`err at (`kind at `io match?) (pop []) (raise) if) if) `optional defp
 
  ### defp installed-read
  (context hash -- bytes : "Read an archive the previous installation kept.")
@@ -36,7 +36,7 @@
   "Fill one missing artifact from the optional cache or source.")
  (|bytes context requirement|
   bytes empty?
-  context requirement pair (cache-or-network) cat bytes () cons if) `cached-or-network defp
+  context requirement pair (cache-or-network) cat bytes () cons branch) `cached-or-network defp
 
  ### defp cache-or-network
  (context requirement -- bytes : "Require exact bytes even when a shared cache is present.")
@@ -47,7 +47,7 @@
  ### defp network-if-empty
  (bytes context requirement -- bytes : "Fetch only an artifact unavailable from local inputs.")
  (|bytes context requirement|
-  bytes empty? context requirement pair (network) cat bytes () cons if) `network-if-empty defp
+  bytes empty? context requirement pair (network) cat bytes () cons branch) `network-if-empty defp
 
  ### defp pin
  (context requirement -- bytes :
@@ -72,5 +72,5 @@
  (bytes context requirement -- bytes :
   "Reuse an already pinned artifact or materialize it exactly once.")
  (|bytes context requirement|
-  bytes empty? context requirement pair (pin) cat bytes () cons if) `pin-if-empty defp
+  bytes empty? context requirement pair (pin) cat bytes () cons branch) `pin-if-empty defp
 ) `pkg.obtain @defm

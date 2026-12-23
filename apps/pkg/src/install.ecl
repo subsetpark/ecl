@@ -23,7 +23,7 @@
  (|context manifest update|
   context `project at "ecl.lock" fs.exists? update not and
   context `project at manifest pair (existing-lock) cat
-  context manifest pair (resolve) cat if) `selection def
+  context manifest pair (resolve) cat branch) `selection def
 
  ### def start
  (project offline -- context :
@@ -53,7 +53,7 @@
 
  ### defp replace
  (directory path -- : "Remove an installed tree, if there is one.")
- (dup2 fs.exists? (fs.remove-tree) (pop pop) if) `replace defp
+ ((fs.exists?) (fs.remove-tree) (pop pop) if) `replace defp
 
  ### def finish
  (context manifest-text lock-text -- :

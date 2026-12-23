@@ -205,7 +205,7 @@ test "stdlib: a body refers to a word of an unregistered module without loading 
         },
         .{
             .name = "an applied quotation binds without loading",
-            .source = "5 0 (result.nope) (1 +) if",
+            .source = "5 0 (result.nope) (1 +) branch",
             .expected = "6",
         },
     });

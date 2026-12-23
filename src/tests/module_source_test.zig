@@ -331,7 +331,7 @@ test "module: privacy module-body contract top-level private and qualified trace
     // A word that resolves to nothing fails where it is reached.
     try expectOk(&runtime, "(( -- n ) (missing) `boom def) `trace-module @defm");
     try expectErrorContains(&runtime, "trace-module.boom", &.{ "kind undefined-word", "word missing" });
-    try expectOk(&runtime, "(( n -- n ) (dup 0 > (1 - f 1 +) (pop missing) if) `f def) `recursive @defm");
+    try expectOk(&runtime, "(( n -- n ) ((0 >) (1 - f 1 +) (pop missing) if) `f def) `recursive @defm");
     try expectErrorContains(&runtime, "2 recursive.f", &.{"trace (`missing `recursive.f `recursive.f `recursive.f)"});
 }
 
@@ -420,7 +420,7 @@ test "module: effect shape cross-home contract and same-home TCO" {
     try expectOk(&runtime, "((dup) `f def) `fine @defm");
     try expectErrorContains(&runtime, "((a -- b -- c) (dup) `f def) `bad @defm", &.{"kind domain"});
     try expectErrorContains(&runtime, "((a 1 -- b) (dup) `f def) `bad @defm", &.{"kind domain"});
-    try expectOk(&runtime, "(( n -- ) (dup 0 > (1 - countdown) (pop) if) `countdown def) `m @defm");
+    try expectOk(&runtime, "(( n -- ) ((0 >) (1 - countdown) (pop) if) `countdown def) `m @defm");
     try expectOk(&runtime, "20 m.countdown");
     try expectOk(&runtime, "20000 m.countdown");
     try expectErrorContains(&runtime, "(( a -- b c ) (dup +) `f def) `lies @defm 1 lies.f", &.{ "kind contract", "word lies.f" });

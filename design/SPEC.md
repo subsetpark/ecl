@@ -950,9 +950,9 @@ execution contexts:
 Three quotation-application behaviors exist:
 
 - **Inline**: the quotation runs on the current stack. The inline words
-  are `apply`, `dip`, `dip2`, `dip-n`, `both`, `if`, `when`, `unless`,
-  `case`, `times`, and `for`, and the action quotations of `cond`, `while`,
-  and `linrec`. `for` pushes each element before it runs its quotation, so
+  are `apply`, `dip`, `dip2`, `dip-n`, `both`, `branch`, `case`, `times`,
+  and `for`, and the action quotations of `if`, `when`, `unless`, `cond`,
+  `while`, and `linrec`. `for` pushes each element before it runs its quotation, so
   the values beneath the collection can hold running state:
   `0 0 [3 5 7] (|sum count x| sum x + count 1 +) for` leaves `15 3`. `for`
   places no contract on its quotation, and whatever each run consumes or
@@ -967,8 +967,8 @@ Three quotation-application behaviors exist:
   quotations run last to first, each consuming from the top of what the ones
   after it left, and their results replace everything consumed, in the order
   of the quotations; `bracket` is the spread of two quotations taken from
-  the stack. The test quotations of `cond`, `while`, and `linrec` run this
-  way too: a test may consume, rearrange, or add values; its top value must
+  the stack. The test quotations of `if`, `when`, `unless`, `cond`, `while`,
+  and `linrec` run this way too: a test may consume, rearrange, or add values; its top value must
   be a 0/1 boolean, and its complete result is discarded and the previous stack
   state is restored before control continues. That restore, like a cleave's
   return to the same inputs, is the combinator not consuming: what the
@@ -981,7 +981,19 @@ Three quotation-application behaviors exist:
   `fold`, `fold1`, `scan`, `lex-cmp-with`, `update`, `stencil`, `unfold`,
   `infra`, `@attempt`, `@spawn`, `@each`, and `@defm`.
 
-Tail calls are guaranteed: through word calls, `if`, and every combinator's
+`if` and `branch` both choose between two quotations. `if` takes a test
+quotation, so the values that the test reads stay on the stack for the chosen
+quotation: `5 (0 >) (10 *) (pop 0) if` leaves `50`. `branch` takes a boolean
+and consumes it, so it is the word for a condition whose inputs should not
+stay on the stack, such as a stored boolean or a comparison of locals:
+`(|n limit| n limit > ("over") ("under") branch)`. A test quotation could not
+refer to `n` or `limit`, because a local is not visible in a nested quotation.
+
+`if`, `cond`, `while`, and `linrec` report a bad test result in the same way, at
+the form that called the word. They raise `` `type `` when the top value is not a
+0/1 boolean, and `` `underflow `` when the stack holds no value to read.
+
+Tail calls are guaranteed: through word calls, `if`, `cond`, `branch`, and every combinator's
 documented tail position, iteration and tail recursion run in constant space
 and never exhaust a host call stack.
 
@@ -1209,7 +1221,7 @@ first element:
 
 ```ecl
 (collection (a -- b) -- collection) (body) `each def
-(bool (then: -- ...) (else: -- ...) -- ...) (body) `if def
+(bool (then: -- ...) (else: -- ...) -- ...) (body) `branch def
 ```
 
 The words `--`, `:`, and `...` are reserved against binding: they remain

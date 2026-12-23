@@ -78,7 +78,7 @@ const cases = [_]Case{
     .{ .name = "fold", .source = "0 [1 2 3] (+) fold" },
     .{ .name = "scan", .source = "0 [1 2 3] (+) scan" },
     .{ .name = "nip", .source = "1 2 nip" },
-    .{ .name = "when", .source = "1 (7) when" },
+    .{ .name = "when", .source = "1 (0 >) (7) when" },
     .{ .name = "wrap", .source = "1 wrap" },
     .{ .name = "pair", .source = "1 2 pair" },
     .{ .name = "last", .source = "[1 2 3] last" },
@@ -657,10 +657,10 @@ test "promoted Zig CLI behavior matches the reference snapshot" {
         \\stderr:
         \\<empty>
         \\=== when ===
-        \\source: 1 (7) when
+        \\source: 1 (0 >) (7) when
         \\exit: 0
         \\stdout:
-        \\7
+        \\1 7
         \\stderr:
         \\<empty>
         \\=== wrap ===
@@ -917,7 +917,7 @@ test "promoted Zig CLI behavior matches the reference snapshot" {
         \\stdout:
         \\<empty>
         \\stderr:
-        \\{kind parse msg "csv: malformed quoting at record 1, column 1" word raise trace (`raise `csv.refuse `csv.misquoted `csv.unclosed `csv.checked `csv.fielded `csv.separated `csv.quoted `csv.lexed `csv.tail `csv.finished `csv.parse) data {source "<stdlib:csv>" line 12 col 60 sites ({source "<stdlib:csv>" line 12 col 60} {source "<stdlib:csv>" line 36 col 92} {source "<stdlib:csv>" line 41 col 11} {source "<stdlib:csv>" line 64 col 19} {source "<stdlib:csv>" line 75 col 39} {source "<stdlib:csv>" line 81 col 81} {source "<stdlib:csv>" line 86 col 54} {source "<stdlib:csv>" line 90 col 26} {source "<stdlib:csv>" line 120 col 67} {source "<stdlib:csv>" line 124 col 2} {source "<stdlib:csv>" line 147 col 15} {source "<command>" line 1 col 7})}}
+        \\{kind parse msg "csv: malformed quoting at record 1, column 1" word raise trace (`raise `csv.refuse `csv.misquoted `csv.unclosed `csv.checked `csv.fielded `csv.separated `csv.quoted `csv.lexed `csv.tail `csv.finished `csv.parse) data {source "<stdlib:csv>" line 12 col 60 sites ({source "<stdlib:csv>" line 12 col 60} {source "<stdlib:csv>" line 36 col 92} {source "<stdlib:csv>" line 41 col 11} {source "<stdlib:csv>" line 64 col 19} {source "<stdlib:csv>" line 75 col 39} {source "<stdlib:csv>" line 81 col 81} {source "<stdlib:csv>" line 86 col 54} {source "<stdlib:csv>" line 90 col 26} {source "<stdlib:csv>" line 120 col 71} {source "<stdlib:csv>" line 124 col 2} {source "<stdlib:csv>" line 147 col 15} {source "<command>" line 1 col 7})}}
         \\=== json parse ===
         \\source: "{\"a\":[1,null,true]}" json.parse
         \\exit: 0

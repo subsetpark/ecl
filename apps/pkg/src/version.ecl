@@ -54,7 +54,7 @@
  ### defp identifiers
  (candidate -- identifiers :
   "Return the dot-separated prerelease identifiers, or an empty list when none are present.")
- (hyphen-parts dup len 1 = (pop []) (rest "-" str.join "." str.split) if) `identifiers defp
+ (hyphen-parts (len 1 =) (pop []) (rest "-" str.join "." str.split) if) `identifiers defp
 
  ### def validate
  (candidate -- parts : "Validate a version and return [core-fields prerelease-identifiers].")
@@ -78,7 +78,7 @@
 
  ### defp field-cmp
  (left right -- order : "Compare two validated decimal fields by numeric value.")
- (over len over len = (cmp) (swap len swap len cmp) if) `field-cmp defp
+ ((over len over len =) (cmp) (swap len swap len cmp) if) `field-cmp defp
 
  ### defp core-cmp
  (left right -- order : "Compare validated major, minor, and patch fields in order.")
@@ -87,8 +87,8 @@
  ### defp identifier-cmp
  (left right -- order :
   "Compare two prerelease identifiers. Numeric identifiers sort before nonnumeric identifiers.")
- ([(digits? swap digits? =) (over digits? (field-cmp) (cmp) if)
-   (over digits? (pop pop -1) (pop pop 1) if)]
+ ([(digits? swap digits? =) ((over digits?) (field-cmp) (cmp) if)
+   ((over digits?) (pop pop -1) (pop pop 1) if)]
   cond) `identifier-cmp defp
 
  ### defp prerelease-cmp
@@ -104,7 +104,7 @@
  ### defp version-cmp
  (left right -- order : "Compare validated versions by core, then prerelease.")
  (over first over first core-cmp
-  dup 0 = (pop swap 1 at swap 1 at prerelease-cmp) (nip nip) if) `version-cmp defp
+  (0 =) (pop swap 1 at swap 1 at prerelease-cmp) (nip nip) if) `version-cmp defp
 
  ### def less?
  (left right -- bool :
@@ -113,7 +113,7 @@
 
  ### defp keep-larger
  (accumulated candidate -- accumulated : "Return the entry with higher version precedence.")
- (over 1 at over 1 at version-cmp -1 = (nip) (pop) if) `keep-larger defp
+ ((over 1 at over 1 at version-cmp -1 =) (nip) (pop) if) `keep-larger defp
 
  ### def max
  (versions -- version :

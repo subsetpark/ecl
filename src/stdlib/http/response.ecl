@@ -13,35 +13,35 @@
 
  ### defp status?
  (value -- bool : "Return 1 for an int in 100...599.")
- (dup type `int match? (dup 100 >= swap 599 <= and) (pop 0) if) `status? defp
+ ((type `int match?) (dup 100 >= swap 599 <= and) (pop 0) if) `status? defp
 
  ### defp header-values?
  (value -- bool : "Return 1 for a string or a list of strings.")
- (dup str.str? (pop 1) (dup type `list match? ((str.str?) all?) (pop 0) if) if) `header-values? defp
+ ((str.str?) (pop 1) ((type `list match?) ((str.str?) all?) (pop 0) if) if) `header-values? defp
 
  ### defp header-pair?
  (pair -- bool : "Return 1 for a [name values] entry with a string name.")
- (dup first str.str? (1 at header-values?) (pop 0) if) `header-pair? defp
+ ((first str.str?) (1 at header-values?) (pop 0) if) `header-pair? defp
 
  ### defp headers?
  (value -- bool : "Return 1 for a dict from string names to header values.")
- (dup type `dict match? (dict.pairs (header-pair?) all?) (pop 0) if) `headers? defp
+ ((type `dict match?) (dict.pairs (header-pair?) all?) (pop 0) if) `headers? defp
 
  ### defp byte?
  (value -- bool : "Return 1 for an int in 0...255.")
- (dup type `int match? (dup 0 >= swap 255 <= and) (pop 0) if) `byte? defp
+ ((type `int match?) (dup 0 >= swap 255 <= and) (pop 0) if) `byte? defp
 
  ### defp body?
  (value -- bool : "Return 1 for a string or a byte list.")
- (dup str.str? (pop 1) (dup type `list match? ((byte?) all?) (pop 0) if) if) `body? defp
+ ((str.str?) (pop 1) ((type `list match?) ((byte?) all?) (pop 0) if) if) `body? defp
 
  ### def valid?
  (value -- bool :
   "Return 1 for a response dictionary: exactly `` `status ``, `` `headers ``, and `` `body ``, with
    an integer status in `100...599`, a headers dictionary from string names to a string or a list of
    strings, and a string or byte-list body. Return 0 for any other value; `valid?` never raises.")
- (dup type `dict match?
-  (dup [status headers body] dict.keys-exactly?
+ ((type `dict match?)
+  (([status headers body] dict.keys-exactly?)
    (dup `status at status? over `headers at headers? and over `body at body? and nip)
    (pop 0)
    if)
@@ -107,9 +107,9 @@
   "Return the entry's values as a list when its name matches `name` regardless of case, and ()
    otherwise.")
  (over first str.lower swap str.lower match?
-  (1 at dup str.str? (wrap) () if)
+  (1 at (str.str?) (wrap) () if)
   (pop ())
-  if) `values-of defp
+  branch) `values-of defp
 
  ### def header
  (response name -- values :
@@ -150,10 +150,10 @@
    or a value of another kind, raises `` `type ``.")
  (dup header-values? "http.response.with-header expects a string or a list of strings" type-error
   assert
-  dup str.str? (wrap) () if
+  (str.str?) (wrap) () if
   swap checked-name
   (|response value name|
-   response checked `headers at name dup2 has? (at dup str.str? (wrap) when) (pop pop ())
+   response checked `headers at name (has?) (at (str.str?) (wrap) when) (pop pop ())
    if value cat
    response `headers at name rolldown put
    response `headers rolldown put)

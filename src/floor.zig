@@ -298,6 +298,27 @@ pub fn copyInputs(fiber: *Fiber, top: usize, count: usize) error{OutOfMemory}!vo
     for (top - count..top) |position| try fiber.pushBorrowed(fiber.stack.items[position]);
 }
 
+/// Begins a test that the running evaluation runs itself, over copies of its
+/// `consumed` inputs. A hard floor beneath the copies protects the caller's
+/// values. Returns the base of the floor that `endTest` restores, which must
+/// be a hard floor.
+pub fn beginTest(fiber: *Fiber, consumed: usize) error{OutOfMemory}!usize {
+    std.debug.assert(fiber.floor.soft == null);
+    const depth = fiber.stack.items.len;
+    try copyInputs(fiber, depth, consumed);
+    const beneath = fiber.floor.base;
+    fiber.floor.set(depth, null);
+    return beneath;
+}
+
+/// Ends the test that `beginTest` began, and returns the number of values
+/// that the test left.
+pub fn endTest(fiber: *Fiber, beneath: usize) usize {
+    const left = fiber.stack.items.len - fiber.floor.base;
+    fiber.floor.set(beneath, null);
+    return left;
+}
+
 /// Removes the `count` values beneath the top `kept` values, and closes the
 /// gap. Both counts come from a quotation's summary, which a constant
 /// bounds, so this is not user-sized work.

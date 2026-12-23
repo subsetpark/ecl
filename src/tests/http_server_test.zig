@@ -525,7 +525,7 @@ test "http server: the read deadline answers 408 and closes" {
 const gate_prelude = "(l2 net.accept) @spawn `gate set";
 const gate_rows =
     "\"/slow\" (pop gate task.await pop {status 200 headers {} body \"slow\"}) " ++
-    "\"/probe\" (pop gate 0 task.await-for `ok has? (\"terminal\") (\"active\") if {status 200 headers {} body \"\"} `body rolldown put) ";
+    "\"/probe\" (pop gate 0 task.await-for `ok has? (\"terminal\") (\"active\") branch {status 200 headers {} body \"\"} `body rolldown put) ";
 
 test "http server: max-in-flight stops accepting until a request completes" {
     // With one acceptor, the probe waits in the backlog behind the slow request

@@ -10,7 +10,7 @@
 
 ### def assert
 (bool error -- : "Raise `error` unless `bool` is 1.")
-(swap (pop) (raise) if) helper `assert def
+(swap (pop) (raise) branch) helper `assert def
 
 ### def at-path
 (ds path -- x : "Follow `path` through `ds` via `at`; an empty path returns `ds` unchanged.")
@@ -83,11 +83,13 @@
 (dup first swap rest) `uncons def
 
 ### def unless
-(bool else -- ... : "Call `else` when the condition is 0.")
+(... test else -- ... :
+ "Evaluate `test` and then restore any consumed elements. Evaluate `else` when `test` pushes 0.")
 (() swap if) `unless def
 
 ### def when
-(bool then -- ... : "Call `then` when the condition is 1.")
+(... test then -- ... :
+ "Evaluate `test` and then restore any consumed elements. Evaluate `then` when `test` pushes 1.")
 (() if) `when def
 
 ### def wrap
@@ -99,9 +101,9 @@
  "Concurrently apply `q` to each element of `list`, each application in a fresh unit.")
 (|list quotation|
  quotation type `list match?
- ({kind type msg "@each expected a list for its quotation" word @each} raise) unless
+ () ({kind type msg "@each expected a list for its quotation" word @each} raise) branch
  list type `list match?
- ({kind type msg "@each expected a list for its operand" word @each} raise) unless
+ () ({kind type msg "@each expected a list for its operand" word @each} raise) branch
  list quotation (|element quotation| element quotation (apply) cons cons @spawn) cons each
  # Await in program order. The first failure, or a child that leaves other
  # than one value, stops the walk; every task is then cancelled and joined
@@ -112,8 +114,8 @@
   (dup len range
    (|task index|
     index task task.await
-    dup `ok has? (`err at raise) unless
-    `ok at dup len 1 =
+    (`ok has?) (`err at raise) unless
+    `ok at (len 1 =)
     (nip first)
     (pop
      (|index|
@@ -123,7 +125,7 @@
     if)
    zip-with)
   cons @attempt
-  dup `ok has?
+  (`ok has?)
   (nip `ok at first)
   (swap dup (task.cancel) for (task.await pop) for `err at raise)
   if)
@@ -200,7 +202,7 @@ def
   lies from zero below its radix even for negative values. A value beyond the radices' capacity
   keeps only its low digits. Values pervade.")
 (|x rs|
- rs (dup type `int match? (0 >) (pop 0) if) all?
+ rs ((type `int match?) (0 >) (pop 0) if) all?
  {kind domain msg "to-digits radices must be positive integers"} assert
  x [] pair rs reverse
  (|st r|
@@ -239,9 +241,9 @@ def
   apply for the first case that matches. A matching action is called with `x` consumed.
 
   `else` is obligatory and is applied when no case matches, with `x` still on the stack.")
-(dup type `list match?
+((type `list match?)
  # A case table is [key action ... else]: nonempty and odd in length.
- (dup len dup 0 > swap 2 mod 1 = and
+ ((len dup 0 > swap 2 mod 1 = and)
   ((|subject clauses|
 
     # The subject stays below the selected action; a matched key drops it
@@ -261,7 +263,7 @@ def
     subject find
     dup clauses len 2 div =
     rollup at
-    swap (nip) unless
+    swap () (nip) branch
     apply)
    apply)
   (pop pop {kind shape msg "case requires a nonempty odd clause list ending in else"} raise)
@@ -291,5 +293,5 @@ def
  0 ds base ds len base type `list match?
  (|b n| b len n = {kind shape msg "from-digits needs one radix per digit"} assert b)
  (|b n| b wrap n take)
- if
+ branch
  zip (|acc p| acc p 1 at * p 0 at +) fold) `from-digits def

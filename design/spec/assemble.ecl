@@ -12,7 +12,7 @@
 
 ### def root-prefix
 (root -- prefix : "The build root with exactly one trailing separator.")
-(dup "/" str.ends? () ("/" cat) if) `root-prefix def
+(("/" str.ends?) () ("/" cat) if) `root-prefix def
 
 ### def relativize-absolute
 (root path -- path : "Strip the build root prefix from an absolute path beneath it.")
@@ -24,7 +24,7 @@
 (root path -- path :
  "Strip the build root prefix from an absolute path, keep a relative one, and normalize the result
   into the canonical grammar `fs` accepts.")
-(dup path.absolute? (relativize-absolute) (nip) if path.normalize) `relativize def
+((path.absolute?) (relativize-absolute) (nip) if path.normalize) `relativize def
 
 ### def read-input
 (root path -- text : "Read one assembly input beneath the build root.")
@@ -38,7 +38,7 @@
   line "#" str.starts?
   ("##")
   ("")
-  if
+  branch
   line cat)
  each
  "\n" str.join) `embed-fragment def
@@ -90,11 +90,12 @@
 
 ### def write-output
 (output document -- : "Create or strictly replace the assembled output beneath the build root.")
-(|output document| `cwd output document `cwd output fs.exists? (fs.replace-text) (fs.create-text) if)
+(|output document| `cwd output document `cwd output fs.exists? (fs.replace-text) (fs.create-text)
+ branch)
 `write-output def
 
 args first args rest
-dup first "--check" match?
+(first "--check" match?)
 (rest (|root arguments| root arguments assemble-spec root check-output) apply)
 ((|root arguments| root arguments assemble-spec write-output) apply)
 if

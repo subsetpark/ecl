@@ -454,7 +454,7 @@ test "process: natural exit preserves backpressured output until readers drain" 
         "(({{executable \"{s}\" args (\"large\" \"16\" \"0\")}} proc.spawn dup proc.wait `kind at `exited match? {{kind user msg \"leader termination\"}} assert " ++
             "[] over 16 proc.read-stdout (dup len 0 >) (|p bytes chunk| p bytes chunk cat p 16 proc.read-stdout) while pop swap port.close " ++
             "[111] 16 take match? {{kind user msg \"natural-exit output preserved\"}} assert) " ++
-            "`delayed-drain test) `process.acceptance @defm tests first @test dup `ok has? (pop) (`err at raise) if",
+            "`delayed-drain test) `process.acceptance @defm tests first @test (`ok has?) (pop) (`err at raise) if",
         .{fixture_path},
     );
     defer allocator.free(program);

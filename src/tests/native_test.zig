@@ -100,7 +100,7 @@ test "native: instance ECL acceptance runs through language tests" {
         "(instanceprobe.resource [] port.open) @attempt `err at `kind at `domain match? " ++
         "{kind user msg \"instance capacity\"} assert p port.close) apply" ++
         ") `instance test) `native.acceptance @defm " ++
-        "tests first @test dup `ok has? (pop) (`err at raise) if");
+        "tests first @test (`ok has?) (pop) (`err at raise) if");
 }
 
 test "native: instance configuration state memory and resource budgets are isolated" {
@@ -436,7 +436,7 @@ test "native: exactly one concurrent caller claims an exchange result" {
         "x (port.result) cons @spawn `a set x (port.result) cons @spawn `b set " ++
         "a task.await `ra set b task.await `rb set " ++
         "ra `ok has? rb `ok has? + " ++
-        "ra `err has? (ra `err at `kind at) (rb `err at `kind at) if " ++
+        "ra `err has? (ra `err at `kind at) (rb `err at `kind at) branch " ++
         "x port.await x port.close p port.close portprobe.cleaned", "1 contract 1");
 }
 
@@ -1965,7 +1965,7 @@ test "native: competing broker acknowledgements have one winner under admission 
         "d (portprobe.acknowledge [] port.call) cons @spawn `left set " ++
         "d (portprobe.acknowledge [] port.call) cons @spawn `right set " ++
         "left task.await `a set right task.await `b set a `ok has? b `ok has? + " ++
-        "a `err has? (a `err at `kind at) (b `err at `kind at) if " ++
+        "a `err has? (a `err at `kind at) (b `err at `kind at) branch " ++
         "p portprobe.broker-status [] port.call p port.close portprobe.cleaned", "1 contract (acknowledged 1 1) 2");
 }
 
@@ -1988,8 +1988,8 @@ test "native: broker acknowledgement races explicit redelivery atomically" {
         "x portprobe.deliveries port.endpoint port.receive `value at `delivery at `d set x port.result pop x port.close " ++
         "d (portprobe.acknowledge [] port.call) cons @spawn `left set p (portprobe.redeliver [] port.call) cons @spawn `right set " ++
         "left task.await `a set right task.await `b set a `ok has? b `ok has? + " ++
-        "p portprobe.broker-status [] port.call a `ok has? ([acknowledged 1 1]) ([pending 2 1]) if match? " ++
-        "p port.close portprobe.cleaned a `ok has? (2) (3) if =", "1 1 1");
+        "p portprobe.broker-status [] port.call a `ok has? ([acknowledged 1 1]) ([pending 2 1]) branch match? " ++
+        "p port.close portprobe.cleaned a `ok has? (2) (3) branch =", "1 1 1");
 }
 
 test "native: storage cursors stream rows and position through registered operations" {
@@ -2091,7 +2091,7 @@ test "native: competing child result claims publish into exactly one task scope"
     for ([_]u32{ 1, 8 }) |workers| try expectPortProgramAtCapacity(workers, 2, 1, "portprobe.factory [] port.open `p set p portprobe.child [] port.begin `x set " ++
         "x (port.result) cons @spawn `a set x (port.result) cons @spawn `b set " ++
         "a task.await `ra set b task.await `rb set ra `ok has? rb `ok has? + " ++
-        "ra `err has? (ra `err at `kind at) (rb `err at `kind at) if " ++
+        "ra `err has? (ra `err at `kind at) (rb `err at `kind at) branch " ++
         "x port.close p port.close portprobe.cleaned", "1 contract 2");
 }
 
@@ -2257,7 +2257,7 @@ test "native: cooperative SDK resources build results and join cancellation thro
             "p port.close p port.close) apply " ++
             "instanceprobe.next 12065 = {kind user msg \"joined operation and resource retirement\"} assert " ++
             ") `cooperative test) `native.acceptance @defm " ++
-            "tests first @test dup `ok has? (pop) (`err at raise) if");
+            "tests first @test (`ok has?) (pop) (`err at raise) if");
     }
 }
 
@@ -2275,7 +2275,7 @@ test "native: cooperative SDK failed initialization joins reserved cleanup" {
         "instanceprobe.next 10065 = {kind user msg \"failed construction cleanup\"} assert " ++
         "instanceprobe.cooperative [] port.open port.close " ++
         ") `failed-construction test) `native.acceptance @defm " ++
-        "tests first @test dup `ok has? (pop) (`err at raise) if");
+        "tests first @test (`ok has?) (pop) (`err at raise) if");
 }
 
 test "native: cooperative descriptors reject mixed and unknown execution contracts" {
@@ -2318,7 +2318,7 @@ test "native: independent children consume initialization borrows before parent 
             "p instanceprobe.cooperative-child [] port.call p port.close " ++
             "dup instanceprobe.borrowed [] port.call 85 = {kind user msg \"independent cooperative child\"} assert port.close) apply " ++
             ") `initialization-borrow test) `native.acceptance @defm " ++
-            "tests first @test dup `ok has? (pop) (`err at raise) if");
+            "tests first @test (`ok has?) (pop) (`err at raise) if");
     }
 }
 
@@ -2335,12 +2335,12 @@ test "native: cooperative builders preserve scalars aggregates copies and cleare
         "dup first `answer at 1 at int 955 = {kind user msg \"character\"} assert " ++
         "1 at [7] match? {kind user msg \"copied input\"} assert port.close " ++
         ") `structured-message test) `native.acceptance @defm " ++
-        "tests first @test dup `ok has? (pop) (`err at raise) if");
+        "tests first @test (`ok has?) (pop) (`err at raise) if");
 }
 
 fn expectCooperativeAcceptance(program: []const u8) !void {
     const source = try std.fmt.allocPrint(std.testing.allocator, "(({s}) `scenario test) `native.acceptance @defm " ++
-        "tests first @test dup `ok has? (pop) (`err at raise) if", .{program});
+        "tests first @test (`ok has?) (pop) (`err at raise) if", .{program});
     defer std.testing.allocator.free(source);
     var inputs = try runtime_fixture.Fixture.init();
     defer inputs.deinit();

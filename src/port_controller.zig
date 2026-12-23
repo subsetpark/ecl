@@ -635,6 +635,18 @@ pub fn Lane(comptime Record: type, comptime mode: enum { operation, writer }, co
             pub fn requestCancellation(self: *Ticket) void {
                 self.entry().requestCancellation();
             }
+            /// Returns whether the running callback must stop, where
+            /// `resource_closed` states whether its resource has closed. A
+            /// resource sets its closed flag before it cancels each of its
+            /// operations. A callback that reads the flag in between returns
+            /// early, and a callback that has returned can no longer be
+            /// cancelled. Therefore this function cancels the operation itself
+            /// before it returns true, so an operation that stopped early never
+            /// completes as a success. The caller must hold the operation lock.
+            pub fn observeCancellation(self: *Ticket, resource_closed: bool) bool {
+                if (resource_closed) self.requestCancellation();
+                return self.isCancelled();
+            }
             pub fn cancel(self: *Ticket) void {
                 const node = self.entry();
                 const cell = node.owner();
@@ -1253,6 +1265,50 @@ test "native: cooperative groups join scope cancellation and unwind failed publi
     };
     for ([_]bool{ false, true }) |reject|
         try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{reject});
+}
+
+test "native: a callback that stops because its resource closed completes as cancelled" {
+    const Operation = struct {
+        mutex: std.Io.Mutex = .init,
+        ticket: *anyopaque,
+        commit_first: bool,
+        stopped: *bool,
+        fn initialize(self: *@This(), ticket: anytype, commit_first: bool, stopped: *bool) void {
+            self.* = .{ .ticket = @ptrCast(ticket), .commit_first = commit_first, .stopped = stopped };
+        }
+        fn deinit(_: *@This()) void {}
+        fn runnable(_: *@This()) bool {
+            return true;
+        }
+        // The resource has set its closed flag and has not yet cancelled this
+        // operation when the callback asks whether to stop.
+        fn execute(self: *@This(), running: *Running) void {
+            if (self.commit_first) std.debug.assert(running.beginCommit());
+            const ticket: *Queue.Ticket = @ptrCast(self.ticket);
+            std.Io.Threaded.mutexLockUncancelable(&self.mutex);
+            defer std.Io.Threaded.mutexUnlock(&self.mutex);
+            self.stopped.* = ticket.observeCancellation(true);
+        }
+        fn notify(_: *@This()) void {}
+        fn complete(_: *@This(), _: Completion) void {}
+        fn cancellation(_: *@This()) CallbackCancellation {
+            return .acknowledge;
+        }
+        fn cancelResource(_: *@This(), _: CancelAction) void {}
+        fn retire(_: *@This()) void {}
+        const Queue = Lane(@This(), .operation, .{ .deinit = deinit, .runnable = runnable, .execute = execute, .notifyOperation = notify, .completeResource = complete, .cancelPolicy = cancellation, .cancelResource = cancelResource, .retireOperation = retire });
+    };
+    for ([_]bool{ true, false }) |commit_first| {
+        var mutex: std.Io.Mutex = .init;
+        var stopped = false;
+        var lane = Operation.Queue.init(&mutex);
+        const ticket = (try lane.prepare(std.testing.allocator)).admit(1, .{ commit_first, &stopped }, Operation.initialize).?;
+        defer ticket.release();
+        try std.testing.expect(ticket.publish());
+        try std.testing.expect(lane.runNext());
+        try std.testing.expectEqual(!commit_first, stopped);
+        try std.testing.expectEqual(if (commit_first) ExecutionState.done else ExecutionState.cancelled, ticket.status());
+    }
 }
 
 test "native: committed lane invocation joins yielded retirement without cancellation relabeling" {

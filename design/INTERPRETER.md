@@ -1056,6 +1056,17 @@ because the caller's executable may hold the last reference to the callee.
 Combinators mark their documented tail positions (SPEC, *Application contexts*)
 in the same machinery.
 
+The words that run a test quotation (`if`, `cond`, `while`, and `linrec`) share
+one implementation of the test (`combinators.TestRun`). Each of them keeps the
+calling evaluation suspended beneath its application, even when that evaluation
+has no forms left (`machine.Fiber.beginKeepingCaller`). This has two effects.
+First, when a test does not leave a 0/1 boolean, the failure is reported at the
+form that called the word. Second, `if` and `cond` end their application once
+they have chosen a quotation, and the calling evaluation then calls that
+quotation itself, with the tail position and the tail authority that it had
+before the test. As a result, recursion through the last quotation of an `if` or
+a `cond` holds a constant number of frames.
+
 ### 7.5 An activation keeps a word's trace entry, call site, and attribution together
 
 An activation (`machine.Activation`) stores the word that the trace reports, the
@@ -1114,10 +1125,16 @@ a fixed-size table whose entries hold their quotations (`stack_summary.Cache`),
 and body summaries by definition (`stack_summary.Bodies`).
 
 Code that acts on a summary must leave the stack, the failures, and every
-enclosing floor exactly as the soft floor would have left them. Only a cleave or
-a spread uses summaries directly: when every quotation has one and the inputs
-are above the hard floor, each quotation runs in place over copies of its inputs
-(`CountedCleave`). The other measured words keep the soft floor, because reading
+enclosing floor exactly as the soft floor would have left them. A cleave, a
+spread, and the words that run a test use summaries directly. When every
+quotation of a cleave or a spread has a summary and the inputs are above the
+hard floor, each quotation runs in place over copies of its inputs
+(`CountedCleave`). When a test has a summary, it runs over copies of its inputs
+too (`combinators.placeTest`). However, a test does not consume its inputs, so an
+enclosing soft floor must not admit them. Therefore a test runs this way only
+when its inputs are already above the innermost floor. For the same reason, a
+quotation has no summary when it contains an `if` whose test reads deeper than
+its branches consume. The other measured words keep the soft floor, because reading
 a summary would cost as much as the admission that it replaces. §7.8 states the
 one effect that a program can detect.
 
@@ -1135,7 +1152,8 @@ from changing what a failure reports:
 
 1. Each flattened phrase begins with a guard, which runs the phrase as written
    when the list was flattened under an earlier publication, when the values
-   that the expansion takes are not above the floor, or when a tail application
+   that the expansion takes are not above the floor (for an `if`, when the
+   current floor is a soft floor), or when a tail application
    must receive the evaluation's tail authority. A guard never fails, so any
    failure is the one the written phrase would have reported.
 2. A record beside the flattened list (`flatten.Flattened`) states where each
@@ -1157,7 +1175,14 @@ spread that runs by its summaries, and a flattened cleave, spread, `above`, or
 quotation (`machine.Fiber.recheckFlattened` for a flattened phrase). When a
 publication occurs between two of its quotations, the phrase fails with `domain`
 rather than running on counts read under another publication, although the list
-as written, running over a soft floor, would not fail.
+as written, running over a soft floor, would not fail. A flattened
+`if` does not check the publication, because a definition made by an unrelated
+task must not make a conditional fail. Instead, its test runs above a hard floor
+over copies of its inputs, so no redefinition can change the caller's values. If
+a redefined word reads deeper than the summary states, it fails with
+`underflow`. If the test leaves a different number of values, the `if` fails
+with `domain`. A test that runs over copies of its inputs without being flattened
+fails in the same two ways.
 
 ### 7.9 A failure unwinds in bounded steps through one driver
 
@@ -1387,7 +1412,7 @@ registers (`kernel_numeric.ScalarProgram`) and run one block at a time through
 the typed kernels. It is compiled by the same walk (`lower.zig`) that computes a
 stack summary (§7.7), keeping a register for each value where a summary keeps
 only its position. Therefore a program accepts exactly the combinators over
-quotation literals that a summary reads, except `if`, and compiles each applied
+quotation literals that a summary reads, except `if` and `branch`, and compiles each applied
 quotation literal at the combinator's position, so a fault reports the quotation
 that the operation was written in. A source word cannot appear in a program,
 because nothing that a fault would report keeps the word's body alive.
@@ -1617,7 +1642,9 @@ controllers (§11.7).
    bounded scheduler steps for a descriptor that declares cooperative execution.
 4. **Cancellation.** Closing stops admission and cancels queued and active
    operations, and a lane is reused only after the callback has acknowledged
-   cancellation and returned.
+   cancellation and returned. When a callback is told that its resource has
+   closed, its operation is cancelled in the same step, so an operation that
+   stopped early never completes as a success (`Ticket.observeCancellation`).
 5. **Join.** The execution group publishes the terminal fact, releases its
    execution reference, and detaches the task-scope memberships only after every
    job has returned and every lane has been joined.

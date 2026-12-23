@@ -267,7 +267,7 @@ test "reflection failures are total" {
 /// Redefines one top-level name once per count. The definitions come from a
 /// word that recurses through an inline `if`, so that each definition is made
 /// at the session's top level.
-const redefinition_churn = "(dup 0 = (pop) ((1) `churned def 1 - churn) if) `churn def";
+const redefinition_churn = "((0 =) (pop) ((1) `churned def 1 - churn) if) `churn def";
 
 /// Every fiber retains a fixed amount of source provenance, so the batches are
 /// one fiber each and differ only in their count: a small batch fixes the

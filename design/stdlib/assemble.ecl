@@ -33,19 +33,19 @@
 
 ### def code-symbols
 (form -- symbols : "Return every symbol in a form, descending into nested lists.")
-(dup type `symbol match?
+((type `symbol match?)
  (symbol wrap)
- (dup type `list match? ((code-symbols) each raze) (pop []) if)
+ ((type `list match?) ((code-symbols) each raze) (pop []) if)
  if) `code-symbols def
 
 ### def definition-word?
 (form -- bool : "Return 1 for the symbol def or defp.")
-(dup type `symbol match? (chars dup "def" match? swap "defp" match? or) (pop 0) if)
+((type `symbol match?) (chars dup "def" match? swap "defp" match? or) (pop 0) if)
 `definition-word? def
 
 ### def helper-mark?
 (form -- bool : "Return 1 for the symbol helper.")
-(dup type `symbol match? (chars "helper" match?) (pop 0) if) `helper-mark? def
+((type `symbol match?) (chars "helper" match?) (pop 0) if) `helper-mark? def
 
 ### def definitions
 (forms -- names bodies :
@@ -83,7 +83,7 @@
 ### def rank-step
 (ranks matrix -- ranks :
  "Recompute every rank from the current ranks of the definitions each uses.")
-(swap (|row ranks| ranks row where at dup empty? (pop 0) ((max) fold1 1 +) if) cons each)
+(swap (|row ranks| ranks row where at (empty?) (pop 0) ((max) fold1 1 +) if) cons each)
 `rank-step def
 
 ### def ranks
@@ -96,7 +96,7 @@
 
 ### def rank-of
 (name ranks -- rank : "Return a name's rank, or zero for a word without a definition.")
-(swap dup2 has? (at) (pop pop 0) if) `rank-of def
+(swap (has?) (at) (pop pop 0) if) `rank-of def
 
 ### def rank-order
 (names ranks -- indices : "Return the permutation ordering names by rank, then by codepoint.")
@@ -113,24 +113,24 @@
   directory "/" cat entry `name at cat
   entry `kind at `directory match?
   (ecl-files)
-  (dup ".ecl" str.ends? (wrap) (pop []) if)
-  if)
+  ((".ecl" str.ends?) (wrap) (pop []) if)
+  branch)
  cons each raze) `ecl-files def
 
 ### def word-spelling
 (form -- text : "Return a word's spelling, or the empty string for any other form.")
-(dup type `symbol match? (chars) (pop "") if) `word-spelling def
+((type `symbol match?) (chars) (pop "") if) `word-spelling def
 
 ### def annotation?
 (form -- bool : "Return 1 for a list holding a top-level `--` or `:` word.")
-(dup type `list match?
+((type `list match?)
  ((word-spelling dup "--" match? swap ":" match? or) any?)
  (pop 0)
  if) `annotation? def
 
 ### def slot-text
 (slot -- text : "Render an effect slot: a word's spelling, or a nested effect in parentheses.")
-(dup type `list match? ((slot-text) each " " str.join "(" swap cat ")" cat) (word-spelling) if)
+((type `list match?) ((slot-text) each " " str.join "(" swap cat ")" cat) (word-spelling) if)
 `slot-text def
 
 ### def effect-text
@@ -138,7 +138,7 @@
  "Render an annotation's declared effect as an entry's leading code span and dash, or return the
   empty string for a documentation-only annotation.")
 ((slot-text) each dup ":" find take
- dup "--" find over len <
+ (("--" find) (len) bi <)
  ((|words| "`( " words " " str.join cat " )` — " cat) apply)
  (pop "")
  if) `effect-text def
@@ -160,7 +160,7 @@
 
 ### def trim-trailing
 (lines -- lines : "Drop trailing empty lines.")
-(dup (len 0 >) each where dup empty? (pop pop []) (last 1 + take) if) `trim-trailing def
+(dup (len 0 >) each where (empty?) (pop pop []) (last 1 + take) if) `trim-trailing def
 
 ### def entry-name
 (block -- name : "Return the unescaped word name from an entry block's heading.")
@@ -180,7 +180,7 @@
 (block -- text :
  "Return what a fragment entry holds beneath its heading, which may only be an examples section.")
 (dup entry-name swap "\n" str.split rest
- dup (len 0 >) each where dup empty? (pop pop "") (first drop "\n" str.join) if
+ dup (len 0 >) each where (empty?) (pop pop "") (first drop "\n" str.join) if
  dup empty? over "#### Examples" starts? or
  rolldown ": a fragment entry may hold only examples" cat check)
 `examples-of def
@@ -200,7 +200,7 @@
 ### def doc-text
 (doc -- text :
  "Render documentation as Markdown, fencing each hand-laid paragraph so its lines survive.")
-("\n\n" str.split (dup verbatim? ("```\n" swap cat "\n```" cat) when) each "\n\n" str.join)
+("\n\n" str.split ((verbatim?) ("```\n" swap cat "\n```" cat) when) each "\n\n" str.join)
 `doc-text def
 
 ### def entry-text
@@ -232,7 +232,7 @@
   "a section fragment's heading does not match its name" check)
  cat
  title wrap ("## " swap cat []) cat
- if) `fragment def
+ branch) `fragment def
 
 ### def examples
 (entries names -- examples :
@@ -249,7 +249,7 @@
 (|name examples qualifier|
  examples name "" dict.get
  "### " name escaped cat "\n" cat name qualifier entry-text cat
- swap dup empty? (pop) ("\n\n" swap cat cat) if) `render-entry def
+ swap (empty?) (pop) ("\n\n" swap cat cat) if) `render-entry def
 
 ### def stray-heading?
 (lines -- bool : "Return 1 when any line outside fenced code is a `# ` or `## ` heading.")
@@ -268,12 +268,12 @@
  header "\n" str.split rest stray-heading? not
  module ": a module fragment may hold no heading above #### level" cat check
  header "\n" str.split rest
- dup (len 0 >) each where dup empty? (pop pop "") (first drop "\n" str.join) if
+ dup (len 0 >) each where (empty?) (pop pop "") (first drop "\n" str.join) if
  dup empty? over "#### " starts? or
  module ": a module's introduction is its module-doc; put fragment material under #### headings"
  cat check
  header "\n" str.split first "\n\n" cat module intern module-doc cat
- swap dup empty? (pop) ("\n\n" swap cat cat) if) `module-header def
+ swap (empty?) (pop) ("\n\n" swap cat cat) if) `module-header def
 
 ### def section
 (path title qualifier names ranks introduce -- text :
@@ -324,5 +324,5 @@ args len 0 >
  "design/STDLIB.md is stale; run `zig build stdlib`" check)
 (|document|
  `cwd "design/STDLIB.md" document `cwd "design/STDLIB.md" fs.exists? (fs.replace-text)
- (fs.create-text) if)
-if
+ (fs.create-text) branch)
+branch

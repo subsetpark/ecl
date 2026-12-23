@@ -6,8 +6,8 @@
 (
  ### def table?
  (candidate -- bool : "Return 1 when `candidate` is a table, and 0 otherwise.")
- (dup type `dict match?
-  (dict.vals dup (type `list match?) all? ((len) each distinct len 2 <) (pop 0) if)
+ ((type `dict match?)
+  (dict.vals ((type `list match?) all?) ((len) each distinct len 2 <) (pop 0) if)
   (pop 0)
   if) `table? def
 
@@ -33,7 +33,7 @@
  (records -- table :
   "Construct a table from a list of dicts. The keys of the first element of `records` are used as
    the columns.")
- (dup len 0 = (pop {}) (dup first dict.keys swap records-table) if) `from-records def
+ ((len 0 =) (pop {}) (dup first dict.keys swap records-table) if) `from-records def
 
  ### def rows
  (table -- rows : "Return `table`'s rows in order.")
@@ -81,15 +81,15 @@
  (lists count -- transposed :
   "Transpose whole cells. With no lists, whose width `flip` cannot know, return `count` empty
    lists.")
- (over len 0 = (nip [] wrap swap take) (pop flip) if) `transpose defp
+ ((over len 0 =) (nip [] wrap swap take) (pop flip) if) `transpose defp
 
  ### defp column-rows
  (columns -- rows : "Transpose columns into rows; no columns have no rows.")
- (dup len 0 = () (dup first len transpose) if) `column-rows defp
+ ((len 0 =) () (dup first len transpose) if) `column-rows defp
 
  ### defp row-count
  (table -- count : "Return the number of rows; a table without columns has none.")
- (dict.vals dup len 0 = (pop 0) (first len) if) `row-count defp
+ (dict.vals (len 0 =) (pop 0) (first len) if) `row-count defp
 
  ### defp name-set
  (names -- set : "Build a dictionary for whole-name membership tests.")
@@ -111,7 +111,7 @@
   "Group rows with scalar keys for one column and composite keys for multiple columns.")
  (|table names| names len 1 =
   table names first (core.at group) cons cons
-  table names (selected-groups) cons cons if) `keyed-groups defp
+  table names (selected-groups) cons cons branch) `keyed-groups defp
 
  ### defp global-group
  (table -- groups : "Return one group containing every row index.")
@@ -123,7 +123,7 @@
   names len 0 =
   table (global-group) cons
   table names (keyed-groups) cons cons
-  if) `group-by def
+  branch) `group-by def
 
  ### defp ordered-matches
  (left-groups right-groups -- matches : "Expand distinct-key matches into original left-row order.")
@@ -143,7 +143,7 @@
 
  ### defp fill-matches
  (indices missing -- indices : "Use the appended fill row when a left key has no matches.")
- (|indices missing| indices len 0 = missing (wrap) cons indices wrap if) `fill-matches defp
+ (|indices missing| indices len 0 = missing (wrap) cons indices wrap branch) `fill-matches defp
 
  ### defp join-columns
  (left right-columns extra matches -- table :

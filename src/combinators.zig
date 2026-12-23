@@ -33,6 +33,9 @@ pub const Flow = union(enum) {
     dip,
     /// Runs one of two quotations.
     branch,
+    /// Runs a test, puts back what the test consumed, and then runs one of two
+    /// quotations.
+    tested_branch,
     /// Runs its quotation and puts back the values it consumed, either above
     /// its results or below them.
     measured: enum { above, below },
@@ -45,7 +48,8 @@ pub const Flow = union(enum) {
 pub fn flow(primitive: env.PrimitiveImpl) Flow {
     if (primitive == &call) return .apply;
     if (primitive == &dip) return .dip;
-    if (primitive == &ifWord) return .branch;
+    if (primitive == &branchWord) return .branch;
+    if (primitive == &ifWord) return .tested_branch;
     if (primitive == &above) return .{ .measured = .above };
     if (primitive == &below) return .{ .measured = .below };
     if (primitive == &bi) return .{ .cleave = 2 };
@@ -69,7 +73,8 @@ pub const max_counted = 8;
 pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
     const definitions = comptime [_]env.BuiltinWord{
         .{ .name = "apply", .primitive = call, .effect = "quotation -- ...", .doc = "Run `quotation` on the current stack." },
-        .{ .name = "if", .primitive = ifWord, .effect = "bool then else -- ...", .doc = "Run `then` when the condition is 1, `else` when it is 0." },
+        .{ .name = "if", .primitive = ifWord, .effect = "... test then else -- ...", .doc = "Evaluate `test` and then restore any consumed elements. If `test` pushes 1, evaluate `then`. If `test` pushes 0, evaluate `else`. The chosen quotation runs on the stack as it was before `test`, without the boolean. To choose by a boolean that is already on the stack, use `branch`." },
+        .{ .name = "branch", .primitive = branchWord, .effect = "bool then else -- ...", .doc = "Consume `bool`. Evaluate `then` when it is 1, and `else` when it is 0." },
         .{ .name = "while", .primitive = whileWord, .effect = "cond body -- ...", .doc = "Evaluate `cond` and then restore any consumed elements. If `cond` pushes 1, consume the boolean, evaluate `body` in place and loop. If `cond` pushes 0, consume the boolean and exit." },
         .{ .name = "linrec", .primitive = linrec, .effect = "predicate base pre post -- ...", .doc = "Linear recursion. Evaluate `predicate` and then restore any consumed elements. If `predicate` pushes 1, consume the boolean and evaluate `base`. If `predicate` pushes 0, consume the boolean, evaluate `pre`, recurse from `pre`'s resulting stack, then evaluate `post`." },
         .{ .name = "dip", .primitive = dip, .effect = "x (q: ... -- ...) -- ... x", .doc = "Run a quotation beneath a protected top stack value: evaluate `q` with `x` removed, then push `x` on top of its results." },
@@ -104,7 +109,7 @@ fn call(fiber: *Fiber) MachineError!void {
     try fiber.callOwned(quotation.take().list);
 }
 
-fn ifWord(fiber: *Fiber) MachineError!void {
+fn branchWord(fiber: *Fiber) MachineError!void {
     try fiber.require(3);
     var otherwise = try fiber.popValue();
     defer otherwise.deinit();
@@ -113,42 +118,211 @@ fn ifWord(fiber: *Fiber) MachineError!void {
     var predicate = try fiber.popValue();
     defer predicate.deinit();
     if (then.borrow() != .list or otherwise.borrow() != .list)
-        return fiber.typeError("two quotation branches");
+        return fiber.typeError("two quotations");
     const selected_then = try boolValue(fiber, &predicate);
     try fiber.callOwned(if (selected_then) then.take().list else otherwise.take().list);
 }
 
+fn ifWord(fiber: *Fiber) MachineError!void {
+    const quotations = try takeQuotations(fiber, 3, "three quotations");
+    return beginTest(fiber, IfState{
+        .predicate = .init(quotations[0]),
+        .then = .init(quotations[1]),
+        .otherwise = .init(quotations[2]),
+        .test_run = .of(fiber),
+    }, quotations[0]);
+}
+
+/// The application state of one `if`. The frame ends when the test does, and
+/// the caller then calls the chosen branch.
+const IfState = struct {
+    predicate: heap.Owned(*Header),
+    then: heap.Owned(*Header),
+    otherwise: heap.Owned(*Header),
+    measured: heap.Owned(TestRegion) = .init(.{}),
+    test_run: TestRun,
+    phase: enum { predicate, restored } = .predicate,
+
+    fn work(self: *IfState, fiber: *Fiber) MachineError!bool {
+        return self.measured.borrowMut().region.?.advance(fiber);
+    }
+    fn resumeAfter(self: *IfState, _: *Fiber, _: @FieldType(IfState, "phase")) ?ApplicationStep {
+        return self.test_run.call(if (self.test_run.selected) self.then.borrow() else self.otherwise.borrow());
+    }
+
+    pub fn resumeApplication(
+        fiber: *Fiber,
+        self: *IfState,
+        window: StackWindow,
+        _: *machine.ApplicationContractSite,
+    ) MachineError!?ApplicationStep {
+        self.test_run.enter(fiber);
+        errdefer self.test_run.fail(fiber);
+        return switch (self.phase) {
+            .predicate => finishTest(IfState, self, fiber, window),
+            .restored => self.resumeAfter(fiber, .restored),
+        };
+    }
+
+    pub const ownership: heap.DriverOwnership = .fields;
+    pub const housed_application = true;
+};
+
 fn whileWord(fiber: *Fiber) MachineError!void {
-    try fiber.require(2);
-    var body = try fiber.popValue();
-    defer body.deinit();
-    var condition = try fiber.popValue();
-    defer condition.deinit();
-    if (body.borrow() != .list or condition.borrow() != .list)
-        return fiber.typeError("two quotations/lists");
     const provenance_target = try fiber.applicationProvenanceTarget();
-    const state = try fiber.allocator.create(WhileState);
-    state.* = .{
-        .condition = .init(condition.take().list),
-        .body = .init(body.take().list),
-        .measured = .init(.init(.discarded)),
-        .site = fiber.applicationSite(),
-        .word = fiber.active_word,
+    const quotations = try takeQuotations(fiber, 2, "two quotations");
+    return beginTest(fiber, WhileState{
+        .condition = .init(quotations[0]),
+        .body = .init(quotations[1]),
+        .test_run = .of(fiber),
         .provenance_target = provenance_target,
-        .phase = .condition,
+    }, quotations[0]);
+}
+
+/// Takes the top `count` operands, which must all be quotations, and returns
+/// them in stack order. The caller owns each of them.
+fn takeQuotations(fiber: *Fiber, comptime count: usize, comptime expected: []const u8) MachineError![count]*Header {
+    try fiber.require(count);
+    const operands = fiber.stack.items[fiber.stack.items.len - count ..];
+    for (operands) |operand| if (operand != .list) return fiber.typeError(expected);
+    var quotations: [count]*Header = undefined;
+    var remaining: usize = count;
+    while (remaining != 0) {
+        remaining -= 1;
+        var operand = try fiber.popValue();
+        quotations[remaining] = operand.take().list;
+    }
+    return quotations;
+}
+
+/// What `if`, `cond`, `while`, and `linrec` each keep about their tests. All
+/// four run a test in the same way:
+///
+/// 1. The calling evaluation stays suspended beneath the application, even
+///    when it has no forms left (`beginTest`).
+/// 2. When the test has a stack summary and its inputs are above the current
+///    floor, it runs over copies of them, above a hard floor. Otherwise it
+///    runs over a soft floor, so it takes from the stack only the values that
+///    its words require (`placeTest`).
+/// 3. The test's boolean is read, and the rest of its results are dropped. A
+///    soft floor's values are then restored as bounded work (`finishTest`).
+///
+/// Because the caller is still suspended, a failure to read the boolean is
+/// reported at the form that called the word (`fail`), and a quotation that is
+/// the word's last can be called by the caller itself (`call`).
+const TestRun = struct {
+    site: machine.ExecutionSite,
+    word: intern.TraceWord,
+    /// The position in the caller's code of the form that called the word.
+    index: u32,
+    /// The boolean that the latest test left.
+    selected: bool = false,
+    /// The number of values that the running test leaves, when it runs over
+    /// copies of its inputs.
+    counted: ?u32 = null,
+
+    fn of(fiber: *const Fiber) TestRun {
+        return .{ .site = fiber.applicationSite(), .word = fiber.active_word, .index = fiber.active_index };
+    }
+    /// Makes the word active when one of its quotations has finished.
+    fn enter(self: *const TestRun, fiber: *Fiber) void {
+        fiber.active_word = self.word;
+        fiber.chargeContinuationStep();
+    }
+    fn fail(self: *const TestRun, fiber: *Fiber) void {
+        fiber.failKeptCaller(self.index);
+    }
+    /// Returns the step that ends the application and has the caller call
+    /// `quotation`.
+    fn call(self: *const TestRun, quotation: *Header) ApplicationStep {
+        heap.incRef(quotation);
+        return .{ .call = .{ .quotation = quotation, .index = self.index } };
+    }
+};
+
+/// The region of a word's tests that run over a soft floor. It is allocated
+/// for the first such test and reused by later ones, so a word whose tests all
+/// have summaries stays small enough for the fiber's inline storage.
+const TestRegion = struct {
+    region: ?*floor_api.Region = null,
+
+    fn open(self: *TestRegion, fiber: *Fiber) error{OutOfMemory}!*floor_api.Region {
+        if (self.region) |region| {
+            region.reset();
+            return region;
+        }
+        const region = try fiber.allocator.create(floor_api.Region);
+        region.* = .init(.discarded);
+        self.region = region;
+        return region;
+    }
+
+    pub fn retire(self: *TestRegion, releases: *heap.ReleaseDomain, allocator: std.mem.Allocator) void {
+        const region = self.region orelse return;
+        region.retire(releases, allocator);
+        allocator.destroy(region);
+    }
+};
+
+/// Prepares the stack for a test, and returns how the test is launched. A test
+/// does not consume its inputs, so copying them must not make an enclosing soft
+/// floor admit them. Therefore the inputs must already be above that floor.
+fn placeTest(fiber: *Fiber, state: anytype, quotation: *Header) MachineError!struct { u32, machine.Launch } {
+    if (try stack_summary.of(fiber, quotation)) |summary| {
+        if (summary.produced != 0 and fiber.available() >= summary.consumed) {
+            try floor_api.copyInputs(fiber, fiber.stack.items.len, summary.consumed);
+            state.test_run.counted = summary.produced;
+            return .{ summary.consumed, .isolated };
+        }
+    }
+    state.test_run.counted = null;
+    const region = try state.measured.borrowMut().open(fiber);
+    return .{ 0, .{ .measured = &region.floor } };
+}
+
+/// Starts a word's application with its first test. This function takes
+/// ownership of `initial` on every path.
+fn beginTest(fiber: *Fiber, initial: anytype, quotation: *Header) MachineError!void {
+    var state = initial;
+    const seeded, const launch = placeTest(fiber, &state, quotation) catch |err| {
+        heap.deinitDriverFields(fiber.releases, fiber.allocator, &state);
+        return err;
     };
-    try fiber.beginApplication(state.application(state.condition.borrow()), .{ .measured = &state.measured.borrowMut().floor });
+    const site = state.test_run.site;
+    const housed = try fiber.houseApplication(state);
+    return fiber.beginKeepingCaller(housed.application(quotation, site, seeded), launch);
+}
+
+/// Returns the step that runs another test in the same application.
+fn testStep(fiber: *Fiber, state: anytype, quotation: *Header) MachineError!ApplicationStep {
+    state.phase = .predicate;
+    const seeded, const launch = try placeTest(fiber, state, quotation);
+    return .{ .apply = .{ .quotation = quotation, .seeded = seeded, .launch = launch } };
+}
+
+/// Reads the boolean that a finished test left, and restores the stack. When
+/// the restore is complete, the state continues from its `restored` phase.
+fn finishTest(comptime State: type, state: *State, fiber: *Fiber, window: StackWindow) MachineError!?ApplicationStep {
+    if (state.test_run.counted) |produced| {
+        // The count differs only if a word that the test calls was redefined
+        // with another effect after the summary was read.
+        if (fiber.stack.items.len != window.base() + produced) return stack_summary.failDefinitionsChanged(fiber);
+        var result = try fiber.popValue();
+        defer result.deinit();
+        state.test_run.selected = try boolValue(fiber, &result);
+        fiber.discard(produced - 1);
+        return state.resumeAfter(fiber, .restored);
+    }
+    const region = state.measured.borrowMut().region.?;
+    region.base = window.base();
+    var result = try region.takeTestResult(fiber);
+    defer result.deinit();
+    state.test_run.selected = try boolValue(fiber, &result);
+    return finishWork(State, state, fiber, .restored);
 }
 
 fn selectedProvenance(target: ?*const machine.ApplicationProvenanceTarget) machine.ApplicationProvenance {
     return if (target) |selected| .{ .selected_target = selected } else .boundary;
-}
-
-/// Pops and returns the boolean that a test left for its guard.
-fn popTestResult(fiber: *Fiber, region: *floor_api.Region) MachineError!bool {
-    var result = try region.takeTestResult(fiber);
-    defer result.deinit();
-    return boolValue(fiber, &result);
 }
 
 /// Runs the pending work of a guard's frame. When the work does not finish
@@ -160,7 +334,7 @@ fn finishWork(
     fiber: *Fiber,
     pending: @FieldType(State, "phase"),
 ) MachineError!?ApplicationStep {
-    if (try state.work(fiber)) return state.resumeAfter(pending);
+    if (try state.work(fiber)) return state.resumeAfter(fiber, pending);
     state.phase = pending;
     try fiber.startDriver(SuspendedWork(State){ .state = state });
     return fiber.suspendInlineApplication();
@@ -178,7 +352,7 @@ fn SuspendedWork(comptime State: type) type {
         pub const cancellation: machine.DriverCancellation = .own;
 
         pub fn advance(fiber: *Fiber, self: *@This()) MachineError!machine.WorkProgress {
-            fiber.active_word = self.state.word;
+            fiber.active_word = if (@hasField(State, "test_run")) self.state.test_run.word else self.state.word;
             try fiber.pollKernel();
             return if (try self.state.work(fiber)) .completed else .stepped;
         }
@@ -187,37 +361,20 @@ fn SuspendedWork(comptime State: type) type {
 }
 
 /// One `while` loop's application state, which lives for the whole loop
-/// under one frame. The condition runs over a soft floor, so it takes from
-/// the stack only the values that its words require. Then, as bounded work,
-/// the condition's result is read, its region is dropped, and the values it
-/// admitted are restored. The body then runs in place. A work driver is
-/// installed only for restore work that the turn's budget cannot cover, and
-/// the loop is suspended under that driver until the work is done.
+/// under one frame. The body runs in place between tests.
 const WhileState = struct {
     condition: heap.Owned(*Header),
     body: heap.Owned(*Header),
-    measured: heap.Owned(floor_api.Region),
-    site: machine.ExecutionSite,
-    word: intern.TraceWord,
+    measured: heap.Owned(TestRegion) = .init(.{}),
+    test_run: TestRun,
     provenance_target: ?*const machine.ApplicationProvenanceTarget,
-    /// The quotation that last finished, or the restore that a suspension
-    /// completes.
-    phase: enum { condition, body, restored_true, restored_false },
+    phase: enum { predicate, body, restored } = .predicate,
 
-    fn application(self: *WhileState, quotation: *Header) Application {
-        return machine.typedApplication(self, quotation, self.site, 0);
+    fn work(self: *WhileState, fiber: *Fiber) MachineError!bool {
+        return self.measured.borrowMut().region.?.advance(fiber);
     }
-    fn conditionStep(self: *WhileState) ApplicationStep {
-        self.phase = .condition;
-        const region = self.measured.borrowMut();
-        region.reset();
-        return .{ .apply = .{
-            .quotation = self.condition.borrow(),
-            .seeded = 0,
-            .launch = .{ .measured = &region.floor },
-        } };
-    }
-    fn bodyStep(self: *WhileState) ApplicationStep {
+    fn resumeAfter(self: *WhileState, _: *Fiber, _: @FieldType(WhileState, "phase")) ?ApplicationStep {
+        if (!self.test_run.selected) return null;
         self.phase = .body;
         return .{ .apply = .{
             .quotation = self.body.borrow(),
@@ -226,16 +383,6 @@ const WhileState = struct {
             .launch = .in_place,
         } };
     }
-    fn work(self: *WhileState, fiber: *Fiber) MachineError!bool {
-        return self.measured.borrowMut().advance(fiber);
-    }
-    fn resumeAfter(self: *WhileState, finished: @FieldType(WhileState, "phase")) ?ApplicationStep {
-        return switch (finished) {
-            .restored_true => self.bodyStep(),
-            .restored_false => null,
-            .condition, .body => unreachable,
-        };
-    }
 
     pub fn resumeApplication(
         fiber: *Fiber,
@@ -243,20 +390,16 @@ const WhileState = struct {
         window: StackWindow,
         _: *machine.ApplicationContractSite,
     ) MachineError!?ApplicationStep {
-        fiber.active_word = self.word;
-        fiber.chargeContinuationStep();
-        switch (self.phase) {
-            .condition => {
-                const region = self.measured.borrowMut();
-                region.base = window.base();
-                const selected = try popTestResult(fiber, region);
-                return finishWork(WhileState, self, fiber, if (selected) .restored_true else .restored_false);
-            },
-            .body => return self.conditionStep(),
-            .restored_true, .restored_false => |finished| return self.resumeAfter(finished),
-        }
+        self.test_run.enter(fiber);
+        errdefer self.test_run.fail(fiber);
+        return switch (self.phase) {
+            .predicate => finishTest(WhileState, self, fiber, window),
+            .restored => self.resumeAfter(fiber, .restored),
+            .body => try testStep(fiber, self, self.condition.borrow()),
+        };
     }
     pub const ownership: heap.DriverOwnership = .fields;
+    pub const housed_application = true;
 };
 
 const TimesState = struct {
@@ -558,7 +701,7 @@ const MeasuredState = struct {
     fn work(self: *MeasuredState, fiber: *Fiber) MachineError!bool {
         return self.measured.borrowMut().advance(fiber);
     }
-    fn resumeAfter(_: *MeasuredState, _: @FieldType(MeasuredState, "phase")) ?ApplicationStep {
+    fn resumeAfter(_: *MeasuredState, _: *Fiber, _: @FieldType(MeasuredState, "phase")) ?ApplicationStep {
         return null;
     }
 
@@ -1050,7 +1193,7 @@ const CleaveState = struct {
             .run, .done => unreachable,
         };
     }
-    fn resumeAfter(self: *CleaveState, _: @FieldType(CleaveState, "phase")) ?ApplicationStep {
+    fn resumeAfter(self: *CleaveState, _: *Fiber, _: @FieldType(CleaveState, "phase")) ?ApplicationStep {
         if (self.phase == .done) return null;
         std.debug.assert(self.phase == .run);
         self.running = true;
@@ -1077,30 +1220,25 @@ const CleaveState = struct {
             self.phase = .restored;
             // `work` stores its own progress in `phase`, and `finishWork`
             // would reset it, so this suspension keeps it here instead.
-            if (try self.work(fiber)) return self.resumeAfter(self.phase);
+            if (try self.work(fiber)) return self.resumeAfter(fiber, self.phase);
             try fiber.startDriver(SuspendedWork(CleaveState){ .state = self });
             return fiber.suspendInlineApplication();
         }
         // A suspended restore, drop, or push finished under its work driver.
-        return self.resumeAfter(self.phase);
+        return self.resumeAfter(fiber, self.phase);
     }
 
     pub const ownership: heap.DriverOwnership = .fields;
 };
 
-/// One `cond`'s application state, which lives for the whole word under one
-/// frame. Each test runs over a soft floor. Then the test's result is read,
-/// its region is dropped, and the values it admitted are restored. The
-/// selected action then runs in place.
+/// One `cond`'s application state, which lives until a test selects an
+/// action or the tests run out. The caller then calls the action.
 const CondState = struct {
     clauses: heap.Owned(Value),
-    measured: heap.Owned(floor_api.Region),
-    site: machine.ExecutionSite,
-    word: intern.TraceWord,
-    provenance_target: ?*const machine.ApplicationProvenanceTarget,
+    measured: heap.Owned(TestRegion) = .init(.{}),
+    test_run: TestRun,
     pair_index: usize = 0,
-    selected: bool = false,
-    phase: enum { predicate, action, restored } = .predicate,
+    phase: enum { predicate, restored } = .predicate,
 
     fn count(self: *const CondState) usize {
         return @intCast(self.clauses.borrow().list.length());
@@ -1108,37 +1246,16 @@ const CondState = struct {
     fn clause(self: *const CondState, index: usize) *Header {
         return list.atUnchecked(self.clauses.borrow(), index).list;
     }
-    fn application(self: *CondState, code: *Header) Application {
-        var launched = machine.typedApplication(self, code, self.site, 0);
-        if (self.phase == .action) launched.provenance = selectedProvenance(self.provenance_target);
-        return launched;
-    }
     fn work(self: *CondState, fiber: *Fiber) MachineError!bool {
-        return self.measured.borrowMut().advance(fiber);
+        return self.measured.borrowMut().region.?.advance(fiber);
     }
     /// Returns the next step: the action that a true test selected, the else
     /// quotation when the tests ran out, or the next test.
-    fn resumeAfter(self: *CondState, _: @FieldType(CondState, "phase")) ?ApplicationStep {
-        if (self.selected) return self.actionStep(self.pair_index + 1);
+    fn resumeAfter(self: *CondState, fiber: *Fiber, _: @FieldType(CondState, "phase")) MachineError!?ApplicationStep {
+        if (self.test_run.selected) return self.test_run.call(self.clause(self.pair_index + 1));
         self.pair_index += 2;
-        if (self.pair_index + 1 >= self.count()) return self.actionStep(self.count() - 1);
-        self.phase = .predicate;
-        const region = self.measured.borrowMut();
-        region.reset();
-        return .{ .apply = .{
-            .quotation = self.clause(self.pair_index),
-            .seeded = 0,
-            .launch = .{ .measured = &region.floor },
-        } };
-    }
-    fn actionStep(self: *CondState, index: usize) ApplicationStep {
-        self.phase = .action;
-        return .{ .apply = .{
-            .quotation = self.clause(index),
-            .seeded = 0,
-            .provenance = selectedProvenance(self.provenance_target),
-            .launch = .in_place,
-        } };
+        if (self.pair_index + 1 >= self.count()) return self.test_run.call(self.clause(self.count() - 1));
+        return try testStep(fiber, self, self.clause(self.pair_index));
     }
 
     pub fn resumeApplication(
@@ -1147,49 +1264,35 @@ const CondState = struct {
         window: StackWindow,
         _: *machine.ApplicationContractSite,
     ) MachineError!?ApplicationStep {
-        fiber.active_word = self.word;
-        fiber.chargeContinuationStep();
-        switch (self.phase) {
-            .predicate => {
-                const region = self.measured.borrowMut();
-                region.base = window.base();
-                self.selected = try popTestResult(fiber, region);
-                return finishWork(CondState, self, fiber, .restored);
-            },
-            // A `cond` action is the clause's whole result.
-            .action => return null,
-            .restored => return self.resumeAfter(.restored),
-        }
+        self.test_run.enter(fiber);
+        errdefer self.test_run.fail(fiber);
+        return switch (self.phase) {
+            .predicate => finishTest(CondState, self, fiber, window),
+            .restored => self.resumeAfter(fiber, .restored),
+        };
     }
 
     pub const ownership: heap.DriverOwnership = .fields;
+    pub const housed_application = true;
 };
 
 fn cond(fiber: *Fiber) MachineError!void {
     var clauses = try fiber.popValue();
     defer clauses.deinit();
-    if (clauses.borrow() != .list) {
-        return fiber.typeError("a clause list");
-    }
+    if (clauses.borrow() != .list) return fiber.typeError("a list of quotations");
     const count: usize = @intCast(clauses.borrow().list.length());
     if (count == 0 or count % 2 == 0) {
         return fiber.fail(.shape, "cond requires a nonempty odd clause list ending in else");
     }
-    try fiber.startDriver(CondDriver{
-        .clauses = .init(clauses.take()),
-        .site = fiber.applicationSite(),
-        .word = fiber.active_word,
-        .provenance_target = try fiber.applicationProvenanceTarget(),
-    });
+    try fiber.startDriver(CondDriver{ .clauses = .init(clauses.take()), .test_run = .of(fiber) });
 }
 
 /// The work driver that validates every clause as bounded work, and then
-/// runs the first test, or the else quotation when it is the only clause.
+/// runs the first test, or calls the else quotation when it is the only
+/// clause.
 const CondDriver = struct {
     clauses: heap.Owned(Value),
-    site: machine.ExecutionSite,
-    word: intern.TraceWord,
-    provenance_target: ?*const machine.ApplicationProvenanceTarget,
+    test_run: TestRun,
     index: usize = 0,
 
     pub fn advance(fiber: *Fiber, self: *CondDriver) MachineError!machine.WorkProgress {
@@ -1198,25 +1301,19 @@ const CondDriver = struct {
         const end = self.index + fiber.workBudget().take(count - self.index);
         while (self.index != end) : (self.index += 1) {
             if (list.atUnchecked(clauses, self.index) != .list)
-                return fiber.typeError("quotation clauses and else");
+                return fiber.typeError("a list of quotations");
         }
         if (self.index != count) return .stepped;
-        const state = try fiber.allocator.create(CondState);
-        state.* = .{
-            .clauses = .init(self.clauses.take()),
-            .measured = .init(.init(.discarded)),
-            .site = self.site,
-            .word = self.word,
-            .provenance_target = self.provenance_target,
-            .phase = if (count == 1) .action else .predicate,
-        };
-        fiber.retireDriver(self);
-        const first = state.clause(0);
         if (count == 1) {
-            try fiber.beginApplication(state.application(first), .in_place);
-        } else {
-            try fiber.beginApplication(state.application(first), .{ .measured = &state.measured.borrowMut().floor });
+            const otherwise = list.atUnchecked(clauses, 0).list;
+            heap.incRef(otherwise);
+            fiber.retireDriver(self);
+            try fiber.callOwned(otherwise);
+            return .detached;
         }
+        const state: CondState = .{ .clauses = .init(self.clauses.take()), .test_run = self.test_run };
+        fiber.retireDriver(self);
+        try beginTest(fiber, state, state.clause(0));
         return .detached;
     }
 
@@ -1226,41 +1323,25 @@ const CondDriver = struct {
 /// One `linrec`'s application state, which lives for the whole recursion
 /// under one frame. Every level applies the same four quotations, so the
 /// recursion is the sequence `pre … pre base post … post`, and the levels
-/// that still need `post` can be stored as a count. Each predicate runs over
-/// a soft floor. Then the predicate's result is read, its region is dropped,
-/// and the values it admitted are restored. The branches run in place.
+/// that still need `post` can be stored as a count. The branches run in
+/// place.
 const LinrecState = struct {
     predicate: heap.Owned(*Header),
     base: heap.Owned(*Header),
     pre: heap.Owned(*Header),
     post: heap.Owned(*Header),
-    measured: heap.Owned(floor_api.Region),
-    site: machine.ExecutionSite,
-    word: intern.TraceWord,
+    measured: heap.Owned(TestRegion) = .init(.{}),
+    test_run: TestRun,
     provenance_target: ?*const machine.ApplicationProvenanceTarget,
     /// The number of descents whose `post` has yet to run.
     depth: usize = 0,
-    selected: bool = false,
     phase: enum { predicate, base, pre, post, restored } = .predicate,
 
-    fn application(self: *LinrecState) Application {
-        return machine.typedApplication(self, self.predicate.borrow(), self.site, 0);
-    }
     fn work(self: *LinrecState, fiber: *Fiber) MachineError!bool {
-        return self.measured.borrowMut().advance(fiber);
+        return self.measured.borrowMut().region.?.advance(fiber);
     }
-    fn resumeAfter(self: *LinrecState, _: @FieldType(LinrecState, "phase")) ?ApplicationStep {
-        return if (self.selected) self.branchStep(.base) else self.branchStep(.pre);
-    }
-    fn predicateStep(self: *LinrecState) ApplicationStep {
-        self.phase = .predicate;
-        const region = self.measured.borrowMut();
-        region.reset();
-        return .{ .apply = .{
-            .quotation = self.predicate.borrow(),
-            .seeded = 0,
-            .launch = .{ .measured = &region.floor },
-        } };
+    fn resumeAfter(self: *LinrecState, _: *Fiber, _: @FieldType(LinrecState, "phase")) ?ApplicationStep {
+        return self.branchStep(if (self.test_run.selected) .base else .pre);
     }
     fn branchStep(self: *LinrecState, branch: @FieldType(LinrecState, "phase")) ApplicationStep {
         self.phase = branch;
@@ -1283,19 +1364,14 @@ const LinrecState = struct {
         window: StackWindow,
         _: *machine.ApplicationContractSite,
     ) MachineError!?ApplicationStep {
-        fiber.active_word = self.word;
-        fiber.chargeContinuationStep();
+        self.test_run.enter(fiber);
+        errdefer self.test_run.fail(fiber);
         switch (self.phase) {
-            .predicate => {
-                const region = self.measured.borrowMut();
-                region.base = window.base();
-                self.selected = try popTestResult(fiber, region);
-                return finishWork(LinrecState, self, fiber, .restored);
-            },
-            .restored => return self.resumeAfter(.restored),
+            .predicate => return finishTest(LinrecState, self, fiber, window),
+            .restored => return self.resumeAfter(fiber, .restored),
             .pre => {
                 self.depth += 1;
-                return self.predicateStep();
+                return try testStep(fiber, self, self.predicate.borrow());
             },
             .base, .post => {
                 if (self.depth == 0) return null;
@@ -1306,36 +1382,20 @@ const LinrecState = struct {
     }
 
     pub const ownership: heap.DriverOwnership = .fields;
+    pub const housed_application = true;
 };
 
 fn linrec(fiber: *Fiber) MachineError!void {
-    try fiber.require(4);
-    var post = try fiber.popValue();
-    defer post.deinit();
-    var pre = try fiber.popValue();
-    defer pre.deinit();
-    var base = try fiber.popValue();
-    defer base.deinit();
-    var predicate = try fiber.popValue();
-    defer predicate.deinit();
-    if (predicate.borrow() != .list or base.borrow() != .list or
-        pre.borrow() != .list or post.borrow() != .list)
-    {
-        return fiber.typeError("four quotations/lists");
-    }
     const provenance_target = try fiber.applicationProvenanceTarget();
-    const state = try fiber.allocator.create(LinrecState);
-    state.* = .{
-        .predicate = .init(predicate.take().list),
-        .base = .init(base.take().list),
-        .pre = .init(pre.take().list),
-        .post = .init(post.take().list),
-        .measured = .init(.init(.discarded)),
-        .site = fiber.applicationSite(),
-        .word = fiber.active_word,
+    const quotations = try takeQuotations(fiber, 4, "four quotations");
+    return beginTest(fiber, LinrecState{
+        .predicate = .init(quotations[0]),
+        .base = .init(quotations[1]),
+        .pre = .init(quotations[2]),
+        .post = .init(quotations[3]),
+        .test_run = .of(fiber),
         .provenance_target = provenance_target,
-    };
-    try fiber.beginApplication(state.application(), .{ .measured = &state.measured.borrowMut().floor });
+    }, quotations[0]);
 }
 
 const IterationKind = enum { each, zip_with, for_word, fold, scan, lex_cmp, infra };

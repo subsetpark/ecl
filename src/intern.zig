@@ -898,15 +898,18 @@ pub fn isReservedBytes(name: []const u8) bool {
 pub const locals_load = "_ll";
 pub const locals_get = "_gl";
 pub const locals_drop = "_dl";
-/// The two operations that only a flattened list contains: the guard at the
-/// start of a flattened phrase, and the publication check after a quotation
-/// that ran through its summary. No reader emits them, and no flattened list
+/// The four operations that only a flattened list contains: the guard at the
+/// start of a flattened phrase, the publication check after a quotation that
+/// ran through its summary, and the operations that begin the test of an `if`
+/// and choose its branch. No reader emits them, and no flattened list
 /// is a value that a program can hold. Therefore an occurrence of one of
 /// these words is dispatched only through the operand flag in its link. For
 /// this reason the names are not reserved: a word that a program defines as
 /// `_fg` is an ordinary word and never reaches these operations.
 pub const locals_guard = "_fg";
 pub const locals_recheck = "_fc";
+pub const locals_test = "_ft";
+pub const locals_choose = "_fb";
 
 /// The interned names of the locals operations. No code may publish a
 /// definition under the three reserved names (`_ll`, `_gl`, `_dl`), so in
@@ -919,6 +922,8 @@ pub const LocalsWords = struct {
     drop: u32,
     guard: u32,
     recheck: u32,
+    @"test": u32,
+    choose: u32,
 
     pub fn create() error{OutOfMemory}!LocalsWords {
         return .{
@@ -927,6 +932,8 @@ pub const LocalsWords = struct {
             .drop = try intern(locals_drop),
             .guard = try intern(locals_guard),
             .recheck = try intern(locals_recheck),
+            .@"test" = try intern(locals_test),
+            .choose = try intern(locals_choose),
         };
     }
 };

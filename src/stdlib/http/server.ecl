@@ -126,7 +126,7 @@
  ### defp split-target
  (target -- path query : "Split a request target at its first `?`; the query is empty when absent.")
  ("?" str.split
-  dup len 1 =
+  (len 1 =)
   (first "")
   (dup first swap rest "?" str.join)
   if) `split-target defp
@@ -145,8 +145,8 @@
    raises `` `type ``.")
  ("http.server.parse-request-line expects a string" checked-string
   " " str.split
-  dup len 3 = () (400 "malformed request line" framing-error) if
-  dup 2 at supported-version? () (505 "unsupported HTTP version" framing-error) if
+  (len 3 =) () (400 "malformed request line" framing-error) if
+  (2 at supported-version?) () (505 "unsupported HTTP version" framing-error) if
   (|tokens| tokens 0 at tokens 1 at tokens 1 at split-target tokens 2 at) apply
   (|method target path query version|
    `method method `target target `path path `query query `version version 10 pack dict.from-kvs)
@@ -159,14 +159,14 @@
  ### defp header-line
  (headers line -- headers :
   "Fold one `name: value` line into the dict of lowercased names to value lists.")
- (dup len 0 = (400 "malformed header line" framing-error) when
-  dup first blank? (400 "obsolete line folding" framing-error) when
-  dup ":" str.contains? (400 "malformed header line" framing-error) unless
+ ((len 0 =) (400 "malformed header line" framing-error) when
+  (first blank?) (400 "obsolete line folding" framing-error) when
+  (":" str.contains?) (400 "malformed header line" framing-error) unless
   dup ":" str.index-of
   (|line index| line index take line index 1 + drop str.trim) apply
-  swap dup str.lower swap dup str.trim match? (400 "malformed header name" framing-error) unless
-  dup len 0 = (400 "malformed header name" framing-error) when
-  dup (blank?) any? (400 "malformed header name" framing-error) when
+  swap dup str.lower swap dup str.trim match? () (400 "malformed header name" framing-error) branch
+  (len 0 =) (400 "malformed header name" framing-error) when
+  ((blank?) any?) (400 "malformed header name" framing-error) when
   swap
   (|headers name value| headers name value wrap value (append) cons dict.update-or) apply)
  `header-line defp
@@ -195,11 +195,11 @@
 
  ### defp strip-zeros
  (digits -- digits : "Remove leading zeros from a digit string, keeping at least one digit.")
- (dup (\0 = not) each where dup len 0 = (pop dup len 1 - drop) (first drop) if) `strip-zeros defp
+ (dup (\0 = not) each where (len 0 =) (pop dup len 1 - drop) (first drop) if) `strip-zeros defp
 
  ### defp representable?
  (digits -- bool : "Return 1 when a zero-stripped digit string fits a signed 64-bit int.")
- (dup len 19 < (pop 1) (dup len 19 = ("9223372036854775807" cmp 1 <) (pop 0) if) if)
+ ((len 19 <) (pop 1) ((len 19 =) ("9223372036854775807" cmp 1 <) (pop 0) if) if)
  `representable? defp
 
  ### def content-length
@@ -212,11 +212,11 @@
    with `` `data {status 413} ``. A value that is not a dictionary raises `` `type ``.")
  (dup type `dict match? "http.server.content-length expects a header dict" type-error assert
   "content-length" [] dict.get
-  dup len 0 =
+  (len 0 =)
   (pop 0)
-  (dup first dup decimal? () (400 "malformed Content-Length" framing-error) if
-   swap over (match?) cons all? () (400 "conflicting Content-Length values" framing-error) if
-   strip-zeros dup representable? ()
+  (dup first (decimal?) () (400 "malformed Content-Length" framing-error) if
+   swap over (match?) cons all? () (400 "conflicting Content-Length values" framing-error) branch
+   strip-zeros (representable?) ()
    (413 "Content-Length exceeds the representable range" framing-error) if
    int)
   if) `content-length def
@@ -260,7 +260,7 @@
 
  ### defp token?
  (name -- bool : "Return 1 for a nonempty string of HTTP token characters.")
- (dup str.str? (dup len 0 > swap (token-char?) all? and) (pop 0) if) `token? defp
+ ((str.str?) (dup len 0 > swap (token-char?) all? and) (pop 0) if) `token? defp
 
  ### defp field-char?
  (char -- bool :
@@ -270,11 +270,11 @@
 
  ### defp field-value?
  (value -- bool : "Return 1 for a string whose every character may appear in a header value.")
- (dup str.str? ((field-char?) all?) (pop 0) if) `field-value? defp
+ ((str.str?) ((field-char?) all?) (pop 0) if) `field-value? defp
 
  ### defp header-values?
  (value -- bool : "Return 1 for a header value or a list of them.")
- (dup str.str? (field-value?) (dup type `list match? ((field-value?) all?) (pop 0) if) if)
+ ((str.str?) (field-value?) ((type `list match?) ((field-value?) all?) (pop 0) if) if)
  `header-values? defp
 
  ### defp checked-header
@@ -291,18 +291,18 @@
 
  ### defp byte?
  (value -- bool : "Return 1 for an int in 0...255.")
- (dup type `int match? (dup 0 >= swap 255 <= and) (pop 0) if) `byte? defp
+ ((type `int match?) (dup 0 >= swap 255 <= and) (pop 0) if) `byte? defp
 
  ### defp body?
  (value -- bool : "Return 1 for a string or a byte list.")
- (dup str.str? (pop 1) (dup type `list match? ((byte?) all?) (pop 0) if) if) `body? defp
+ ((str.str?) (pop 1) ((type `list match?) ((byte?) all?) (pop 0) if) if) `body? defp
 
  ### defp checked-response
  (response -- response : "Validate a response dict in full before anything is written.")
  (dup type `dict match? "http.server response must be a dict" type-error assert
   dup [status headers body] dict.keys-exactly?
   "http.server response needs exactly `status, `headers, and `body" domain-error assert
-  dup `status at dup type `int match? (dup 200 >= swap 599 <= and) (pop 0) if
+  dup `status at (type `int match?) (dup 200 >= swap 599 <= and) (pop 0) if
   "http.server response status must be an int in 200...599; interim 1xx responses are not served"
   domain-error assert
   dup `headers at dup type `dict match? "http.server response headers must be a dict" domain-error
@@ -316,14 +316,14 @@
  ### defp header-lines
  (headers -- lines : "Render one `name: value` line per header value.")
  (dict.pairs
-  (dup first swap 1 at dup str.str? (wrap) () if
+  (dup first swap 1 at (str.str?) (wrap) () if
    swap ": " cat (swap cat) cons each)
   each
   raze) `header-lines defp
 
  ### defp body-bytes
  (body -- bytes : "Encode a string body as UTF-8; a byte list is returned unchanged.")
- (dup str.str? (bytes) () if) `body-bytes defp
+ ((str.str?) (bytes) () if) `body-bytes defp
 
  ### def render-response
  (response -- bytes :
@@ -349,7 +349,8 @@
    response `body at body-bytes
    response `status at dup reason pair "HTTP/1.1 {} {}" str.format
    response `headers at header-lines cons
-   response `status at [204 304] in? (over len wrap "Content-Length: {}" str.format append) unless
+   response `status at [204 304] in? () (over len wrap "Content-Length: {}" str.format append)
+   branch
    "Connection: close" append "" append "" append
    crlf str.join bytes swap cat)
   apply) `render-response def
@@ -374,7 +375,7 @@
  (path pattern -- bool params :
   "Match a slash path against a pattern; params bind `:name` segments.")
  ("/" str.split swap "/" str.split swap
-  dup2 len swap len =
+  (len swap len =)
   (zip dup (segment-ok?) all? swap (1 at ":" str.starts?) filter (dup 1 at 1 drop swap first pair)
    each
    dict.from-pairs)
@@ -404,10 +405,10 @@
  (dup type `list match? "http.server.route expects a list of rows" type-error assert
   dup (checked-route) for
   over `path at route-matches
-  dup len 0 =
+  (len 0 =)
   (pop pop http.response.not-found)
   (over `method at over swap (|row method| row 0 at method match?) cons filter
-   dup len 0 =
+   (len 0 =)
    (pop (0 at) each ", " str.join "allow" swap wrap pair dict.from-kvs
     405 "method not allowed" http.response.text swap over `headers at swap dict.merge `headers swap
     put nip)
@@ -432,11 +433,11 @@
  ### defp config-entry-problem
  (pair -- problem :
   "Classify one configuration entry as `ok, `unknown-key, `wrong-type, or `out-of-range.")
- (dup first config-keys in? not
+ ((first config-keys in? not)
   (pop `unknown-key)
-  (dup first `on-failure match?
-   (1 at type `list match? (`ok) (`wrong-type) if)
-   (1 at dup type `int match? (0 > (`ok) (`out-of-range) if) (pop `wrong-type) if)
+  ((first `on-failure match?)
+   (1 at type `list match? (`ok) (`wrong-type) branch)
+   (1 at (type `int match?) (0 > (`ok) (`out-of-range) branch) (pop `wrong-type) if)
    if)
   if) `config-entry-problem defp
 
@@ -455,7 +456,7 @@
 
  ### defp peer-text
  (address -- text : "Format {address port} as address:port, bracketing an IPv6 address.")
- (dup `address at dup ":" str.contains? ("[" swap cat "]" cat) () if
+ (dup `address at (":" str.contains?) ("[" swap cat "]" cat) () if
   swap `port at pair "{}:{}" str.format) `peer-text defp
 
  ### defp peer-gone
@@ -464,7 +465,7 @@
 
  ### defp head-end
  (bytes -- index : "Return the index of the first CR LF CR LF in a byte list, or -1.")
- (4 ([13 10 13 10] match?) stencil where dup len 0 = (pop -1) (first) if) `head-end defp
+ (4 ([13 10 13 10] match?) stencil where (len 0 =) (pop -1) (first) if) `head-end defp
 
  ### defp hex-digit?
  (char -- bool : "Return 1 for an ASCII hexadecimal digit.")
@@ -488,9 +489,9 @@
 
  ### defp bracketed-host?
  (value -- bool : "Return 1 for [IP-literal] with an optional :port.")
- ("]" str.split dup len 2 =
+ ("]" str.split (len 2 =)
   (dup first 1 drop dup len 0 > swap (ip-literal-char?) all? and
-   swap 1 at dup "" match? swap dup ":" str.starts? (1 drop port?) (pop 0) if or
+   swap 1 at dup "" match? swap (":" str.starts?) (1 drop port?) (pop 0) if or
    and)
   (pop 0)
   if) `bracketed-host? defp
@@ -498,10 +499,10 @@
  ### defp host-value?
  (value -- bool :
   "Return 1 for a Host value of the form uri-host with an optional :port, as RFC 9112 admits.")
- (dup "[" str.starts?
+ (("[" str.starts?)
   (bracketed-host?)
-  (dup ":" str.contains?
-   (":" str.split dup len 2 = (dup first (host-char?) all? swap 1 at port? and) (pop 0) if)
+  ((":" str.contains?)
+   (":" str.split (len 2 =) (dup first (host-char?) all? swap 1 at port? and) (pop 0) if)
    ((host-char?) all?)
    if)
   if) `host-value? defp
@@ -511,10 +512,10 @@
   "Read more head bytes. Raise a 431 framing error past the limit, a 400 framing error at the end of
    input after some bytes, and `io at the end of input before any byte.")
  (|connection limit buffer|
-  buffer len limit > (431 "request header fields too large" framing-error) when
+  buffer len limit > (431 "request header fields too large" framing-error) () branch
   connection limit 4 + buffer len - 1 max net.read
-  dup len 0 = buffer len 0 = and (peer-gone) when
-  dup len 0 = (400 "incomplete request head" framing-error) when
+  dup len 0 = buffer len 0 = and (peer-gone) () branch
+  (len 0 =) (400 "incomplete request head" framing-error) when
   buffer swap cat connection limit rolldown) `read-head-step defp
 
  ### defp read-head
@@ -525,7 +526,7 @@
  ### defp decode-head
  (bytes -- text :
   "Decode the head as UTF-8 text. Bytes that are not UTF-8 raise a 400 framing error.")
- ((chars) cons @attempt dup `ok has? (`ok at first)
+ ((chars) cons @attempt (`ok has?) (`ok at first)
   (pop 400 "malformed request head" framing-error) if) `decode-head defp
 
  ### defp read-body-step
@@ -533,7 +534,7 @@
   "Read more body bytes. The end of input before `length` bytes raises a 400 framing error.")
  (|connection length buffer|
   connection length buffer len - net.read
-  dup len 0 = (400 "incomplete request body" framing-error) when
+  (len 0 =) (400 "incomplete request body" framing-error) when
   buffer swap cat connection length rolldown) `read-body-step defp
 
  ### defp read-body
@@ -563,14 +564,14 @@
    str.split)
   apply
   dup first parse-request-line swap rest parse-headers
-  over `version at "HTTP/1.1" match?
-  (dup "host" () dict.get dup len 1 = swap (host-value?) all? and
+  (over `version at "HTTP/1.1" match?)
+  (("host" () dict.get dup len 1 = swap (host-value?) all? and)
    (400 "an HTTP/1.1 request needs exactly one well-formed Host header" framing-error)
    unless)
   when
-  dup "transfer-encoding" has? (411 "length required" framing-error) when
+  ("transfer-encoding" has?) (411 "length required" framing-error) when
   dup content-length
-  dup config `max-body-bytes at > (413 "content too large" framing-error) when
+  dup config `max-body-bytes at > (413 "content too large" framing-error) () branch
   (|connection leftover request-line headers length|
    connection request-line headers connection leftover length read-body build-request)
   apply) `read-request defp
@@ -598,8 +599,8 @@
   "Validate and encode a response in full, and then write it, without its body when the request was
    HEAD. A rejected response is reported, and the server responds with 500 instead.")
  ((render-response) cons @attempt
-  dup `ok has?
-  (`ok at first swap (head-only) when nip net.write)
+  (`ok has?)
+  (`ok at first swap (head-only) () branch nip net.write)
   (`err at nip fail-request)
   if) `write-response defp
 
@@ -610,7 +611,7 @@
  ### defp handler-success
  (connection config head? values -- :
   "Write the single response that a handler left, or report the failure and respond with 500.")
- (dup len 1 =
+ ((len 1 =)
   (first write-response)
   (nip len wrap "handler left {} values instead of one response" str.format
    `contract error.new swap error.with-message fail-request)
@@ -620,7 +621,7 @@
  (connection config handler request -- :
   "Run the handler in a fresh unit and write its response; a HEAD request gets no body.")
  (dup `method at "HEAD" match? swap wrap rolldown cat @attempt
-  dup `ok has?
+  (`ok has?)
   (`ok at handler-success)
   (`err at nip fail-request)
   if) `run-handler defp
@@ -632,7 +633,7 @@
  (dup `kind at
   [timeout (pop 408 answer)
    io (pop pop pop)
-   (pop dup `data {} dict.get `status 0 dict.get dup 0 =
+   (pop dup `data {} dict.get `status 0 dict.get (0 =)
     (pop fail-request)
     (nip answer)
     if)]
@@ -641,7 +642,7 @@
  ### defp dispatch-read
  (connection config handler reader result -- :
   "Continue from the reader child's result or its failure.")
- (dup `ok has?
+ ((`ok has?)
   (nip `ok at first run-handler)
   (`err at swap dup task.cancel task.await pop nip read-failure)
   if) `dispatch-read defp
@@ -664,8 +665,8 @@
   connection config handler 3 pack (handle-connection) cat @attempt
   connection port.shutdown
   config swap
-  dup `err has?
-  (`err at dup `kind at `io match? (pop pop) (report) if)
+  (`err has?)
+  (`err at (`kind at `io match?) (pop pop) (report) if)
   (pop pop)
   if) `serve-connection defp
 
@@ -690,7 +691,7 @@
    connection.")
  (|listener config handler tasks|
   listener config handler
-  tasks dup len config `max-in-flight at >= (reap-one) when
+  tasks dup len config `max-in-flight at >= (reap-one) () branch
   accept-one) `serve-step defp
 
  ### defp accept-loop

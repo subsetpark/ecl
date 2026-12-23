@@ -1267,7 +1267,7 @@ fn controllerCancelled(raw: *anyopaque) callconv(.c) bool {
     const op = ctx.operation() orelse return ctx.cell.closed.load(.acquire);
     lock(&op.mutex);
     defer unlock(&op.mutex);
-    return op.ticket.isCancelled() or (!op.ticket.committed() and ctx.cell.closed.load(.acquire));
+    return op.ticket.observeCancellation(ctx.cell.closed.load(.acquire));
 }
 
 fn controllerEndpointParent(ctx: *ControllerContext, owner: abi.EndpointOwner) ?EndpointParent {

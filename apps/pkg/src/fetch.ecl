@@ -64,7 +64,7 @@
  (requirement -- bytes : "Fetch the already selected source without resolving a tag again.")
  (|requirement|
   requirement `source at
-  dup `kind at `archive match?
+  (`kind at `archive match?)
   (`url at archive)
   (dup `url at swap `commit at `commit swap git 1 at)
   if

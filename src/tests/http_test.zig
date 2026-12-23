@@ -635,7 +635,7 @@ test "http: compressed and repeated response header limits are enforced before n
     for (cases) |case| {
         var runtime = try session.Session.init(allocator, &.{}, inputs.inputs(.{ .http_limits = case.limits }), .cooperative, .evaluate);
         defer runtime.deinit();
-        const source = try std.fmt.allocPrint(allocator, "({{method \"GET\" target \"http://127.0.0.1:{d}{s}\"}} http.send) @attempt dup `err has? ( `err at `kind at ) (pop `ok) if", .{ server.port, case.path });
+        const source = try std.fmt.allocPrint(allocator, "({{method \"GET\" target \"http://127.0.0.1:{d}{s}\"}} http.send) @attempt (`err has?) ( `err at `kind at ) (pop `ok) if", .{ server.port, case.path });
         defer allocator.free(source);
         try runHttp(&runtime, source, case.expected);
     }
