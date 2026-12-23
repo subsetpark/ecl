@@ -1642,7 +1642,9 @@ controllers (§11.7).
    bounded scheduler steps for a descriptor that declares cooperative execution.
 4. **Cancellation.** Closing stops admission and cancels queued and active
    operations, and a lane is reused only after the callback has acknowledged
-   cancellation and returned.
+   cancellation and returned. When a callback is told that its resource has
+   closed, its operation is cancelled in the same step, so an operation that
+   stopped early never completes as a success (`Ticket.observeCancellation`).
 5. **Join.** The execution group publishes the terminal fact, releases its
    execution reference, and detaches the task-scope memberships only after every
    job has returned and every lane has been joined.
