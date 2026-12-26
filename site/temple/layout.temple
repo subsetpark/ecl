@@ -1,0 +1,78 @@
+{$
+(def default-nav
+  [{:label "Home" :href "/"}
+   {:label "Getting Started" :href "/getting-started.html"}
+   {:label "Docs" :href "/docs.html"}])
+$}{%
+(def ctx (or args {}))
+(def site-meta (or (ctx :meta) {}))
+(def item (or (ctx :_item) {}))
+(def lang (or (ctx :lang) (site-meta :lang) "en"))
+(def site-title (or (site-meta :title) "ECL"))
+(def site-desc (site-meta :description))
+(def page-title (or (ctx :title) (item :title)))
+(def full-title
+  (if (and page-title (not= page-title site-title))
+    (string page-title " — " site-title)
+    site-title))
+(def description (or (ctx :description) (item :description) site-desc))
+(def author (or (ctx :author) (item :author) (site-meta :author)))
+(def email (site-meta :email))
+(def stylesheet (or (ctx :stylesheet) "/assets/style.css"))
+(def nav-items (or (ctx :nav) (site-meta :nav) default-nav))
+(def current-path (or (ctx :current-path) (item :url) (item :path) ""))
+(def year (or (ctx :year) ((os/date) :year)))
+%}<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{{ full-title }}</title>
+{% (when description %}  <meta name="description" content="{{ description }}">
+{% ) %}{% (when author %}  <meta name="author" content="{{ author }}">
+{% ) %}  <link rel="stylesheet" href="{{ stylesheet }}">
+{% (when (ctx :head) %}  {- (ctx :head) -}
+{% ) %}</head>
+
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <div class="site-shell">
+    <header class="site-header">
+      <div class="site-brand">
+        <a class="site-title" href="/">{{ site-title }}</a>
+{% (when site-desc %}        <p class="site-tagline">{{ site-desc }}</p>
+{% ) %}      </div>
+{% (when (and nav-items (not (empty? nav-items))) %}
+      <nav class="site-nav" aria-label="Primary">
+        <ul>
+{% (each link nav-items
+     (def href (link :href))
+     (def active? (= href current-path)) %}          <li><a href="{{ href }}"{% (when active? %} aria-current="page"{% ) %}>{{ (link :label) }}</a></li>
+{% ) %}        </ul>
+      </nav>
+{% ) %}    </header>
+
+    <main id="main-content" class="site-main" tabindex="-1">
+
+{% (when page-title %} <h2>{{ page-title }}</h2>
+{% ) %}
+
+{% (cond
+     (item :index) (do
+     	(prin "<ul>")
+	(each i (item :index)
+	  (prin (format-index-entry i)))
+	(print "</ul>"))
+     (item :markdown)  (prin (bagatto/markdown->html (item :markdown)))) %}
+    </main>
+
+    <footer class="site-footer">
+      <p>&copy; {{ year }}{% (when author %} {{ author }}{% ) %}{% (when email %} &middot; <a href="mailto:{{ email }}">{{ email }}</a>{% ) %}</p>
+{% (when (ctx :footer) %}      {- (ctx :footer) -}
+{% ) %}    </footer>
+  </div>
+</body>
+
+</html>

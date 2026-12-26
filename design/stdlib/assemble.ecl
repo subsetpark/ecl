@@ -311,8 +311,6 @@
  "design/stdlib/core.md" "Prelude and core" "" `core exports (chars) each prelude-ranks () section
  swap cons
  `cwd "design/stdlib/preamble.md" fs.read-text "\n" str.split trim-trailing "\n" str.join swap cons
- "<!-- Generated from design/stdlib by design/stdlib/assemble.ecl; edit the fragments. -->" swap
- cons
  "\n\n" str.join "\n" cat) `document def
 
 args dup len 0 = swap ["--check"] match? or

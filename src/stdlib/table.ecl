@@ -172,8 +172,8 @@
 
  ### def left-join-with
  (left right pairs fill -- table :
-  "Return the stable left equijoin, using fill values for unmatched rows. `fill` must hold a value
-   for every appended right column.")
+  "Return the stable left equijoin, using fill values for unmatched rows. `fill` is a dictionary
+   keyed by column name that must hold a value for every appended right column.")
  (|left right pairs fill|
   left
   right pairs join-extra

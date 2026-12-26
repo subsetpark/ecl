@@ -32,11 +32,7 @@
 ### def each-prior
 (list seed (q: prior current -- result) -- list :
  "Apply `q` to each successive pair of elements in `list`, using `seed` as the predecessor of the
-  first element.
-
-   Ex:
-     [12 13 11] 10 (-) each-prior
-   [-2 -1 2]")
+  first element.")
 (|xs seed quotation| seed xs cons -1 drop xs quotation zip-with) `each-prior def
 
 ### def empty?
@@ -145,10 +141,8 @@
 
 ### def converges
 (value (q: a -- a) -- list :
- "
-  Construct a list containing `value` and the results of successive
-  applications of `q`, until the result matches
-   either `value` or the immediately preceding result.")
+ "Construct a list containing `value` and the results of successive applications of `q`, until the
+  result matches either `value` or the immediately preceding result.")
 (|value quotation|
  value value value wrap quotation each first 3 pack
  (|state|
@@ -273,8 +267,9 @@ def
 
 ### def case-with
 (x clauses (key: x -- k) -- ... :
- "Like `case`, but match the clause keys against the result of applying `key` to `x`, and apply the
-  selected action with `x` itself on the stack.")
+ "Like `case`, but match the clause keys against the result of applying `key` to `x`. A matched
+  action runs with `x` on the stack; the else action runs with `x` and the unmatched key on the
+  stack.")
 (|x clauses key| x x key apply clauses case) `case-with def
 
 ### def converge

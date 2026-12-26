@@ -29,5 +29,49 @@ l {read-timeout-ms 5000} (handler) http.server.@serve
 ```ecl
 {status 200 headers {"set-cookie" ("a=1" "b=2")} body "ok"}
 http.server.render-response chars
-# => "HTTP/1.1 200 OK\u{D}\u{A}set-cookie: a=1\u{D}\u{A}set-cookie: b=2\u{D}\u{A}Content-Length: 2\u{D}\u{A}Connection: close\u{D}\u{A}\u{D}\u{A}ok"
+# => "HTTP/1.1 200 OK\u{d}\nset-cookie: a=1\u{d}\nset-cookie: b=2\u{d}\nContent-Length: 2\u{d}\nConnection: close\u{d}\n\u{d}\nok"
+```
+
+### @serve
+
+#### Examples
+
+Serve requests from a listener until the enclosing unit ends or is cancelled:
+
+```ecl
+{address "127.0.0.1" port 8080} net.listen
+{read-timeout-ms 5000}
+(pop 200 "ok" http.response.text)
+http.server.@serve
+```
+
+### content-length
+
+#### Examples
+
+```ecl
+{"content-length" ("12")} http.server.content-length
+# => 12
+{} http.server.content-length
+# => 0
+```
+
+### parse-headers
+
+#### Examples
+
+```ecl
+("Host: example.com" "X-Tag: a" "x-tag: b") http.server.parse-headers
+# => {"host" ("example.com") "x-tag" ("a" "b")}
+```
+
+### route
+
+#### Examples
+
+```ecl
+{method "GET" path "/users/42"}
+[["GET" "/users/:id" ("id" http.request.param 200 swap http.response.text)]]
+http.server.route
+# => {status 200 headers {"content-type" ("text/plain; charset=utf-8")} body "42"}
 ```

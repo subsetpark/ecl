@@ -43,7 +43,7 @@ execute 'syntax match eclDelimitedSymbol /' . s:atom_start
       \ . "'[^'[:cntrl:]]\\+'" . s:atom_end . '/'
 
 execute 'syntax match eclDefinition /' . s:atom_start
-      \ . '\%(defp\?\|setp\?\|test\|@defm\)' . s:atom_end . '/'
+      \ . '\%(defp\?\|setp\?\|importp\?\|test\|@defm\)' . s:atom_end . '/'
 
 syntax match eclComment /#.*/ contains=@Spell
 

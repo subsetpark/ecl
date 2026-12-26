@@ -67,9 +67,9 @@ fn totalPrimitive(comptime operation: BinaryOp, comptime empty: i64) env.Primiti
 
 fn binaryDefinition(comptime operation: BinaryOp) env.BuiltinWord {
     return switch (operation) {
-        .add => .{ .name = operation.spelling(), .primitive = bindBinary(operation), .effect = "x y -- z", .doc = "Evaluate `x` + `y`" },
-        .sub => .{ .name = operation.spelling(), .primitive = bindBinary(operation), .effect = "x y -- z", .doc = "Evaluate `x` - `y`" },
-        .mul => .{ .name = operation.spelling(), .primitive = bindBinary(operation), .effect = "x y -- z", .doc = "Evaluate `x` * `y`" },
+        .add => .{ .name = operation.spelling(), .primitive = bindBinary(operation), .effect = "x y -- z", .doc = "Evaluate `x` + `y`." },
+        .sub => .{ .name = operation.spelling(), .primitive = bindBinary(operation), .effect = "x y -- z", .doc = "Evaluate `x` - `y`." },
+        .mul => .{ .name = operation.spelling(), .primitive = bindBinary(operation), .effect = "x y -- z", .doc = "Evaluate `x` * `y`." },
         .div => .{ .name = operation.spelling(), .primitive = bindBinary(operation), .effect = "x y -- z", .doc = "Evaluate `x` / `y`. Any nonzero number / 0 is signed inf; 0 / 0 is `` `domain ``" },
         .int_div => .{ .name = operation.spelling(), .primitive = bindBinary(operation), .effect = "x y -- z", .doc = "Evaluate `x` / `y`, with a floored integer result." },
         .atan2 => .{ .name = operation.spelling(), .primitive = bindBinary(operation), .effect = "y x -- z", .doc = "Two-argument arctangent." },

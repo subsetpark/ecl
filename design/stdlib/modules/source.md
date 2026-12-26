@@ -6,5 +6,5 @@
 
 ```ecl
 "() `example @defm" parse source.declarations
-# => (example)
+# => (`example)
 ```

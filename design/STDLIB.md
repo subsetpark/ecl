@@ -1,11 +1,22 @@
-<!-- Generated from design/stdlib by design/stdlib/assemble.ecl; edit the fragments. -->
+{:title "The ECL standard library"
+ :slug "stdlib"
+ :prefix ["docs"]}
 
-# ECL standard library reference
+%%%
 
 ## Prelude and core
 
 ### \*
-`( x y -- z )` — Evaluate `x` * `y`
+`( x y -- z )` — Evaluate `x` * `y`.
+
+#### Examples
+
+```ecl
+3 4 *
+# => 12
+[1 2 3] 10 *
+# => [10 20 30]
+```
 
 ### \*%
 `( x y -- z )` — Multiply integers modulo 2^64 in two's complement, wrapping where `*` raises `` `overflow ``.
@@ -22,11 +33,29 @@
 ### \*file\*
 `( -- string )` — Return the source name attached to the currently executing reader-authored occurrence.
 
+#### Examples
+
+Inside a source file, `*file*` returns that file's path; in `-e` evaluation it
+returns `"<command>"`:
+
+```ecl
+*file*
+# => "<command>"
+```
+
 ### \*module\*
 `( -- module-name )` — Return the name of the module whose code is running.
 
+#### Examples
+
+```ecl
+((*module*) `name def) `ex @defm
+ex.name
+# => ex
+```
+
 ### +
-`( x y -- z )` — Evaluate `x` + `y`
+`( x y -- z )` — Evaluate `x` + `y`.
 
 #### Examples
 
@@ -46,28 +75,98 @@
 ```
 
 ### -
-`( x y -- z )` — Evaluate `x` - `y`
+`( x y -- z )` — Evaluate `x` - `y`.
+
+#### Examples
+
+```ecl
+10 3 -
+# => 7
+[5 6 7] 1 -
+# => [4 5 6]
+```
 
 ### -%
 `( x y -- z )` — Subtract integers modulo 2^64 in two's complement, wrapping where `-` raises `` `overflow ``.
 
+#### Examples
+
+```ecl
+-9223372036854775808 1 -%
+# => 9223372036854775807
+```
+
 ### /
 `( x y -- z )` — Evaluate `x` / `y`. Any nonzero number / 0 is signed inf; 0 / 0 is `` `domain ``
+
+#### Examples
+
+```ecl
+7 2 /
+# => 3.5
+1 0 /
+# => inf
+```
 
 ### <
 `( x y -- bool )` — Evaluate `x` < `y`.
 
+#### Examples
+
+```ecl
+2 3 <
+# => 1
+[1 3 5] 3 <
+# => [1 0 0]
+```
+
 ### <=
 `( x y -- bool )` — Evaluate `x` <= `y`.
+
+#### Examples
+
+```ecl
+3 3 <=
+# => 1
+[1 3 5] 3 <=
+# => [1 1 0]
+```
 
 ### =
 `( x y -- bool )` — Pervasively evaluate `x` = `y`.
 
+#### Examples
+
+```ecl
+3 3 =
+# => 1
+[1 2 3] [1 9 3] =
+# => [1 0 1]
+```
+
 ### >
 `( x y -- bool )` — Evaluate `x` > `y`.
 
+#### Examples
+
+```ecl
+5 3 >
+# => 1
+[1 3 5] 3 >
+# => [0 0 1]
+```
+
 ### >=
 `( x y -- bool )` — Evaluate `x` >= `y`.
+
+#### Examples
+
+```ecl
+3 3 >=
+# => 1
+[1 3 5] 3 >=
+# => [0 1 1]
+```
 
 ### @attempt
 `( quotation -- result )` — Run the quotation as a new unit on an empty, isolated stack. It will push a result object, containing either `ok <values>` with the successful stack values as a list, or `{err <error dict>}`.
@@ -79,8 +178,34 @@
 # => {ok [1 5]}
 ```
 
+```ecl
+(7 0 div) @attempt
+# => {
+#   err {
+#     kind domain
+#     msg "kernel arithmetic is outside its domain"
+#     word div
+#     trace (`div)
+#     data {
+#       source "<repl>"
+#       line 1
+#       col 6
+#       sites ({source "<repl>" line 1 col 6})
+#     }
+#   }
+# }
+```
+
 ### @defm
 `( body module-name -- )` — Construct a module image and register it under `module-name`. The body is run in a new unit.
+
+#### Examples
+
+```ecl
+((2 *) `double def) `math @defm
+21 math.double
+# => 42
+```
 
 ### @give
 `( ports quotation -- task )` — Create a new task and evaluate `quotation`. The task's stack will be seeded with the contents of `ports`. Every port in `ports` additionally has its ownership transferred to the new task; the port's lifetime is determined by the lifetime of the task that owns it.
@@ -96,6 +221,14 @@ wrap (net.local-address `port at 0 >) @give task.await
 ### @load
 `( path -- )` — Evaluate the source file at `path`. The file is run in a new unit.
 
+#### Examples
+
+Evaluate another source file in its own unit:
+
+```ecl
+"helpers.ecl" @load
+```
+
 ### @spawn
 `( quotation -- task )` — Create a new task and evaluate `quotation`.
 
@@ -109,11 +242,35 @@ wrap (net.local-address `port at 0 >) @give task.await
 ### @test
 `( descriptor -- result )` — When in a test session, execute the test described by `descriptor` in a new unit. Returns `{ok (values)}` or `{err error}`.
 
+#### Examples
+
+Inside a test session (such as `ecl test`), `@test` runs a descriptor from
+`tests` and returns a result dictionary:
+
+```ecl
+tests first @test
+# => {ok []}
+```
+
 ### above
 `( ... (q: ... -- ...) -- ... )` — Evaluate `q`, then restore the values it consumed above its results, in their original order.
 
+#### Examples
+
+```ecl
+3 4 (+) above
+# => 7 3 4
+```
+
 ### abs
 `( x -- y )` — Evaluate the absolute value of `x`.
+
+#### Examples
+
+```ecl
+[-3 0 4] abs
+# => [3 0 4]
+```
 
 ### all?
 `( list (p: a -- bool) -- bool )` — Return 1 when `p` returns 1 for every element of `list`; otherwise return 0.
@@ -128,17 +285,60 @@ wrap (net.local-address `port at 0 >) @give task.await
 ### and
 `( x y -- bool )` — Evaluate boolean `x` and `y`.
 
+#### Examples
+
+```ecl
+1 0 and
+# => 0
+[1 1 0] [1 0 1] and
+# => [1 0 0]
+```
+
 ### any?
 `( list (p: a -- bool) -- bool )` — Return 1 when `p` returns 1 for at least one element of `list`; otherwise return 0.
+
+#### Examples
+
+```ecl
+[1 3 4] (2 mod 0 =) any?
+# => 1
+[1 3 5] (2 mod 0 =) any?
+# => 0
+```
 
 ### apply
 `( quotation -- ... )` — Run `quotation` on the current stack.
 
+#### Examples
+
+```ecl
+3 4 (+) apply
+# => 7
+```
+
 ### args
 `( -- arguments )` — The process arguments following the script or source, as a list of strings.
 
+#### Examples
+
+When invoked as `ecl script.ecl alpha beta`, `args` returns the trailing
+arguments as a list of strings:
+
+```ecl
+args
+# => ("alpha" "beta")
+```
+
 ### assert
 `( bool error -- )` — Raise `error` unless `bool` is 1.
+
+#### Examples
+
+```ecl
+1 `domain error.new assert
+(0 `domain error.new assert) @attempt `err at `kind at
+# => domain
+```
 
 ### at
 `( collection key -- value )` — Index a list or look up a dict key. A list pervades over the selector; a dict takes it as one whole key.
@@ -153,29 +353,98 @@ wrap (net.local-address `port at 0 >) @give task.await
 ### at-path
 `( ds path -- x )` — Follow `path` through `ds` via `at`; an empty path returns `ds` unchanged.
 
+#### Examples
+
+```ecl
+{a [10 20 30]} [a 1] at-path
+# => 20
+{a 1} [] at-path
+# => {a 1}
+```
+
 ### atan2
 `( y x -- z )` — Two-argument arctangent.
+
+#### Examples
+
+```ecl
+0 1 atan2
+# => 0.0
+1 1 atan2
+# => 0.7853981633974483
+```
 
 ### band
 `( x y -- z )` — Bitwise and.
 
+#### Examples
+
+```ecl
+12 10 band
+# => 8
+```
+
 ### below
 `( ... (q: ... -- ...) -- ... )` — Evaluate `q`, then restore the values it consumed below its results, in their original order.
+
+#### Examples
+
+```ecl
+3 4 (+) below
+# => 3 4 7
+```
 
 ### bi
 `( ... p q -- ... )` — Apply `p` and `q` to the same view of the stack. Push `p`'s results, followed by `q`'s results.
 
+#### Examples
+
+```ecl
+[1 2 3 4] (sum) (len) bi /
+# => 2.5
+```
+
 ### bnot
 `( x -- y )` — Bitwise not.
+
+#### Examples
+
+```ecl
+0 bnot
+# => -1
+5 bnot
+# => -6
+```
 
 ### bor
 `( x y -- z )` — Bitwise or.
 
+#### Examples
+
+```ecl
+12 10 bor
+# => 14
+```
+
 ### both
 `( x y q -- ... )` — Apply `q` to `x` and `y`.
 
+#### Examples
+
+```ecl
+3 4 (dup *) both
+# => 9 16
+```
+
 ### bracket
-`( ... p q -- ... )` — Apply `q` to the inputs it takes from the top of the stack and `p` to the inputs it takes from what remains. Push `p`'s results, followed by `q`'s results, in place of everything they consumed. `q` runs first. `(p) (q) bracket` is `[(p) (q)] spread`.
+`( ... p q -- ... )` — Apply `q` to the inputs it takes from the top of the stack and `p` to the inputs it takes from what remains. Push `p`'s results, followed by `q`'s results, in place of everything they consumed.
+
+#### Examples
+
+```ecl
+3 10 (1 +) (2 *) bracket
+# => 4 20
+```
 
 ### branch
 `( bool then else -- ... )` — Consume `bool`. Evaluate `then` when it is 1, and `else` when it is 0.
@@ -190,11 +459,34 @@ wrap (net.local-address `port at 0 >) @give task.await
 ### bsl
 `( x count -- y )` — Shift the bit pattern left by `count` places, truncating bits shifted off the top.
 
+#### Examples
+
+```ecl
+1 4 bsl
+# => 16
+```
+
 ### bsr
 `( x count -- y )` — Shift the bit pattern right by `count` places, filling zeros from the top.
 
+#### Examples
+
+```ecl
+16 2 bsr
+# => 4
+-1 60 bsr
+# => 15
+```
+
 ### bxor
 `( x y -- z )` — Bitwise exclusive or.
+
+#### Examples
+
+```ecl
+12 10 bxor
+# => 6
+```
 
 ### bytes
 `( value -- bytes )` — Encode a UTF-8 string as a byte list: an integer list whose elements are 0 through 255.
@@ -209,11 +501,36 @@ wrap (net.local-address `port at 0 >) @give task.await
 ### bytes?
 `( value -- bool )` — Return 1 when the value is a byte list, a list of integers in `0...255` such as `bytes` returns and `stream.write` accepts as one piece, and 0 for anything else, including a string.
 
+#### Examples
+
+```ecl
+"hi" bytes bytes?
+# => 1
+"hi" bytes?
+# => 0
+```
+
 ### cat
 `( left right -- list )` — Concatenate `left` and `right`.
 
+#### Examples
+
+```ecl
+[1 2] [3 4] cat
+# => [1 2 3 4]
+"ec" "l" cat
+# => "ecl"
+```
+
 ### ceil
 `( x -- integer )` — Round up to the nearest integer.
+
+#### Examples
+
+```ecl
+[-1.2 1.2 2.0] ceil
+# => [-1 2 2]
+```
 
 ### char
 `( value -- chars )` — Return a char unchanged, or the char with an int's codepoint. A string is returned unchanged, and a list of chars or codepoints becomes the string of those chars. An int or list element outside the Unicode scalar range is `domain`. Unlike `chars`, integers are codepoints, not UTF-8 bytes.
@@ -238,8 +555,22 @@ wrap (net.local-address `port at 0 >) @give task.await
 ### clamp
 `( value lower upper -- bounded )` — Constrain `value` to the inclusive interval between `lower` and `upper`.
 
+#### Examples
+
+```ecl
+[-5 5 15] 0 10 clamp
+# => [0 5 10]
+```
+
 ### cleave
 `( ... quotations -- ... )` — Apply each quotation in `quotations` to the same view of the stack. Push each quotation's results to the stack in order.
+
+#### Examples
+
+```ecl
+[2 4 6] [(first) (last) (len)] cleave
+# => 2 6 3
+```
 
 ### cmp
 `( left right -- ordering )` — Return -1 if `left` < `right`, 0 if `left` = `right`, and 1 if `left` > `right`.
@@ -262,7 +593,7 @@ wrap (net.local-address `port at 0 >) @give task.await
 ```
 
 ### cond
-`( clauses -- ... )` — Conditionally evaluate the first action in `clauses` whose predicate is true.
+`( clauses -- ... )` — Evaluate the first action in `clauses` whose predicate is true.
 
 `clauses` consists of an odd number of quotations; every odd quotation (except the last) is a predicate, and is directly followed by its associated action. If no predicate evaluates to true, then evaluate the last quotation (`else`). Each quotation runs against the same view of the stack.
 
@@ -291,6 +622,13 @@ wrap (net.local-address `port at 0 >) @give task.await
 ### cos
 `( x -- y )` — Evaluate the cosine of `x`.
 
+#### Examples
+
+```ecl
+0 cos
+# => 1.0
+```
+
 ### cut
 `( list indices -- pieces )` — Split `list` into sublists starting at every element of `indices`.
 
@@ -298,46 +636,138 @@ wrap (net.local-address `port at 0 >) @give task.await
 
 ```ecl
 [0 1 2 3 4 5 6] [0 2 5] cut
-# => [[0 1] [2 3 4] [5 6]]
+# => ([0 1] [2 3 4] [5 6])
 "hello world" [6] cut
-# => ["world"]
+# => ("world")
 ```
 
 ### def
 `( ... body name -- )` — Bind `name` to `body` in the current namespace. Optionally, consume an annotation quotation below the body as binding metadata.
 
+#### Examples
+
+```ecl
+(dup *) `sq def
+5 sq
+# => 25
+```
+
 ### defp
 `( ... body name -- )` — Bind `name` to `body` in the current namespace. This is only valid in a module body, and prevents the binding from being accessed outside of the module image. Optionally, consume an annotation quotation below the body as binding metadata.
+
+#### Examples
+
+```ecl
+((1 +) `inc defp (inc 2 *) `f def) `m @defm
+4 m.f
+# => 10
+```
 
 ### del
 `( collection selector -- collection )` — Remove the element at `selector` inside of `collection`. When `collection` is a list, selector behaviour is pervasive; when `collection` is a dict, `selector` is treated as a whole-value key.
 
+#### Examples
+
+```ecl
+[10 20 30 40] [1 3] del
+# => [10 30]
+{a 1 b 2} `a del
+# => {b 2}
+```
+
 ### dip
 `( x (q: ... -- ...) -- ... x )` — Run a quotation beneath a protected top stack value: evaluate `q` with `x` removed, then push `x` on top of its results.
+
+#### Examples
+
+```ecl
+2 3 (10 *) dip
+# => 20 3
+```
 
 ### dip-n
 `( ... (q: ... -- ...) n -- ... )` — Run a quotation beneath the top `n` stack values: evaluate `q` with them removed, then push them back in their original order after its results.
 
+#### Examples
+
+```ecl
+1 2 3 (10 *) 2 dip-n
+# => 10 2 3
+```
+
 ### dip2
 `( x y (q: ... -- ...) -- ... x y )` — Run `q` beneath `x y`, then push `x y` back in their original order after its results.
+
+#### Examples
+
+```ecl
+1 2 3 (10 *) dip2
+# => 10 2 3
+```
 
 ### distinct
 `( list -- list )` — Return a list with the first occurrence of each distinct element of `list`, in order.
 
+#### Examples
+
+```ecl
+[3 1 3 2 1] distinct
+# => [3 1 2]
+```
+
 ### div
 `( x y -- z )` — Evaluate `x` / `y`, with a floored integer result.
+
+#### Examples
+
+```ecl
+7 2 div
+# => 3
+-7 2 div
+# => -4
+```
 
 ### doc
 `( name -- string )` — Return the canonical documentation string of `name`.
 
+#### Examples
+
+```ecl
+`dup doc
+# => "Duplicate the top stack value."
+```
+
 ### drop
 `( list count -- result )` — Remove the first `count` elements of `list`, or the last `count` if `count` is negative.
+
+#### Examples
+
+```ecl
+[1 2 3 4] 2 drop
+# => [3 4]
+[1 2 3 4] -1 drop
+# => [1 2 3]
+```
 
 ### dup
 `( x -- x x )` — Duplicate the top stack value.
 
+#### Examples
+
+```ecl
+5 dup
+# => 5 5
+```
+
 ### dup2
 `( x y -- x y x y )` — Copy the top two stack values onto the top, preserving their order.
+
+#### Examples
+
+```ecl
+1 2 dup2
+# => 1 2 1 2
+```
 
 ### each
 `( collection (q: a -- b) -- collection )` — Evaluate `q` against every element in `collection`, collecting the results of each application in order in a collection of the same type. When `collection` is a dict, then `a` is a value in `collection`, and it's mapped back to the same key in the result.
@@ -355,10 +785,11 @@ wrap (net.local-address `port at 0 >) @give task.await
 ### each-prior
 `( list seed (q: prior current -- result) -- list )` — Apply `q` to each successive pair of elements in `list`, using `seed` as the predecessor of the first element.
 
-```
- Ex:
-   [12 13 11] 10 (-) each-prior
- [-2 -1 2]
+#### Examples
+
+```ecl
+[12 13 11] 10 (-) each-prior
+# => [-2 -1 2]
 ```
 
 ### effect
@@ -374,14 +805,45 @@ wrap (net.local-address `port at 0 >) @give task.await
 ### empty?
 `( list -- bool )` — Return 1 when `list` has no elements and 0 otherwise.
 
+#### Examples
+
+```ecl
+[] empty?
+# => 1
+[1] empty?
+# => 0
+```
+
 ### execute
 `( word -- ... )` — Evaluate a symbol's binding and dispatch.
+
+#### Examples
+
+```ecl
+3 4 `+ execute
+# => 7
+```
 
 ### exit
 `( status -- )` — Called from the root unit, cancel and quiesce all descendants, then terminate the process with the given status.
 
+#### Examples
+
+Terminate the process immediately with exit status 0:
+
+```ecl
+0 exit
+```
+
 ### exp
 `( x -- y )` — Evaluate e ^ `x`.
+
+#### Examples
+
+```ecl
+0 exp
+# => 1.0
+```
 
 ### exports
 `( module-name -- names )` — Return the public words of a module as a list of symbols in codepoint order.
@@ -390,7 +852,7 @@ wrap (net.local-address `port at 0 >) @give task.await
 
 ```ecl
 `tar exports
-# => (read unpack)
+# => (`read `unpack)
 ```
 
 ### filter
@@ -406,6 +868,15 @@ wrap (net.local-address `port at 0 >) @give task.await
 ### find
 `( haystack needle -- index )` — Return the index of the first element of `haystack` for which `needle match?` returns 1, or the list length when no element matches.
 
+#### Examples
+
+```ecl
+[10 20 30] 20 find
+# => 1
+[10 20 30] 99 find
+# => 3
+```
+
 ### first
 `( list -- value )` — Return the first element of `list`.
 
@@ -418,6 +889,15 @@ wrap (net.local-address `port at 0 >) @give task.await
 
 ### first-where
 `( counts -- index )` — For each element `e` at index `i` of `counts`: return the first `i` where `e 0 >`. Return the length of `counts` otherwise.
+
+#### Examples
+
+```ecl
+[0 0 1 0 1] first-where
+# => 2
+[0 0 0] first-where
+# => 3
+```
 
 ### flip
 `( vec -- flipped )` — Transpose rectangular vector `vec` along the diagonal.
@@ -444,6 +924,13 @@ wrap (net.local-address `port at 0 >) @give task.await
 ### floor
 `( x -- integer )` — Round down to the nearest integer.
 
+#### Examples
+
+```ecl
+[-1.2 1.2 2.0] floor
+# => [-2 1 2]
+```
+
 ### fold
 `( accumulator list (acc a -- acc) -- accumulator )` — Reduce left-to-right from the supplied accumulator.
 
@@ -457,11 +944,39 @@ wrap (net.local-address `port at 0 >) @give task.await
 ### fold1
 `( list (acc a -- acc) -- value )` — Reduce a nonempty list left to right from its first element.
 
+#### Examples
+
+```ecl
+[1 2 3 4] (+) fold1
+# => 10
+```
+
 ### for
 `( ... collection (q: ... a -- ...) -- ... )` — Push each element of `collection` in order, and evaluate `q` on the stack after each push. A dict supplies its values. `q` runs on the whole stack, so the values beneath `collection` can hold running state. `for` does not check what `q` consumes or leaves.
 
+#### Examples
+
+```ecl
+0 [1 2 3] (+) for
+# => 6
+```
+
 ### getenv
 `( name -- value )` — Return the value of the variable `name` in the process environment.
+
+#### Examples
+
+```ecl
+("ECL_MISSING_VAR" getenv) @attempt `err at `kind at
+# => io
+```
+
+Read a variable that is set in the process environment:
+
+```ecl
+"HOME" getenv
+# Leaves the value of HOME as a string.
+```
 
 ### grade
 `( collection -- positions )` — Return the positions of `collection` in the ascending order of their elements: indices for a list, and keys for a dict, ordered by their values. The sort is stable, so equal elements keep their original order.
@@ -511,14 +1026,45 @@ they keep the order of their first occurrence:
 ### group-columns
 `( columns -- groups )` — Group rows from a nonempty list of equal-length columns. Keys are whole composite lists; row indices within each group are ascending. Zero rows produces an empty dictionary. An empty column list or ragged columns raises `` `shape ``; non-list columns raise `` `type ``.
 
+#### Examples
+
+```ecl
+[[1 2 1] ["a" "b" "a"]] group-columns
+# => {(1 "a") [0 2] (2 "b") [1]}
+```
+
 ### has?
 `( haystack needle -- bool )` — `in?` with its operands reversed: return 1 if `haystack` contains `needle`. A list haystack pervades over `needle`; a dict haystack takes `needle` as one whole key.
 
+#### Examples
+
+```ecl
+[1 2 3] [2 5] has?
+# => [1 0]
+{a 1 b 2} `a has?
+# => 1
+```
+
 ### helper
-`( quotation -- quotation )` — Mark a quotation read from source as a helper body and return it. A word defined with a helper body reports a failure inside it at the place that called the word, as an assertion does: `(body) helper `name def`. Every word still appears in `trace`.
+`( quotation -- quotation )` — Mark a quotation read from source as a helper body and return it. A word defined with a helper body reports a failure inside it at the place that called the word, as an assertion does: ``(body) helper `name def``. Every word still appears in `trace`.
+
+#### Examples
+
+```ecl
+(0 > `domain error.new assert) helper `positive! def
+`positive! see
+# Prints: (0 > `domain error.new assert) helper `positive! def
+```
 
 ### id
 `( x -- x )` — Return the top value unchanged. Inside a measured quotation it takes the value from beneath, so `(pop id)` selects the second value.
+
+#### Examples
+
+```ecl
+42 id
+# => 42
+```
 
 ### if
 `( ... test then else -- ... )` — Evaluate `test` and then restore any consumed elements. If `test` pushes 1, evaluate `then`. If `test` pushes 0, evaluate `else`. The chosen quotation runs on the stack as it was before `test`, without the boolean. To choose by a boolean that is already on the stack, use `branch`.
@@ -535,8 +1081,24 @@ they keep the order of their first occurrence:
 ### import
 `( module-name bindings -- )` — For each value in `bindings`, create a public alias in the current namespace from <value> to <module-name>.<value>.
 
+#### Examples
+
+```ecl
+`str (`upper) import
+"hi" upper
+# => "HI"
+```
+
 ### importp
 `( module-name q -- )` — For each value in `bindings`, create a private alias in the current namespace from <value> to <module-name>.<value>.
+
+#### Examples
+
+```ecl
+(`str (`upper) importp (upper) `shout def) `m @defm
+"hi" m.shout
+# => "HI"
+```
 
 ### in?
 `( needle haystack -- bool )` — Return 1 if `needle` is in `haystack`. A list haystack pervades over `needle`; a dict haystack takes `needle` as one whole key.
@@ -581,17 +1143,56 @@ they keep the order of their first occurrence:
 ### last
 `( list -- value )` — Return the final element of `list`.
 
+#### Examples
+
+```ecl
+[10 20 30] last
+# => 30
+```
+
 ### len
 `( list -- count )` — Return the length of `list`.
+
+#### Examples
+
+```ecl
+[10 20 30] len
+# => 3
+"hello" len
+# => 5
+```
 
 ### lex-cmp-with
 `( left right (left-element right-element -- order) -- order )` — Compare two lists lexicographically with a comparator that returns −1, 0, or 1. The comparator runs only through the first differing pair; when the shared prefix is equal, the lists are ordered by length.
 
+#### Examples
+
+```ecl
+[1 2] [1 3] (cmp) lex-cmp-with
+# => -1
+[1 2] [1 2 0] (cmp) lex-cmp-with
+# => -1
+```
+
 ### linrec
 `( predicate base pre post -- ... )` — Linear recursion. Evaluate `predicate` and then restore any consumed elements. If `predicate` pushes 1, consume the boolean and evaluate `base`. If `predicate` pushes 0, consume the boolean, evaluate `pre`, recurse from `pre`'s resulting stack, then evaluate `post`.
 
+#### Examples
+
+```ecl
+5 (0 =) (pop 1) (dup 1 -) (*) linrec
+# => 120
+```
+
 ### log
 `( x -- y )` — Evaluate the natural logarithm of `x`.
+
+#### Examples
+
+```ecl
+1 log
+# => 0.0
+```
 
 ### match?
 `( left right -- bool )` — Compare two whole values for equality.
@@ -606,38 +1207,135 @@ they keep the order of their first occurrence:
 ### max
 `( x y -- z )` — Evaluate the numeric maximum of `x` and `y`.
 
+#### Examples
+
+```ecl
+3 7 max
+# => 7
+[1 5 3] 4 max
+# => [4 5 4]
+```
+
 ### mean
 `( list -- mean )` — Return the arithmetic mean of `list`.
+
+#### Examples
+
+```ecl
+[2 4 6 8] mean
+# => 5.0
+```
 
 ### min
 `( x y -- z )` — Evaluate the numeric minimum of `x` and `y`.
 
+#### Examples
+
+```ecl
+3 7 min
+# => 3
+[1 5 3] 4 min
+# => [1 4 3]
+```
+
 ### mod
 `( x y -- z )` — Compute the remainder of floored `x` / `y`, taking the sign of `y`.
+
+#### Examples
+
+```ecl
+7 3 mod
+# => 1
+-7 3 mod
+# => 2
+```
 
 ### module-doc
 `( module-name -- string )` — Return the docstring of `module-name`'s current image.
 
+#### Examples
+
+```ecl
+(: "Demo module.") () `demo @defm
+`demo module-doc
+# => "Demo module."
+```
+
 ### neg
 `( x -- y )` — Evaluate -`x`.
+
+#### Examples
+
+```ecl
+[3 0 -5] neg
+# => [-3 0 5]
+```
 
 ### nip
 `( x y -- y )` — Discard the second value on the stack.
 
+#### Examples
+
+```ecl
+1 2 nip
+# => 2
+```
+
 ### not
 `( bool -- bool )` — Invert boolean `x`.
+
+#### Examples
+
+```ecl
+[0 1] not
+# => [1 0]
+```
 
 ### not=
 `( x y -- bool )` — Evaluate `x` != `y`.
 
+#### Examples
+
+```ecl
+3 4 not=
+# => 1
+[1 2 3] 2 not=
+# => [1 0 1]
+```
+
 ### of
 `( key collection -- value )` — `at` with its operands reversed: index a list or look up a dict key. A list pervades over the selector; a dict takes it as one whole key.
+
+#### Examples
+
+```ecl
+[2 0] [10 20 30] of
+# => [30 10]
+`b {a 1 b 2} of
+# => 2
+```
 
 ### or
 `( x y -- bool )` — Evaluate boolean `x` or `y`.
 
+#### Examples
+
+```ecl
+0 1 or
+# => 1
+[0 0 1] [0 1 0] or
+# => [0 1 1]
+```
+
 ### over
 `( x y -- x y x )` — Copy the value beneath the top of the stack onto the top.
+
+#### Examples
+
+```ecl
+1 2 over
+# => 1 2 1
+```
 
 ### pack
 `( ... n -- list )` — Collect the top `n` values into a list.
@@ -651,6 +1349,13 @@ they keep the order of their first occurrence:
 
 ### pair
 `( x y -- list )` — Collect `x y` into a two-element list.
+
+#### Examples
+
+```ecl
+1 2 pair
+# => [1 2]
+```
 
 ### parse
 `( string -- quotation )` — Parse source text into an unevaluated quotation. Reading interns every symbol and word in the string.
@@ -669,17 +1374,40 @@ they keep the order of their first occurrence:
 
 ```ecl
 [1 2 3 4] (2 mod 0 =) partition pair
-# => [[2 4] [1 3]]
+# => ([2 4] [1 3])
 ```
 
 ### pop
 `( x -- )` — Discard the top stack value.
 
+#### Examples
+
+```ecl
+1 2 pop
+# => 1
+```
+
 ### pow
 `( x y -- z )` — Exponentiation.
 
+#### Examples
+
+```ecl
+2 10 pow
+# => 1024.0
+```
+
 ### product
 `( list -- product )` — Multiply every element of a numeric list; 1 when the list is empty. A nonempty list's product starts from its first element, so a list of rows multiplies to a row.
+
+#### Examples
+
+```ecl
+[2 3 4] product
+# => 24
+[] product
+# => 1
+```
 
 ### put
 `( collection selector value -- collection )` — Set the element at `selector` to `value` inside of `collection`. When `collection` is a list, selector behaviour is pervasive; when `collection` is a dict, `selector` is treated as a whole-value key.
@@ -694,8 +1422,22 @@ they keep the order of their first occurrence:
 ### qualify
 `( module-name binding-name -- qualified-word )` — Create a symbol value containing the qualified name `module-name`.`binding-name`.
 
+#### Examples
+
+```ecl
+`str `upper qualify
+# => str.upper
+```
+
 ### raise
 `( error -- )` — Raise an error from an error dict.
+
+#### Examples
+
+```ecl
+(`domain error.new "bad input" error.with-message raise) @attempt `err at `msg at
+# => "bad input"
+```
 
 ### range
 `( bound -- list )` — Return the integer range from 0 to `bound`, exclusive.
@@ -710,6 +1452,13 @@ they keep the order of their first occurrence:
 ### raze
 `( list -- list )` — Flatten `list` one level.
 
+#### Examples
+
+```ecl
+[[1 2] [] [3 4]] raze
+# => [1 2 3 4]
+```
+
 ### reshape
 `( list new-shape -- vec )` — Flatten `list` and reflow it such that `vec shape new-shape match?`
 
@@ -717,23 +1466,60 @@ they keep the order of their first occurrence:
 
 ```ecl
 [1 2 3 4] [2 3] reshape
-# => [[1 2 3] [4 1 2]]
+# => ([1 2 3] [4 1 2])
 ```
 
 ### rest
 `( list -- result )` — Return all but the first element of `list`.
 
+#### Examples
+
+```ecl
+[10 20 30] rest
+# => [20 30]
+```
+
 ### retain
 `( ... counts -- ... )` — Keep each of the values beneath `counts` as many times as its count, in order: the first count applies to the deepest of them, and the values consumed are as many as `counts` holds. The stack form of `where at`.
+
+#### Examples
+
+```ecl
+10 20 30 [2 0 1] retain
+# => 10 10 30
+```
 
 ### reverse
 `( list -- result )` — Return `list` with its elements in reverse order.
 
+#### Examples
+
+```ecl
+[1 2 3 4] reverse
+# => [4 3 2 1]
+"abc" reverse
+# => "cba"
+```
+
 ### rolldown
 `( x y z -- y z x )` — Rotate the top three stack values downward.
 
+#### Examples
+
+```ecl
+1 2 3 rolldown
+# => 2 3 1
+```
+
 ### rollup
 `( x y z -- z x y )` — Rotate the top three stack values upward.
+
+#### Examples
+
+```ecl
+1 2 3 rollup
+# => 3 1 2
+```
 
 ### rotate
 `( list count -- rotated )` — Shift the elements of `list` to the left by `count` places, wrapping the first `count` elements to the end.
@@ -748,6 +1534,13 @@ they keep the order of their first occurrence:
 ### round
 `( x -- integer )` — Round to the nearest integer.
 
+#### Examples
+
+```ecl
+[-1.6 1.4 1.5] round
+# => [-2 1 2]
+```
+
 ### scan
 `( accumulator list (acc a -- acc) -- list )` — Reduce left-to-right from the supplied accumulator. Return a list of the state of the accumulator after each reduction.
 
@@ -761,23 +1554,75 @@ they keep the order of their first occurrence:
 ### see
 `( name -- )` — Print source that recreates `name`'s binding: its combined annotation, when present, its body, `helper` when the body is a helper body, and the `def` or `defp` that binds it. A name that an import created prints as that `import` or `importp`. A builtin or native word has no source body, so it prints its annotation followed by a placeholder.
 
+#### Examples
+
+```ecl
+(dup *) `sq def
+`sq see
+# Prints: (dup *) `sq def
+```
+
 ### shape
 `( vec -- shape )` — Given a rectangular n-dimensional vector `vec`, return a list of `n` elements, where each element is the length of `vec` along the associated dimension.
+
+#### Examples
+
+```ecl
+[[1 2 3] [4 5 6]] shape
+# => [2 3]
+```
 
 ### signum
 `( number -- sign )` — Return −1, 0, or 1 according to the sign of `number`.
 
+#### Examples
+
+```ecl
+[-5 0 7] signum
+# => [-1 0 1]
+```
+
 ### sin
 `( x -- y )` — Evaluate the sine of `x`.
+
+#### Examples
+
+```ecl
+0 sin
+# => 0.0
+```
 
 ### spread
 `( ... quotations -- ... )` — Apply each quotation in `quotations` to its own inputs: the last takes what it needs from the top of the stack, the one before it from what remains, and so on. Push every quotation's results in the order of the quotations, in place of everything they consumed. The quotations run last to first.
 
+#### Examples
+
+```ecl
+1 2 3 [(10 *) (1 +)] spread
+# => 1 20 4
+```
+
 ### sqrt
 `( x -- y )` — Square root.
 
+#### Examples
+
+```ecl
+9 sqrt
+# => 3.0
+[1 4 9] sqrt
+# => [1.0 2.0 3.0]
+```
+
 ### stack
 Copy the operand stack into a bottom-to-top list while leaving every original value in place.
+
+#### Examples
+
+```ecl
+10 20 stack
+# => 10 20 [10 20]
+```
 
 ### stencil
 `( list width (q: window -- result) -- list )` — Apply `q` to each overlapping window of a positive int width, left-to-right.
@@ -816,6 +1661,13 @@ Copy the operand stack into a bottom-to-top list while leaving every original va
 ### swap
 `( x y -- y x )` — Exchange the top two stack values.
 
+#### Examples
+
+```ecl
+1 2 swap
+# => 2 1
+```
+
 ### symbol
 `( value -- symbol )` — Given a string, return the symbol with the same spelling. Returns a symbol unchanged.
 
@@ -839,14 +1691,45 @@ Copy the operand stack into a bottom-to-top list while leaving every original va
 ### test
 `( ... body name -- )` — Create a test binding of `name` to `body` in the module's namespace. The binding is only visible when run in a test session. A test descriptor for the program will be returned when `tests` is run inside the test session.
 
+#### Examples
+
+Define a test inside a module; `ecl test` discovers and runs it:
+
+```ecl
+((1 1 + 2 = `fail error.new assert) `adds test) `ex @defm
+```
+
 ### tests
 `( -- descriptors )` — When in a test session, return a list of test descriptors for every test defined by all currently-registered modules, sorted by (module, test name). Each dictionary contains symbol fields `` `module `` and `` `name `` plus optional declared `` `effect `` and `` `doc ``.
+
+#### Examples
+
+Inside a test session, `tests` lists every registered test descriptor:
+
+```ecl
+tests
+# => ({module ex name adds})
+```
 
 ### times
 `( n quotation -- ... )` — Evaluate `quotation` `n` times.
 
+#### Examples
+
+```ecl
+1 4 (2 *) times
+# => 16
+```
+
 ### tri
 `( ... p q r -- ... )` — Apply `p`, `q`, `r` to the same view of the stack. Push `p`'s results, followed by `q`'s results, followed by `r`'s.
+
+#### Examples
+
+```ecl
+5 (1 -) (dup *) (1 +) tri
+# => 4 25 6
+```
 
 ### type
 `( value -- type )` — Return the value's kind as a symbol: one of `int`, `float`, `char`, `symbol`, `list`, `dict`, `task`, `port`, or `address`.
@@ -860,6 +1743,13 @@ Copy the operand stack into a bottom-to-top list while leaving every original va
 
 ### uncons
 `( list -- first rest )` — Split a nonempty `list` into its first element and remaining elements.
+
+#### Examples
+
+```ecl
+[10 20 30] uncons
+# => 10 [20 30]
+```
 
 ### unfold
 `( state (predicate: state -- bool) (step: state -- state item) -- state list )` — Evaluate `predicate`; when it returns 0, return the current state and all generated items. When it returns 1, evaluate `step`, pushing `item` to `list`, and continue from the returned state.
@@ -918,6 +1808,13 @@ Copy the operand stack into a bottom-to-top list while leaving every original va
 ### while
 `( cond body -- ... )` — Evaluate `cond` and then restore any consumed elements. If `cond` pushes 1, consume the boolean, evaluate `body` in place and loop. If `cond` pushes 0, consume the boolean and exit.
 
+#### Examples
+
+```ecl
+1 (10 <) (2 *) while
+# => 16
+```
+
 ### while-values
 `( value (p: state -- bool) (step: state -- state) -- list )` — Construct a list containing `value` and successive states through the first state for which `p` is false.
 
@@ -935,14 +1832,29 @@ Copy the operand stack into a bottom-to-top list while leaving every original va
 
 ```ecl
 [1 2 3 4] 3 windows
-# => [[1 2 3] [2 3 4]]
+# => ([1 2 3] [2 3 4])
 ```
 
 ### words
 `( -- names )` — Return the words defined in the current namespace, public and private, as a list of symbols in codepoint order. In the session, the list contains the session's definitions and imports. In a module's code, the list contains that module's definitions and imports. The list does not contain core's words, which `` `core exports `` returns.
 
+#### Examples
+
+```ecl
+(1 +) `inc def
+words
+# => (`inc)
+```
+
 ### wrap
 `( value -- list )` — Wrap `value` in a list.
+
+#### Examples
+
+```ecl
+42 wrap
+# => [42]
+```
 
 ### zip-with
 `( left right (q: a b -- c) -- list )` — Conform `left` and `right`, and apply `q` to an element from each side, collecting the results in a list.
@@ -967,6 +1879,13 @@ Copy the operand stack into a bottom-to-top list while leaving every original va
 ### append
 `( list value -- list )` — Push `value` to the end of `list`.
 
+#### Examples
+
+```ecl
+[1 2] 3 append
+# => [1 2 3]
+```
+
 ### chunk
 `( list size -- pieces )` — Split `list` into consecutive `size`-width pieces, possibly including fewer than `size` elements in the last piece.
 
@@ -974,18 +1893,28 @@ Copy the operand stack into a bottom-to-top list while leaving every original va
 
 ```ecl
 [0 1 2 3 4 5 6] 3 chunk
-# => [[0 1 2] [3 4 5] [6]]
+# => ([0 1 2] [3 4 5] [6])
 ```
 
 ### converges
-`( value (q: a -- a) -- list )` — ```
-Construct a list containing `value` and the results of successive
-applications of `q`, until the result matches
- either `value` or the immediately preceding result.
+`( value (q: a -- a) -- list )` — Construct a list containing `value` and the results of successive applications of `q`, until the result matches either `value` or the immediately preceding result.
+
+#### Examples
+
+```ecl
+10 (2 div) converges
+# => [10 5 2 1 0]
 ```
 
 ### fail
 `( msg -- )` — Raise an error with the shape `{kind user msg msg}`.
+
+#### Examples
+
+```ecl
+("bad state" fail) @attempt `err at `kind at
+# => user
+```
 
 ### iterations
 `( value count (q: a -- a) -- list )` — Construct a list containing `value` and the results of `count` successive applications of `q`.
@@ -1000,14 +1929,44 @@ applications of `q`, until the result matches
 ### parse-one
 `( string -- x )` — Parse source text describing exactly one form.
 
+#### Examples
+
+```ecl
+"[1 2 3]" parse-one
+# => [1 2 3]
+```
+
 ### scan1
 `( list (q: acc a -- acc) -- list )` — Fold `q` over `list`, using the first element of `list` as the accumulator and returning a list of each successive accumulator value.
+
+#### Examples
+
+```ecl
+[1 2 3 4] (+) scan1
+# => [1 3 6 10]
+```
 
 ### set
 `( ... value name -- )` — Bind `name` to `value` in the current namespace. Accepts an optional annotation below `value` as metadata on the binding.
 
+#### Examples
+
+```ecl
+42 `answer set
+answer
+# => 42
+```
+
 ### setp
 `( ... value name -- )` — Inside of a module, bind `name` to `value` only within that module.
+
+#### Examples
+
+```ecl
+(10 `base setp (base +) `add-base def) `m @defm
+5 m.add-base
+# => 15
+```
 
 ### to-digits
 `( value radices -- digits )` — Split a value into one digit per radix, most significant first, by floor division, so every digit lies from zero below its radix even for negative values. A value beyond the radices' capacity keeps only its low digits. Values pervade.
@@ -1026,8 +1985,22 @@ applications of `q`, until the result matches
 ### unappend
 `( list -- initial last )` — Split `list` into its initial elements and last element.
 
+#### Examples
+
+```ecl
+[10 20 30] unappend
+# => [10 20] 30
+```
+
 ### zip
 `( left right -- pairs )` — Pair corresponding elements of conforming `left` and `right`.
+
+#### Examples
+
+```ecl
+[1 2 3] ["a" "b" "c"] zip
+# => ((1 "a") (2 "b") (3 "c"))
+```
 
 ### case
 `( x clauses -- ... )` — Given a flat list of `case q` clauses, apply the first `q` whose `case` matches `x`.
@@ -1062,6 +2035,13 @@ The else quotation receives the unmatched subject:
 ### converge
 `( x (q: a -- a) -- y )` — Return the last value before repeated application of `q` to `x` reaches a fixed point or matches `x`.
 
+#### Examples
+
+```ecl
+10 (2 div) converge
+# => 0
+```
+
 ### from-digits
 `( digits base -- value )` — Combine digits, most significant first, into a value. The base is one integer for every position, or a list of radices with one per digit, as in mixed-radix time; the first radix has no effect. Digits pervade: a list of equal-length digit lists, one per position, gives one value per column.
 
@@ -1077,7 +2057,16 @@ The else quotation receives the unmatched subject:
 ```
 
 ### case-with
-`( x clauses (key: x -- k) -- ... )` — Like `case`, but match the clause keys against the result of applying `key` to `x`, and apply the selected action with `x` itself on the stack.
+`( x clauses (key: x -- k) -- ... )` — Like `case`, but match the clause keys against the result of applying `key` to `x`. A matched action runs with `x` on the stack; the else action runs with `x` and the unmatched key on the stack.
+
+#### Examples
+
+```ecl
+{kind ok val 42} [ok (`val at) err (pop 0) (pop pop -1)] (`kind at) case-with
+# => 42
+{kind other} [ok (`val at) (pop pop -1)] (`kind at) case-with
+# => -1
+```
 
 ## agent
 
@@ -1098,6 +2087,15 @@ rng (5 rand.int) agent.call
 ### send
 `( address quotation -- )` — Apply `quotation` to the agent's stack in a unit.
 
+#### Examples
+
+```ecl
+0 agent.start `c set
+c (5 +) agent.send
+c (dup) agent.call
+# => 5
+```
+
 ### call
 `( address quotation -- result )` — Apply `quotation` to the agent's stack in a unit and return the top value. Errors are re-raised.
 
@@ -1109,17 +2107,45 @@ g (100 rand.int) agent.call g (100 rand.int) agent.call pair
 # => [35 0]
 [7 0] agent.start `g set
 (g (1 0 div) agent.call) @attempt `err at `kind at g (dup) agent.call pair
-# => (domain [7 0])
+# => (`domain [7 0])
 ```
 
 ### call-for
 `( address quotation milliseconds -- result )` — Apply `quotation` to the agent's stack in a unit and wait up to `milliseconds` for the response. Errors are re-raised.
 
+#### Examples
+
+```ecl
+0 agent.start `c set
+c (1 + dup) 1000 agent.call-for
+# => 1
+```
+
 ### serve
 Turn the current task into an agent whose state is the current stack, then serve until cancelled: receive a message, apply its quotation to the state as a unit, and optionally reply.
 
+#### Examples
+
+Spawn `agent.serve` directly to keep a task handle while holding the initial
+stack as state:
+
+```ecl
+(10 agent.serve) @spawn
+dup task.address (5 + dup) agent.call
+swap task.cancel
+# => 15
+```
+
 ### start
 `( state -- address )` — Spawn a task initialized with `state` and return its address.
+
+#### Examples
+
+```ecl
+0 agent.start `c set
+c (1 + dup) agent.call
+# => 1
+```
 
 ## clock
 
@@ -1130,8 +2156,22 @@ Every quantity is a whole number of milliseconds. A monotonic instant is the one
 ### elapsed
 `( instant -- milliseconds )` — Return the monotonic milliseconds from an instant that `now` produced to the present. Any value other than `{monotonic int}` raises `` `type ``.
 
+#### Examples
+
+```ecl
+clock.now clock.elapsed 0 >=
+# => 1
+```
+
 ### now
 `( -- instant )` — Read the monotonic clock as `{monotonic ms}`. Successive reads never decrease. The first read in a new session returns a value close to `{monotonic 0}`.
+
+#### Examples
+
+```ecl
+clock.now `monotonic has?
+# => 1
+```
 
 ### sleep
 `( milliseconds -- )` — Park the calling unit until the monotonic clock has advanced by `milliseconds`, a nonnegative integer, and then continue without pushing anything. The unit holds no worker while it is parked, so other runnable work proceeds even on a pool with one worker. The deadline is computed once, before any timer state is created, and a duration of `0` has already expired at that point: the unit yields to the scheduler and resumes on its next turn without starting the timer thread. Cancellation, before or after the timer is registered, wakes the unit with `` `cancelled `` and removes its timer entry. A negative duration raises `` `domain ``, a value that is not an integer raises `` `type ``, and a duration whose deadline lies beyond any instant the clock can report raises `` `overflow ``. All three fail before anything is registered.
@@ -1145,6 +2185,13 @@ clock.now `start set 250 clock.sleep start clock.elapsed 250 >=
 
 ### unix
 `( -- timestamp )` — Read the process realtime clock as `{unix ms}`. Convert with the `time` module. Wall time can jump and must not be used for scheduling deadlines.
+
+#### Examples
+
+```ecl
+clock.unix time.to-unix 0 >
+# => 1
+```
 
 ## csv
 
@@ -1184,38 +2231,112 @@ Operations on the primitive dict type.
 
 ```ecl
 `args ["inspect" "alpha"] dict.associate
-# => {args ["inspect" "alpha"]}
+# => {args ("inspect" "alpha")}
 ```
 
 ### at
 `( dict keys -- values )` — Return a list indexing into `dict` for each element of `keys`.
 
+#### Examples
+
+```ecl
+{a 1 b 2 c 3} [c a] dict.at
+# => (3 1)
+```
+
 ### at-or
 `( dict keys default -- values )` — Return a list indexing into `dict` for each element of `keys`, replacing any missing keys with `default`.
+
+#### Examples
+
+```ecl
+{a 1 b 2} [a z] 0 dict.at-or
+# => (1 0)
+```
 
 ### del
 `( dict keys -- dict )` — Return a dictionary containing the entries in `dict`, less those corresponding to `keys`.
 
+#### Examples
+
+```ecl
+{a 1 b 2 c 3} [a c] dict.del
+# => {b 2}
+```
+
 ### from-keys
 `( keys value -- dict )` — Construct a dictionary mapping each element of `keys` to `value`.
+
+#### Examples
+
+```ecl
+[a b c] 0 dict.from-keys
+# => {a 0 b 0 c 0}
+```
 
 ### from-kvs
 `( kvs -- dict )` — Build a dictionary from a list of key-values arranged like `[k v k v ...]`.
 
+#### Examples
+
+```ecl
+[a 1 b 2] dict.from-kvs
+# => {a 1 b 2}
+```
+
 ### from-pairs
 `( pairs -- dict )` — Construct a dictionary from a list of `[key value]` pairs.
+
+#### Examples
+
+```ecl
+[[a 1] [b 2]] dict.from-pairs
+# => {a 1 b 2}
+```
 
 ### get
 `( dict key default -- value )` — Return the value in `dict` at `key`, or `default` if `key` isn't present.
 
+#### Examples
+
+```ecl
+{a 1 b 2} `a 0 dict.get
+# => 1
+{a 1 b 2} `z 0 dict.get
+# => 0
+```
+
 ### has?
 `( dict keys -- bools )` — Test each element of `keys` for membership in `dict`.
+
+#### Examples
+
+```ecl
+{a 1 b 2} [a z] dict.has?
+# => [1 0]
+```
 
 ### keys
 `( dict -- keys )` — Return a list of the keys in `dict`.
 
+#### Examples
+
+```ecl
+{a 1 b 2} dict.keys
+# => (`a `b)
+```
+
 ### keys-exactly?
 `( candidate declared -- bool )` — Return 1 when a dictionary has exactly the declared keys in any order, 0 otherwise.
+
+#### Examples
+
+```ecl
+{a 1 b 2} [b a] dict.keys-exactly?
+# => 1
+{a 1} [a b] dict.keys-exactly?
+# => 0
+```
 
 ### merge
 `( left right -- dict )` — Merge `left` and `right`. For a key present in both `left` and `right`, `dict` contains the value from `right`.
@@ -1230,20 +2351,62 @@ Operations on the primitive dict type.
 ### merge-with
 `( left right (q: key left-value right-value -- value) -- dict )` — Merge `left` and `right`, resolving key collisions with `q`.
 
+#### Examples
+
+```ecl
+{a 1 b 2} {b 20 c 30} (rolldown pop +) dict.merge-with
+# => {a 1 b 22 c 30}
+```
+
 ### of
 `( keys dict -- values )` — Return a list indexing into `dict` for each element of `keys`.
+
+#### Examples
+
+```ecl
+[c a] {a 1 b 2 c 3} dict.of
+# => (3 1)
+```
 
 ### pairs
 `( dict -- pairs )` — Return the entries of `dict` as a list of `[key value]` pairs, in `dict.keys` order.
 
+#### Examples
+
+```ecl
+{a 1 b 2} dict.pairs
+# => ((`a 1) (`b 2))
+```
+
 ### put
 `( dict key value -- dict )` — Return `dict` with `key` associated with `value`.
+
+#### Examples
+
+```ecl
+{a 1} `b 2 dict.put
+# => {a 1 b 2}
+```
 
 ### reject
 `( dict (p: key value -- bool) -- dict )` — Apply `p` to every entry of `dict` and discard the entries for which it returns 1.
 
+#### Examples
+
+```ecl
+{a 1 b 2 c 3} (swap pop 2 >) dict.reject
+# => {a 1 b 2}
+```
+
 ### size
 `( dict -- count )` — Return the number of keys in `dict`.
+
+#### Examples
+
+```ecl
+{a 1 b 2 c 3} dict.size
+# => 3
+```
 
 ### split
 `( dict keys -- selected rejected )` — Partition `dict` by `keys`, returning dictionary with every selected key followed by the remainder dictionary.
@@ -1275,11 +2438,34 @@ A graded key list sorts a dictionary by its values:
 ### update
 `( dict keys (q: value -- value) -- updated )` — Return `dict` where `q` has been applied to the values corresponding to each key in `keys`.
 
+#### Examples
+
+```ecl
+{a 1 b 2 c 3} [a c] (10 *) dict.update
+# => {a 10 b 2 c 30}
+```
+
 ### update-or
 `( dict key default quotation -- dict )` — If `key` is in `dict`, apply `quotation` to its value. Otherwise, map `key` to `default`.
 
+#### Examples
+
+```ecl
+{a 1} `a 0 (10 +) dict.update-or
+# => {a 11}
+{a 1} `b 0 (10 +) dict.update-or
+# => {a 1 b 0}
+```
+
 ### vals
 `( dict -- values )` — Return a list of the `values` in `dict`.
+
+#### Examples
+
+```ecl
+{a 1 b 2} dict.vals
+# => [1 2]
+```
 
 ### zip
 `( keys values -- dict )` — Build a dictionary from key and value lists of equal length.
@@ -1294,11 +2480,32 @@ A graded key list sorts a dictionary by its values:
 ### evolve
 `( dict spec -- dict )` — Apply each `( value -- value )` quotation in `spec` to the value under the same key in `dict`. A key of `spec` missing from `dict` is `` `domain ``.
 
+#### Examples
+
+```ecl
+{a 1 b 2} {a (10 *) b (1 +)} dict.evolve
+# => {a 10 b 3}
+```
+
 ### filter
 `( dict (p: key value -- bool) -- dict )` — Apply `p` to every entry of `dict` and retain the entries for which it returns 1.
 
+#### Examples
+
+```ecl
+{a 1 b 2 c 3} (swap pop 2 >=) dict.filter
+# => {b 2 c 3}
+```
+
 ### in?
 `( keys dict -- bools )` — Test each element of `keys` for membership in `dict`.
+
+#### Examples
+
+```ecl
+[a z] {a 1 b 2} dict.in?
+# => [1 0]
+```
 
 ### map
 `( dict (q: key value -- value) -- dict )` — Construct a dict from `dict`, applying `q` to each `key value` entry and assigning the result to `key`.
@@ -1317,17 +2524,58 @@ Words for manipulating the conventional `error` dict.
 ### new
 `( kind -- error )` — Build the error dictionary `{kind kind}` from a kind symbol.
 
+#### Examples
+
+```ecl
+`io error.new
+# => {kind io}
+```
+
 ### valid?
 `( value -- bool )` — Return 1 when a value satisfies the error dictionary schema that `raise` enforces: a required symbol `` `kind `` and well-typed optional `` `msg ``, `` `word ``, `` `trace ``, and `` `data `` fields. Extra fields are allowed.
+
+#### Examples
+
+```ecl
+`io error.new error.valid?
+# => 1
+{msg "no kind"} error.valid?
+# => 0
+```
 
 ### kind-in?
 `( error kinds -- bool )` — Return 1 when `error`'s kind occurs in `kinds`.
 
+#### Examples
+
+```ecl
+`io error.new [io timeout] error.kind-in?
+# => 1
+`domain error.new [io timeout] error.kind-in?
+# => 0
+```
+
 ### kind?
 `( error kind -- bool )` — Return 1 when `error` has the given kind symbol.
 
+#### Examples
+
+```ecl
+`io error.new `io error.kind?
+# => 1
+`io error.new `domain error.kind?
+# => 0
+```
+
 ### with-data
 `( error data -- error )` — Validate both dictionaries and return the error with `` `data `` set to `data`.
+
+#### Examples
+
+```ecl
+`domain error.new {limit 10} error.with-data
+# => {kind domain data {limit 10}}
+```
 
 ### with-message
 `( error message -- error )` — Return `error` with its `` `msg `` field set to `message`.
@@ -1354,92 +2602,343 @@ The transfer limit (1 GiB by default) bounds reads, writes, and copies, and they
 ### child-dir
 `( root path -- directory )` — Open a directory beneath an existing root as a separate directory resource. Resolution, including a final symlink, is confined to that root. The new directory becomes the containment boundary for paths beneath it. Closing an ordinary parent directory resource does not close the child. However, a child of a stage, and every further descendant, closes when the stage is sealed or closed, even after ownership of the child has been transferred to another task. `.` opens the root itself.
 
+#### Examples
+
+```ecl
+`cwd "src" fs.child-dir `src set
+src "." fs.list
+# Leaves the sorted directory entries of src/.
+src port.close
+```
+
 ### commit-dir
 `( stage -- )` — Seal the stage: reject further operations on it, close its descendant resources, and wait for the operations already accepted. Then atomically publish the stage at the destination, which must be absent. If any entry exists at the destination, `commit-dir` fails with `` `io `` and leaves that entry unchanged. After a failure, the sealed stage remains, and `port.close` removes it and waits for cleanup. On success, `commit-dir` waits until the descriptors are closed, and the published tree stays in place even if the task is cancelled afterward. The publication is atomic in the namespace, but the durability of directory entries across a host crash is not promised.
+
+#### Examples
+
+Stage files in a private sibling directory and publish the directory atomically:
+
+```ecl
+`cwd "build" fs.stage-dir `stage set
+stage "index.html" "<h1>Hello</h1>" fs.create-text
+stage fs.commit-dir
+```
 
 ### commit-file
 `( writer -- )` — Stop accepting appends, flush the completed stream to the device, and atomically publish it at the destination, which must still be absent. Publication and cancellation do not overlap. On success, `commit-file` waits until the writer's cleanup has finished. On failure, the writer keeps its unpublished staged contents until `port.close` or the end of its task scope cleans them up. After the word has been permitted to publish, it does not need to allocate.
 
+#### Examples
+
+Stream chunks into a staged writer and publish the file atomically:
+
+```ecl
+`cwd "out.txt" fs.open-writer `w set
+w "hello " bytes fs.write-chunk
+w "world\n" bytes fs.write-chunk
+w fs.commit-file
+```
+
 ### copy
 `( source-root source-path destination-root destination-path -- )` — Copy a regular file to a destination entry that does not exist yet. A final link at the source is followed within the source root, and the two roots may differ. The copy is staged and then published atomically, and it never replaces an existing entry. An existing destination of any kind fails with `` `io `` and reason `` `already-exists ``. A source that is not a regular file fails with `` `io `` and reason `` `not-regular `` or `` `is-directory ``. The copy keeps the source file's permissions.
+
+#### Examples
+
+Copy a regular file to an absent destination:
+
+```ecl
+`cwd "a.txt" `cwd "b.txt" fs.copy
+```
 
 ### create-bytes
 `( root path bytes -- )` — Atomically create a regular file that contains exactly `bytes`; the file must not exist yet. Every element of `bytes` is validated before anything is created on the filesystem. An existing regular file, directory, symlink (including a dangling one), or other entry fails with `` `io `` and reason `` `already-exists ``; a missing parent fails with `` `io `` and reason `` `not-found ``.
 
+#### Examples
+
+```ecl
+`cwd "data.bin" [1 2 3] fs.create-bytes
+```
+
 ### create-text
 `( root path string -- )` — Atomically create an absent regular file holding the string as UTF-8, with the same collision contract as `create-bytes`.
+
+#### Examples
+
+```ecl
+`cwd "hello.txt" "hello\n" fs.create-text
+```
 
 ### exists?
 `( root path -- bool )` — Return 1 when the final entry exists, and 0 when it is definitely absent. A final link is not followed, so a dangling link returns 1. A malformed path, an unknown root, denied access, a traversal failure such as a missing or escaping intermediate component, and a host failure raise an error instead of returning 0.
 
+#### Examples
+
+```ecl
+`cwd "README.md" fs.exists?
+# => 1
+`cwd "missing.txt" fs.exists?
+# => 0
+```
+
 ### list
 `( root path -- entries )` — Follow the path to a directory, and return its children as `{name string kind file}`, `{name string kind directory}`, `{name string kind symlink}`, or `{name string kind other}` dictionaries. Each child is classified without following it, `.` and `..` are excluded, and the children are sorted by the Unicode scalar order of `` `name ``. A child name that is not valid UTF-8, an entry that vanishes or cannot be classified, or a listing that exceeds a limit fails the whole listing, so no child is ever omitted silently.
+
+#### Examples
+
+```ecl
+`cwd "." fs.list
+# Leaves a sorted list of {name string kind symbol} entries.
+```
 
 ### lock
 `( root path -- lock )` — Acquire an exclusive advisory lock on a regular file, and create an empty file if `path` does not exist. Existing contents are kept. A final symlink, or an entry that is not a regular file, is rejected. While another holder has the lock, the task parks between attempts, and the wait can be cancelled. The returned port holds the lock until `port.close`, or until the task scope that owns it exits. A lock is not a directory resource. The lock file remains after the lock is released. Applications that coordinate through the lock must keep its directory entry in place, because replacing or deleting the file creates a different lock. An advisory lock coordinates only the applications that use it, and it does not prevent other access to the file.
 
+#### Examples
+
+Acquire an exclusive advisory lock and release it with `port.close`:
+
+```ecl
+`cwd "app.lock" fs.lock
+# Perform coordinated work while the lock is held.
+port.close
+```
+
 ### lstat
 `( root path -- metadata )` — Describe the final entry without following it: `{kind file size n}` for a regular file, `{kind directory}`, `{kind symlink}`, or `{kind other}`. An absent entry fails with `` `io `` and reason `` `not-found ``.
+
+#### Examples
+
+Describe an entry without following a final symlink:
+
+```ecl
+`cwd "README.md" fs.lstat
+# Leaves {kind file size n}.
+```
 
 ### mkdir
 `( root path -- )` — Create one directory, which must not exist yet, beneath an existing parent. `mkdir` does not create missing parents. An existing entry of any kind fails with `` `io `` and reason `` `already-exists ``.
 
+#### Examples
+
+Create one absent directory beneath an existing parent:
+
+```ecl
+`cwd "output" fs.mkdir
+```
+
 ### mkdirs
 `( root path -- )` — Create every missing directory on `path`, including the final one. Existing directories are kept, including directories reached through a symlink within the root. `.` does nothing. Every component is resolved by the ordinary confined resolution. After a failure or cancellation, the directories created before that point may remain.
+
+#### Examples
+
+Create every missing directory along a relative path:
+
+```ecl
+`cwd "output/a/b" fs.mkdirs
+```
 
 ### next-entry
 `( cursor -- entry )` — Return the next entry as a `{name string kind symbol}` dictionary, or `{}` after the last entry; every later call also returns `{}`. The kinds are `` `file ``, `` `directory ``, `` `symlink ``, and `` `other ``. The `.` and `..` entries are omitted, and a symlink is described without following it. Names must be valid UTF-8. The host filesystem decides the order of the entries and whether concurrent changes to the directory are visible, because the cursor does not take a snapshot of the directory. Concurrent calls receive distinct entries, although they may complete out of order. Each result keeps its name after later calls and after the cursor closes. A closed cursor raises `` `io ``. The cursor does not load the whole directory, and the total limits of `list` do not apply, so a caller can stop and close the cursor at any entry.
 
+#### Examples
+
+Read entries one at a time from a directory cursor until `{}`:
+
+```ecl
+`cwd "." fs.open-list `cur set
+cur fs.next-entry
+cur port.close
+# Leaves {name string kind symbol}, or {} when empty.
+```
+
 ### open-dir
 `( host-path -- directory )` — Open the directory at an absolute host path, subject to operating-system permissions, and return it as a directory resource that the calling task scope owns. Host symlinks may be followed while this root is opened. A relative path is rejected. `port.close` closes the resource and waits for cleanup, and the exit of the task scope does the same. A directory that is closing rejects new operations with `` `io ``. Closing first waits until the operations already accepted have released the descriptors they hold, and then it waits for the backend's cleanup.
+
+#### Examples
+
+```ecl
+host.cwd fs.open-dir `root set
+root "README.md" fs.exists?
+root port.close
+# => 1
+```
 
 ### open-list
 `( root path -- cursor )` — Open a cursor that enumerates a directory within the root one entry at a time. The calling task scope owns the cursor. The cursor is a port resource, and it is not a directory root. The cursor holds its directory descriptor until `port.close`, or until its task scope exits. A cursor opened through a stage, or through a descendant of a stage, also closes when the stage is sealed.
 
+#### Examples
+
+```ecl
+`cwd "." fs.open-list `cur set
+cur fs.next-entry
+cur port.close
+# Leaves the first {name string kind symbol} entry, or {}.
+```
+
 ### open-reader
 `( root path -- stream )` — Open a regular file, following a final link within the root, and return it as a readable byte stream for `stream.read`, `stream.read-line`, `stream.read-all`, and the `io` readers. The file has no size limit, because the stream is read one chunk at a time. The calling task scope owns the file. `port.close` closes the file before the task scope ends and waits for cleanup. A read after the file has been closed in either way raises `` `io ``. A directory fails with reason `` `is-directory ``, and an object that is not a regular file fails with reason `` `not-regular ``.
+
+#### Examples
+
+```ecl
+`cwd "README.md" fs.open-reader `r set
+r io.read-line
+r port.close
+# Leaves the first line of README.md, including its newline.
+```
 
 ### open-writer
 `( root path -- writer )` — Open a writer that stages the contents of a regular file at `path`, which must not exist yet. The parent directory must exist, and `.` is rejected. A writer is not a directory resource. The writer keeps its root alive until its cleanup has finished. A writer opened through a stage stays dependent on that stage even after the writer is transferred to another task. Closing a writer that has not been committed removes its staged contents and creates nothing at the destination.
 
+#### Examples
+
+```ecl
+`cwd "out.txt" fs.open-writer `w set
+w "hello\n" bytes fs.write-chunk
+w fs.commit-file
+```
+
 ### publish-bytes
 `( root path bytes -- )` — Atomically publish complete file contents: create the destination if it does not exist, or replace it if it does. An entry that exists before staging must be a regular file; a symlink, a directory, or another entry fails with reason `` `not-regular ``. The published file keeps the permissions of the file it replaces, or it uses the host defaults when it is created. Publication replaces the final directory entry without following it. When several publications run concurrently, each one succeeds, and the last commit determines the contents. A directory that appears at the destination in the meantime causes a failure. A failed operation leaves its destination unchanged, and cancellation before the commit removes the staged contents. Cancellation after the commit does not undo the publication. The new contents become visible atomically, but the durability of directory entries across a crash is not promised.
+
+#### Examples
+
+Create or atomically replace a regular file with exact bytes:
+
+```ecl
+`cwd "state.bin" [1 2 3] fs.publish-bytes
+```
 
 ### publish-text
 `( root path string -- )` — Publish UTF-8 text under the `publish-bytes` contract.
 
+#### Examples
+
+Create or atomically replace a regular file with UTF-8 text:
+
+```ecl
+`cwd "state.txt" "ready\n" fs.publish-text
+```
+
 ### read-bytes
 `( root path -- bytes )` — Read one regular file, following a final link within the root, and return its exact bytes as an integer list. The word reads as many bytes as the file had when it was opened. If the file grows or shrinks during the read, the word fails with `` `io `` and reason `` `changed ``. A directory fails with `` `io `` and reason `` `is-directory ``; an object that is not a regular file fails with `` `io `` and reason `` `not-regular ``; a file larger than the transfer limit raises `` `overflow ``.
+
+#### Examples
+
+```ecl
+`cwd "data.bin" fs.read-bytes
+# Leaves the file's bytes as a list of integers in 0...255.
+```
 
 ### read-text
 `( root path -- string )` — Read one regular file as `read-bytes` does, and decode it as UTF-8. Invalid UTF-8 fails with `` `io `` and reason `` `invalid-utf8 ``.
 
+#### Examples
+
+```ecl
+`cwd "hello.txt" fs.read-text
+# Leaves the file's UTF-8 contents as a string.
+```
+
 ### remove-dir
 `( root path -- )` — Remove one empty directory without following a final link. A nonempty directory fails with `` `io `` and reason `` `not-empty ``; a file or symlink fails with `` `io `` and reason `` `not-directory ``.
+
+#### Examples
+
+Remove an empty directory:
+
+```ecl
+`cwd "empty-dir" fs.remove-dir
+```
 
 ### remove-file
 `( root path -- )` — Remove one non-directory entry, including a symlink itself, without following it. A directory fails with `` `io `` and reason `` `is-directory ``.
 
+#### Examples
+
+Remove a regular file or symlink:
+
+```ecl
+`cwd "temp.txt" fs.remove-file
+```
+
 ### remove-tree
 `( root path -- )` — Remove a directory and all of its contents. The final entry must be a directory, and `.` is rejected. A symlink inside the tree is removed, and its target is not followed. The removal proceeds in steps and can be cancelled. After a failure, partly removed contents may remain under temporary entry names. The removal uses a bounded number of descriptors, and it does not allocate after it has opened the selected directory.
+
+#### Examples
+
+Remove a directory and all of its contents:
+
+```ecl
+`cwd "output" fs.remove-tree
+```
 
 ### rename
 `( root source-path destination-path -- )` — Rename an entry within one root, without replacing an existing entry. The source may be a regular file, a symlink, or a directory, and it is not followed. An existing destination fails with `` `io `` and reason `` `already-exists ``. A destination on another device fails with `` `io `` and reason `` `cross-device ``; `rename` does not fall back to a copy.
 
+#### Examples
+
+Rename an entry within the same root without overwriting an existing target:
+
+```ecl
+`cwd "old.txt" "new.txt" fs.rename
+```
+
 ### replace-bytes
 `( root path bytes -- )` — Atomically replace an existing regular file with exactly `bytes`. The final entry, checked without following a symlink, must be a regular file. An absent entry fails with `` `io `` and reason `` `not-found ``, and a symlink, directory, or other entry fails with `` `io `` and reason `` `not-regular ``. The replacement is a new inode, published by an atomic exchange. `replace-bytes` never creates a file that does not exist.
+
+#### Examples
+
+Atomically replace an existing regular file with exact bytes:
+
+```ecl
+`cwd "data.bin" [4 5 6] fs.replace-bytes
+```
 
 ### replace-text
 `( root path string -- )` — Replace an existing regular file with UTF-8 text under the `replace-bytes` contract.
 
+#### Examples
+
+Atomically replace an existing regular file with UTF-8 text:
+
+```ecl
+`cwd "hello.txt" "updated\n" fs.replace-text
+```
+
 ### stage-dir
 `( root destination -- stage )` — Create a private sibling directory of `destination`, and return it as a directory resource that the calling task scope owns. The parent of `destination` must exist. Filesystem words accept the stage as a root. `port.close`, or the exit of the task scope, closes the stage's descendant resources, removes the staged tree recursively, and waits for both to finish; nothing is published at the destination. The staging directory uses mode `0700` under the process umask.
+
+#### Examples
+
+```ecl
+`cwd "release" fs.stage-dir `stage set
+stage "manifest.txt" "v1\n" fs.create-text
+stage fs.commit-dir
+```
 
 ### stat
 `( root path -- metadata )` — Follow the path, including a final link within the root, and describe the object reached with the same shapes as `lstat`. A dangling link fails with `` `io `` and reason `` `not-found ``.
 
+#### Examples
+
+Follow a final symlink within the root and describe the target:
+
+```ecl
+`cwd "README.md" fs.stat
+# Leaves {kind file size n}.
+```
+
 ### write-chunk
 `( writer bytes -- )` — Append at most 65536 integer bytes to the writer's staged contents. The transfer limit (1 GiB by default) applies to the whole stream, including earlier chunks. If an append fails or is cancelled after the writer has accepted it, the writer can no longer publish its partial contents. A validation failure before the writer accepts the append does not have this effect.
+
+#### Examples
+
+```ecl
+`cwd "out.txt" fs.open-writer `w set
+w "part 1\n" bytes fs.write-chunk
+w "part 2\n" bytes fs.write-chunk
+w fs.commit-file
+```
 
 ## gzip
 
@@ -1457,6 +2956,13 @@ Gzip decompression that is safe against hostile input. Binary payloads are ordin
 
 ### decompress-within
 `( bytes maximum -- bytes )` — Decompress like `decompress`, but limit the payload to `maximum` bytes, which may be at most 1,073,741,824. The size that the footer declares is checked against `maximum` before any output is allocated, so a small archive cannot use more than `maximum` bytes. A `maximum` that is negative or over 1,073,741,824 raises `` `domain ``; a `maximum` that is not an integer raises `` `type ``.
+
+#### Examples
+
+```ecl
+[31 139 8 0 0 0 0 0 0 255 75 76 74 6 0 194 65 36 53 3 0 0 0] 16 gzip.decompress-within
+# => [97 98 99]
+```
 
 ## hash
 
@@ -1479,8 +2985,22 @@ Read-only metadata about the host process: its startup directory and the path of
 ### cwd
 `( -- path )` — Return the absolute startup directory, which the host recorded when the session started.
 
+#### Examples
+
+```ecl
+host.cwd path.absolute?
+# => 1
+```
+
 ### executable
 `( -- path )` — Return the absolute path to the currently executing ecl binary.
+
+#### Examples
+
+```ecl
+host.executable path.absolute?
+# => 1
+```
 
 ## http
 
@@ -1495,12 +3015,30 @@ The session's internal configuration sets these defaults: 16 live requests; a 16
 
 The request headers are sent only to the origin that the request names. A redirect to another scheme, host, or port drops them, and a redirect from HTTPS to HTTP fails. A POST, PUT, or PATCH request is never redirected, so its 3xx response is returned.
 
+#### Examples
+
+Send an HTTP `GET` request and read the status code and UTF-8 body:
+
+```ecl
+"GET" "https://example.com/" http.request.new
+http.send
+(`status at) (`body at chars) bi
+# Leaves status (for example 200) and the decoded response body.
+```
+
 ## http.request
 
 Words that build and read partial or complete request dictionaries. The recognized fields are `` `method ``, `` `target ``, `` `path ``, `` `query ``, `` `headers ``, `` `body ``, `` `peer ``, `` `params ``, and `` `follow-redirects ``, and every field is optional. `http.server` handlers receive every field except `` `params `` and `` `follow-redirects ``: `http.server.route` may add `` `params ``, and only `http.send` reads `` `follow-redirects ``. The words here build an outbound request, read an absent `` `headers ``, `` `query ``, or `` `body `` as its empty default, and return updated copies; they never change the original. A word given a malformed request dictionary, or a name that is not a string, raises `` `type ``.
 
 ### new
 `( method target -- request )` — Return an outbound request with the method, the target URL, `{}` headers, and `[]` body, ready for `http.send`. The `` `path ``, `` `query ``, and `` `peer `` fields describe a received request, so only `http.server` sets them. A method or target that is not a string raises `` `type ``.
+
+#### Examples
+
+```ecl
+"GET" "https://example.com" http.request.new
+# => {method "GET" target "https://example.com" headers {} body ()}
+```
 
 ### query
 `( request -- params )` — Parse the request's `` `query `` string, such as `"a=1&b=%2Fx&c"`, into a dictionary from string keys to string values, such as `{"a" "1" "b" "/x" "c" ""}`. The string is split into `&`-separated pairs, and each pair is split at its first `=`. A pair without `=` maps its key to `""`, empty pieces are ignored, and a later duplicate key replaces an earlier one. `%XX` escapes are decoded in keys and values, and the decoded text must be valid UTF-8; `+` is left as it is. An empty query returns `{}`. A `%` that is not followed by two hexadecimal digits, or a decoded key or value that is not valid UTF-8, raises `` `domain ``. A value that is not a request raises `` `type ``.
@@ -1515,29 +3053,107 @@ Words that build and read partial or complete request dictionaries. The recogniz
 ### valid?
 `( value -- bool )` — Return 1 for a partial or complete request dictionary that contains only recognized fields: string `` `method ``, `` `target ``, `` `path ``, `` `query ``, and `` `peer ``; a `` `headers `` dictionary from ASCII-lowercased string names to lists of strings; a byte-list `` `body ``; a `` `params `` dictionary from string names to string values; and a 0 or 1 `` `follow-redirects ``. Every field is optional. Return 0 for any other value; `valid?` never raises.
 
+#### Examples
+
+```ecl
+"GET" "https://example.com" http.request.new http.request.valid?
+# => 1
+42 http.request.valid?
+# => 0
+```
+
 ### header
 `( request name -- values )` — Return the list of values of a header, matching the name regardless of letter case, or `()` when the header is absent. A value that is not a request, or a name that is not a string, raises `` `type ``.
+
+#### Examples
+
+```ecl
+"GET" "https://example.com" http.request.new
+"Accept" "text/plain" http.request.with-header
+"accept" http.request.header
+# => ("text/plain")
+```
 
 ### param
 `( request name -- value )` — Return the route parameter that `http.server.route` bound under the name. A request without that parameter raises `` `domain ``. A value that is not a request, or a name that is not a string, raises `` `type ``.
 
+#### Examples
+
+```ecl
+"GET" "/users/42" http.request.new
+"id" "42" http.request.with-param
+"id" http.request.param
+# => "42"
+```
+
 ### text
 `( request -- string )` — Return the body decoded as UTF-8 text. A body that is not valid UTF-8 raises `` `domain ``, as `chars` does.
+
+#### Examples
+
+```ecl
+"POST" "https://example.com" http.request.new
+"hello" http.request.with-body
+http.request.text
+# => "hello"
+```
 
 ### with-body
 `( request body -- request )` — Return the request with a new body: a byte list as given, or a string encoded as UTF-8. A value of another kind raises `` `type ``.
 
+#### Examples
+
+```ecl
+"POST" "https://example.com" http.request.new
+"hello" http.request.with-body `body at
+# => [104 101 108 108 111]
+```
+
 ### with-header
 `( request name value -- request )` — Return the request with a value added under the ASCII-lowercased header name. The value is a string or a list of strings, and it is appended to the values already there. A name that is not a string, or a value of another kind, raises `` `type ``.
+
+#### Examples
+
+```ecl
+"GET" "https://example.com" http.request.new
+"X-Id" "7" http.request.with-header `headers at
+# => {"x-id" ("7")}
+```
 
 ### with-param
 `( request name value -- request )` — Return the request with a route parameter bound under the name, as `http.server.route` does. A name or value that is not a string raises `` `type ``.
 
+#### Examples
+
+```ecl
+"GET" "/users/42" http.request.new
+"id" "42" http.request.with-param `params at
+# => {"id" "42"}
+```
+
 ### header?
 `( request name -- bool )` — Return 1 when the request carries the header under any letter case.
 
+#### Examples
+
+```ecl
+"GET" "https://example.com" http.request.new
+"Accept" "text/plain" http.request.with-header
+"accept" http.request.header?
+# => 1
+```
+
 ### json
 `( request -- value )` — Return the body parsed as JSON. The word applies `chars` and then `json.parse`, so a body that is not UTF-8 or not JSON fails as those words fail.
+
+#### Examples
+
+```ecl
+"POST" "https://example.com" http.request.new
+"{\"n\":1}" http.request.with-body
+http.request.json
+# => {"n" 1}
+```
 
 ## http.response
 
@@ -1546,44 +3162,148 @@ Words for the response dictionary `{status headers body}`, which `http.send` ret
 ### redirect
 `( location -- response )` — Return a 302 response with `{"location" (location)}` as its headers and an empty body. A location that is not a string raises `` `type ``.
 
+#### Examples
+
+```ecl
+"/login" http.response.redirect
+# => {status 302 headers {"location" ("/login")} body ""}
+```
+
 ### json
 `( status value -- response )` — Return a response whose body is the value rendered with `json.emit` and whose headers are `{"content-type" ("application/json")}`. An invalid status raises `` `type ``, and a value that `json.emit` rejects fails as `json.emit` does.
+
+#### Examples
+
+```ecl
+200 {"ok" true} http.response.json
+# => {status 200 headers {"content-type" ("application/json")} body "{\"ok\":true}"}
+```
 
 ### new
 `( status -- response )` — Return `{status status headers {} body ""}`. A status outside `100...599` raises `` `type ``.
 
+#### Examples
+
+```ecl
+204 http.response.new
+# => {status 204 headers {} body ""}
+```
+
 ### text
 `( status string -- response )` — Return a response with the string as its body and `{"content-type" ("text/plain; charset=utf-8")}` as its headers. An invalid status, or a body that is not a string, raises `` `type ``.
+
+#### Examples
+
+```ecl
+200 "hello" http.response.text
+# => {status 200 headers {"content-type" ("text/plain; charset=utf-8")} body "hello"}
+```
 
 ### not-found
 `( -- response )` — Return 404 "not found" text.
 
+#### Examples
+
+```ecl
+http.response.not-found
+# => {status 404 headers {"content-type" ("text/plain; charset=utf-8")} body "not found"}
+```
+
 ### valid?
 `( value -- bool )` — Return 1 for a response dictionary: exactly `` `status ``, `` `headers ``, and `` `body ``, with an integer status in `100...599`, a headers dictionary from string names to a string or a list of strings, and a string or byte-list body. Return 0 for any other value; `valid?` never raises.
+
+#### Examples
+
+```ecl
+200 http.response.new http.response.valid?
+# => 1
+{} http.response.valid?
+# => 0
+```
 
 ### class
 `( response -- class )` — Return the status class: 2 for 200...299, 4 for 400...499, and so on.
 
+#### Examples
+
+```ecl
+200 http.response.new http.response.class
+# => 2
+404 http.response.new http.response.class
+# => 4
+```
+
 ### header
 `( response name -- values )` — Return every value of a header as a list, matching the name regardless of letter case; a string value counts as one value. Return `()` when the header is absent. A value that is not a response, or a name that is not a string, raises `` `type ``.
+
+#### Examples
+
+```ecl
+200 "ok" http.response.text "Content-Type" http.response.header
+# => ("text/plain; charset=utf-8")
+```
 
 ### with-body
 `( response body -- response )` — Return the response with a new string or byte-list body. A value of another kind raises `` `type ``.
 
+#### Examples
+
+```ecl
+200 http.response.new "ok" http.response.with-body `body at
+# => "ok"
+```
+
 ### with-header
 `( response name value -- response )` — Return the response with a value added under the header name exactly as given. The value is a string or a list of strings, and it is appended to any values already under that name; an existing string value, even the empty string, counts as one value. A name that is not a string, or a value of another kind, raises `` `type ``.
+
+#### Examples
+
+```ecl
+200 http.response.new "X-Id" "7" http.response.with-header `headers at
+# => {"X-Id" ("7")}
+```
 
 ### with-headers
 `( response headers -- response )` — Return the response with a headers dictionary merged over its own; a name on the right replaces the same name on the left exactly. A value that is not a dictionary from string names to header values raises `` `type ``.
 
+#### Examples
+
+```ecl
+200 http.response.new {"X-A" "1" "X-B" "2"} http.response.with-headers `headers at
+# => {"X-A" "1" "X-B" "2"}
+```
+
 ### with-status
 `( response status -- response )` — Return the response with a new status. An invalid status raises `` `type ``.
+
+#### Examples
+
+```ecl
+200 http.response.new 201 http.response.with-status `status at
+# => 201
+```
 
 ### header?
 `( response name -- bool )` — Return 1 when the response carries the header under any letter case.
 
+#### Examples
+
+```ecl
+200 "ok" http.response.text "Content-Type" http.response.header?
+# => 1
+```
+
 ### ok?
 `( response -- bool )` — Return 1 for a status in 200...299.
+
+#### Examples
+
+```ecl
+200 http.response.new http.response.ok?
+# => 1
+404 http.response.new http.response.ok?
+# => 0
+```
 
 ## http.server
 
@@ -1643,8 +3363,24 @@ l {read-timeout-ms 5000} (handler) http.server.@serve
 ### content-length
 `( headers -- length )` — Return the request body length specified by a headers dictionary as `parse-headers` builds it: `0` when `content-length` is absent, otherwise the integer every occurrence spells, leading zeros allowed, so `{"content-length" ("5")}` returns 5. A value that is not a nonempty string of decimal digits, or repeated values that differ, raise `` `domain `` with `` `data {status 400} ``. A value too large for a 64-bit integer exceeds every body limit, so it raises `` `domain `` with `` `data {status 413} ``. A value that is not a dictionary raises `` `type ``.
 
+#### Examples
+
+```ecl
+{"content-length" ("12")} http.server.content-length
+# => 12
+{} http.server.content-length
+# => 0
+```
+
 ### parse-headers
 `( lines -- headers )` — Fold a list of header-line strings into a dictionary from ASCII-lowercased name to the list of its values in arrival order, so `("Host: a" "host: b")` yields `{"host" ("a" "b")}`. The name is the text before the first `:`, and the value is the rest with surrounding ASCII whitespace removed. `()` returns `{}`. A line that has no `:`, has an empty name or a name that contains whitespace, or begins with a space or tab (obsolete line folding) raises `` `domain `` with `` `data {status 400} ``. A value that is not a list, or a line that is not a string, raises `` `type ``.
+
+#### Examples
+
+```ecl
+("Host: example.com" "X-Tag: a" "x-tag: b") http.server.parse-headers
+# => {"host" ("example.com") "x-tag" ("a" "b")}
+```
 
 ### parse-request-line
 `( line -- request-line )` — Parse a request line such as `"GET /users?id=42 HTTP/1.1"` into `{method target path query version}`: three space-separated tokens, with `` `path `` and `` `query `` the target split at its first `?`, undecoded, and `` `query `` `""` when there is no `?`. Any other token count raises `` `domain `` with `` `data {status 400} ``, and a version other than `HTTP/1.1` or `HTTP/1.0` raises `` `domain `` with `` `data {status 505} ``. A value that is not a string raises `` `type ``.
@@ -1661,6 +3397,15 @@ l {read-timeout-ms 5000} (handler) http.server.@serve
 
 When some pattern matches but no matching row's method does, the result is `405 "method not allowed" text` with an `allow` header joining the matching rows' methods with `,`; when no pattern matches, the result is `http.response.not-found`. Every row is checked before any comparison: a routes value that is not a list raises `` `type ``; a row that is not a list of three elements raises `` `shape ``; and a method or pattern that is not a string, or a handler that is not a quotation, raises `` `type ``.
 
+#### Examples
+
+```ecl
+{method "GET" path "/users/42"}
+[["GET" "/users/:id" ("id" http.request.param 200 swap http.response.text)]]
+http.server.route
+# => {status 200 headers {"content-type" ("text/plain; charset=utf-8")} body "42"}
+```
+
 ### render-response
 `( response -- bytes )` — Validate a response dictionary in full and return the exact bytes the server writes for it: `HTTP/1.1 <status> <reason>` CRLF, one `name: value` line per header value in the given order with the name as given, so `{"set-cookie" ("a=1" "b=2")}` writes two lines, `Content-Length: <n>` CRLF (omitted for 204 and 304, whose length is not the empty body's), `Connection: close` CRLF, CRLF, then the body bytes, a string written as UTF-8. The reason phrase comes from a fixed table covering 200, 201, 204, 301, 302, 304, 400, 401, 403, 404, 405, 408, 411, 413, 431, 500, 503, and 505 and is empty for any other status, with the space before it always written. Every byte the server writes has passed this word.
 
@@ -1671,7 +3416,7 @@ A value that is not a dictionary raises `` `type ``. Each of the following raise
 ```ecl
 {status 200 headers {"set-cookie" ("a=1" "b=2")} body "ok"}
 http.server.render-response chars
-# => "HTTP/1.1 200 OK\u{D}\u{A}set-cookie: a=1\u{D}\u{A}set-cookie: b=2\u{D}\u{A}Content-Length: 2\u{D}\u{A}Connection: close\u{D}\u{A}\u{D}\u{A}ok"
+# => "HTTP/1.1 200 OK\u{d}\nset-cookie: a=1\u{d}\nset-cookie: b=2\u{d}\nContent-Length: 2\u{d}\nConnection: close\u{d}\n\u{d}\nok"
 ```
 
 ### @serve
@@ -1690,6 +3435,17 @@ The response to a HEAD request has the handler's status and headers and no body.
 
 The arguments are validated completely before any request is accepted. A listener that is not a port, a configuration that is not a dictionary, a handler that is not a quotation, a limit that is not an integer, or an `` `on-failure `` that is not a quotation raises `` `type ``. An unknown configuration key, or a limit that is not greater than zero, raises `` `domain ``. The word raises `` `cancelled `` when the serving unit is cancelled, and it re-raises an acceptor's `` `io `` failure of `net.accept`. Closing the listener ends an accept in progress with `` `io `` or `` `cancelled ``, and an accept that begins after closure raises `` `io ``. The task scope rules cancel every child and wait for it, and every connection a child owns is closed with that child. `@serve` never closes the listener; the caller closes it.
 
+#### Examples
+
+Serve requests from a listener until the enclosing unit ends or is cancelled:
+
+```ecl
+{address "127.0.0.1" port 8080} net.listen
+{read-timeout-ms 5000}
+(pop 200 "ok" http.response.text)
+http.server.@serve
+```
+
 ## io
 
 Text over byte streams. Every word here that touches a stream encodes or decodes UTF-8 at that boundary, through `bytes` and `chars`; the console conveniences are the same words applied to `stream.out` and `stream.err`.
@@ -1697,41 +3453,139 @@ Text over byte streams. Every word here that touches a stream encodes or decodes
 ### debug
 `( value label -- value )` — Print `label`, `": "`, and the value's pretty-printed representation plus newline, leaving the value on the stack.
 
+#### Examples
+
+```ecl
+42 "n" io.debug
+# Prints: n: 42
+# => 42
+```
+
 ### eprint
 `( string -- )` — Write a string followed by a newline to standard error.
+
+#### Examples
+
+```ecl
+"warning: retrying" io.eprint
+# Writes "warning: retrying\n" to stderr.
+```
 
 ### inspect
 `( value -- value )` — Pretty-print a value while leaving it on the stack.
 
+#### Examples
+
+```ecl
+[1 2 3] io.inspect
+# Prints: [1 2 3]
+# => [1 2 3]
+```
+
 ### pp
 `( value -- )` — Print any value and a newline as a diagnostic display. A string or list longer than 256 elements prints as an elision marker with its length, and a matrix prints one row per line.
+
+#### Examples
+
+```ecl
+{a 1 b 2} io.pp
+# Prints: {a 1 b 2}
+```
 
 ### prin
 `( string -- )` — Write a string to standard output without adding a newline.
 
+#### Examples
+
+```ecl
+"a" io.prin "b" io.prin
+# Writes "ab" to stdout with no trailing newline.
+```
+
 ### print
 `( string -- )` — Write a string followed by a newline to standard output.
+
+#### Examples
+
+```ecl
+"hello" io.print
+# Writes "hello\n" to stdout.
+```
 
 ### read
 `( stream -- string )` — Read a byte endpoint to EOF and decode it as UTF-8.
 
+#### Examples
+
+```ecl
+`cwd "notes.txt" fs.open-reader dup io.read swap port.close
+# Leaves the full UTF-8 contents of notes.txt.
+```
+
 ### read-line
 `( stream -- string )` — Read one line of UTF-8 text through its newline, newline included.
+
+#### Examples
+
+```ecl
+`cwd "notes.txt" fs.open-reader dup io.read-line swap port.close
+# Leaves the first line of notes.txt, including its trailing newline.
+```
 
 ### stack
 `( -- )` — Print each value in the currently visible operand window as a bottom-up indexed display block.
 
+#### Examples
+
+```ecl
+10 20 io.stack
+# Prints:
+# [0] 10
+# [1] 20
+# => 10 20
+```
+
 ### write
 `( stream chardata -- )` — Encode string or list of strings `chardata` as UTF-8 and write it to a byte endpoint.
+
+#### Examples
+
+```ecl
+stream.out "hello" io.write
+# Writes "hello" to stdout without adding a newline.
+```
 
 ### lines
 `( stream -- strings )` — Read a byte endpoint to EOF and split the decoded text at every newline.
 
+#### Examples
+
+```ecl
+`cwd "notes.txt" fs.open-reader dup io.lines swap port.close
+# Leaves the lines of notes.txt as a list of strings.
+```
+
 ### stdin
 `( -- string )` — Read all of stdin as text.
 
+#### Examples
+
+Read all of standard input as a UTF-8 string:
+
+```ecl
+io.stdin
+# Leaves the full contents of stdin.
+```
+
 ### write-line
 `( stream string -- )` — Encode `string` as UTF-8 and write it followed by a newline.
+
+#### Examples
+
+```ecl
+stream.out "hello" io.write-line
+# Writes "hello\n" to stdout.
+```
 
 ## json
 
@@ -1740,6 +3594,13 @@ RFC 8259 JSON. `parse` reads JSON text into ECL values, and `emit` renders a val
 ### emit
 `( value -- text )` — Render an ECL value as RFC 8259 JSON. Dict keys must be strings or symbols. The only symbols that may appear as values are `` `null ``, `` `true ``, and `` `false ``.
 
+#### Examples
+
+```ecl
+{"a" (1 null true)} json.emit
+# => "{\"a\":[1,null,true]}"
+```
+
 ### parse
 `( text -- value )` — Parse RFC 8259 JSON. Objects become string-keyed dicts, arrays become lists, in-range integral numbers become ints, and other numbers become floats. JSON null and booleans become the ordinary symbols `` `null ``, `` `true ``, and `` `false ``.
 
@@ -1747,7 +3608,7 @@ RFC 8259 JSON. `parse` reads JSON text into ECL values, and `emit` renders a val
 
 ```ecl
 "{\"a\":[1,null]}" json.parse
-# => {"a" (1 null)}
+# => {"a" (1 `null)}
 ```
 
 ## net
@@ -1765,8 +3626,31 @@ The byte endpoints carry exact integer bytes in `0...255`, and they do not decod
 ### accept
 `( listener -- connection )` — Wait for a peer, and claim the accepted connection for the calling task scope. An accepted connection remains usable after its listener closes. When the host connection capacity is full, `accept` waits until one closes. Competing accepts receive distinct connections. A value that is not a listener raises `` `type ``. An abortive close of the listener, such as `port.close`, cancels the accepts in progress; `port.shutdown` may instead make them raise `` `io `` for the closed backend. A new call after the listener has closed raises `` `io ``. Socket or buffer exhaustion and host failures raise `` `io ``. Cancelling an accept closes any connection that the exchange still owns provisionally, so no connection is lost before delivery. A completed exchange keeps its own result and its own cleanup, independently of the listener.
 
+#### Examples
+
+Accept one incoming TCP connection and close both the connection and listener:
+
+```ecl
+{address "127.0.0.1" port 8080} net.listen
+dup net.accept
+port.shutdown
+port.shutdown
+```
+
 ### input
 `( connection -- stream )` — Return the connection's receiving direction as a readable byte stream for `stream.read`, `stream.read-line`, `stream.read-all`, and the `io` readers. Each call returns a new borrowed endpoint value for the same socket. A line reader's read-ahead belongs to the endpoint value, so read all lines through one value. The stream closes with the connection.
+
+#### Examples
+
+Read all UTF-8 text sent by a peer through the connection's input stream:
+
+```ecl
+{address "127.0.0.1" port 8080} net.listen `l set
+l net.accept `c set
+c net.input io.read
+c port.shutdown
+l port.shutdown
+```
 
 ### listen
 `( config -- listener )` — Bind a TCP listener. The configuration has exactly these two symbol-keyed fields, and neither has a default:
@@ -1805,17 +3689,72 @@ port.shutdown
 ### local-address
 `( resource -- address )` — Return `{address string port int}` for an open listener or connection. An IPv4 address is dotted-quad text, and an IPv6 address is RFC 5952 text without brackets. A listener bound to port 0 reports its assigned port. A connection accepted through a wildcard listener reports its actual local address. A resource of the wrong kind raises `` `type ``; a closed resource or a backend failure raises `` `io ``.
 
+#### Examples
+
+```ecl
+{address "127.0.0.1" port 0} net.listen
+dup net.local-address `address at
+swap port.shutdown
+# => "127.0.0.1"
+```
+
 ### output
 `( connection -- stream )` — Return the connection's sending direction as a writable byte stream for `stream.write` and `port.finish`. Finishing the stream sends the end of output after the accepted writes have been sent, and the input direction stays readable. Each call returns a new borrowed endpoint value for the same socket, and the stream closes with the connection.
+
+#### Examples
+
+Write a response and send TCP half-close while keeping the input side open:
+
+```ecl
+{address "127.0.0.1" port 8080} net.listen `l set
+l net.accept `c set
+c net.output dup "ok\n" io.write port.finish
+c port.shutdown
+l port.shutdown
+```
 
 ### peer-address
 `( connection -- address )` — Return the peer's address of an open connection, in the same `{address string port int}` shape and canonical text as `net.local-address`. A listener has no peer. A value that is not a connection raises `` `type ``; a closed connection or a backend failure raises `` `io ``.
 
+#### Examples
+
+Inspect the connected peer's `{address string port int}` dictionary:
+
+```ecl
+{address "127.0.0.1" port 8080} net.listen `l set
+l net.accept dup net.peer-address swap port.shutdown
+l port.shutdown
+```
+
 ### read
 `( connection max -- bytes )` — Read at most `max` bytes, where `max` is a positive integer. The host receive capacity also limits the read. The read parks when no data is ready. A short read is normal and does not mark a message boundary. The result is a list of integers in `0...255`, or `[]` only at the end of input, and every later read also returns `[]`. A value of the wrong kind, or a `max` that is not an integer, raises `` `type ``; a `max` that is not positive raises `` `domain ``; an overlapping read raises `` `contract ``. Bytes already buffered are returned before a transport failure raises `` `io ``. An abortive close may discard buffered bytes. No text is decoded, so use `chars` only on complete UTF-8 sequences.
 
+#### Examples
+
+Read up to 1024 raw bytes from an accepted connection:
+
+```ecl
+{address "127.0.0.1" port 8080} net.listen `l set
+l net.accept `c set
+c 1024 net.read
+c port.shutdown
+l port.shutdown
+```
+
 ### write
 `( connection bytes -- )` — Queue `bytes`, a complete list of integers in `0...255`, for sending. Writes are served in the order they begin, and a write parks while the bounded queue is full. Each call's bytes stay contiguous, but TCP does not preserve message boundaries. Convert a string explicitly with `bytes`. A value that is not a list, or a string, raises `` `type ``; an element outside `0...255` raises `` `domain ``; finished output, a closed connection, a peer reset, or another transport failure raises `` `io ``. When `write` returns, the bytes have been accepted. That is separate from delivery, from the end of output, and from resource cleanup, and it does not prove that the peer received them. To send the end of output and keep reading input, use `net.output port.finish`.
+
+#### Examples
+
+Queue raw UTF-8 bytes on an accepted connection:
+
+```ecl
+{address "127.0.0.1" port 8080} net.listen `l set
+l net.accept `c set
+c "hello\n" bytes net.write
+c port.shutdown
+l port.shutdown
+```
 
 ## path
 
@@ -1824,29 +3763,110 @@ Lexical operations over slash-separated path strings. Every argument and result 
 ### absolute?
 `( path -- bool )` — Return 1 exactly when the path begins with `/`.
 
+#### Examples
+
+```ecl
+"/a/b" path.absolute?
+# => 1
+"a/b" path.absolute?
+# => 0
+```
+
 ### extension
 `( path -- extension )` — Return the suffix beginning at the final dot of the last element, including the dot, or the empty string when that element has no dot: `.gz` for `x/y.tar.gz`, `.bashrc` for `.bashrc`, and `.` for `a.`.
+
+#### Examples
+
+```ecl
+"x/y.tar.gz" path.extension
+# => ".gz"
+"README" path.extension
+# => ""
+```
 
 ### relative?
 `( path -- bool )` — Return 1 when the path does not begin with `/`: the complement of `absolute?`.
 
+#### Examples
+
+```ecl
+"a/b" path.relative?
+# => 1
+"/a/b" path.relative?
+# => 0
+```
+
 ### valid-relative?
 `( path -- bool )` — Return 1 when the string is a canonical relative path accepted by `fs`: `.` alone, or nonempty components separated by single slashes with no `.`, `..`, or NUL component and no leading or trailing slash. This predicate never normalizes; normalize first when accepting untrusted text.
+
+#### Examples
+
+```ecl
+"a/b.txt" path.valid-relative?
+# => 1
+"../a" path.valid-relative?
+# => 0
+```
 
 ### basename
 `( path -- name )` — Return the last element after trailing slashes are removed: `/` for a path of only slashes and `.` for an empty path.
 
+#### Examples
+
+```ecl
+"/a/b/c.ecl" path.basename
+# => "c.ecl"
+"/a/b/" path.basename
+# => "b"
+```
+
 ### normalize
 `( path -- path )` — Lexically clean a slash path: collapse repeated separators and `.` components, resolve each `..` against a preceding component, keep leading `..` components in a relative path, clamp an absolute path at `/`, and return `.` for an empty result. Absolute paths remain absolute and relative paths remain relative.
+
+#### Examples
+
+```ecl
+"a/./b/../c//d" path.normalize
+# => "a/c/d"
+"/../a/b" path.normalize
+# => "/a/b"
+```
 
 ### components
 `( path -- components )` — Normalize the path and return its non-separator components as a list of strings. `.` and `/` yield an empty list; retained leading `..` components remain; absoluteness is observable only through `absolute?`.
 
+#### Examples
+
+```ecl
+"/a/b/c" path.components
+# => ("a" "b" "c")
+"a/../b" path.components
+# => ("b")
+```
+
 ### dirname
 `( path -- path )` — Return the normalized directory portion before the last slash, or `.` when the path has no slash. `dirname` of `/a` is `/`.
 
+#### Examples
+
+```ecl
+"/a/b/c.ecl" path.dirname
+# => "/a/b"
+"file.ecl" path.dirname
+# => "."
+```
+
 ### join
 `( segments -- path )` — Join a list of string segments with `/` and normalize the result. Empty segments are ignored; an empty or all-empty list yields `.`. A value that is not a list, or a member that is not a string, raises `` `type ``.
+
+#### Examples
+
+```ecl
+["a" "b" "c.ecl"] path.join
+# => "a/b/c.ecl"
+["/a" "../b"] path.join
+# => "/b"
+```
 
 ## port
 
@@ -1888,38 +3908,153 @@ Messages and terminal results have the same limits as requests. By default, each
 ### await
 `( exchange -- )` — Wait until `exchange` completes, without consuming its result or draining its output.
 
+#### Examples
+
+Wait for an exchange to finish without claiming its result:
+
+```ecl
+resource operation request port.begin `ex set
+ex port.await
+ex port.close
+```
+
 ### begin
 `( resource operation request -- exchange )` — Begin the operation that `operation` selects on `resource`, with `request` as its parameters, and return the exchange. `request` must fit the structured-value limits.
+
+#### Examples
+
+Start an asynchronous port operation and claim its result later:
+
+```ecl
+resource operation request port.begin `ex set
+ex port.result
+ex port.close
+```
 
 ### call
 `( resource operation request -- value )` — Begin an operation, claim its result, and close the exchange. The exchange is closed before `call` returns the result or re-raises the exchange's error. Use `call` only when the operation needs no streaming input or output.
 
+#### Examples
+
+Run a single request/response port operation and close its exchange
+automatically:
+
+```ecl
+resource operation request port.call
+```
+
 ### cancel
 `( exchange -- )` — Request cancellation of `exchange`. The exchange's completion can still be awaited afterward.
+
+#### Examples
+
+Request cancellation of a running exchange and wait for cleanup:
+
+```ecl
+resource operation request port.begin `ex set
+ex port.cancel
+ex port.close
+```
 
 ### close
 `( resource-or-exchange -- )` — Abort a resource or an exchange, and wait until its cleanup has finished. Closing it again has no effect.
 
+#### Examples
+
+Abort and clean up a port resource immediately:
+
+```ecl
+{address "127.0.0.1" port 0} net.listen
+port.close
+```
+
 ### endpoint
-`( source selector -- endpoint )` — Return the endpoint of `source` that `selector` selects. The endpoint is borrowed from `source` and permits only the operations of its direction. A source that does not support the endpoint raises `domain.
+`( source selector -- endpoint )` — Return the endpoint of `source` that `selector` selects. The endpoint is borrowed from `source` and permits only the operations of its direction. A source that does not support the endpoint raises `` `domain ``.
+
+#### Examples
+
+Borrow a directional endpoint from a resource or exchange using a library
+selector:
+
+```ecl
+resource selector port.endpoint
+```
 
 ### finish
-`( endpoint -- )` — Finish a writable endpoint. After the writes or sends that it has already accepted are delivered, a byte reader reads the end of input and a message receiver receives {kind eof}. Finishing the endpoint again has no effect, and a later write or send raises `io.
+`( endpoint -- )` — Finish a writable endpoint. After the writes or sends that it has already accepted are delivered, a byte reader reads the end of input and a message receiver receives `{kind eof}`. Finishing the endpoint again has no effect, and a later write or send raises `` `io ``.
+
+#### Examples
+
+Signal end-of-input on a process's stdin pipe so the child sees EOF:
+
+```ecl
+{executable "/bin/cat"} proc.spawn `p set
+p "hi" bytes proc.write
+p proc.stdin port.finish
+p 64 proc.read-stdout chars
+p port.close
+# => "hi"
+```
 
 ### open
 `( factory config -- resource )` — Initialize a resource of the factory's registered kind from `config`. The calling task scope owns the resource.
 
+#### Examples
+
+Initialize a resource from a library's factory port and configuration:
+
+```ecl
+factory config port.open `res set
+res port.close
+```
+
 ### receive
-`( receiver -- event )` — Receive the next message as {kind message value value}, or {kind eof}. Only one receiver may wait on an endpoint at a time; a second receiver raises `contract.
+`( receiver -- event )` — Receive the next message as `{kind message value value}`, or `{kind eof}`. Only one receiver may wait on an endpoint at a time; a second receiver raises `` `contract ``.
+
+#### Examples
+
+Receive the next structured message event (`{kind message value v}` or
+`{kind eof}`) from a message receiver endpoint:
+
+```ecl
+receiver port.receive
+```
 
 ### result
-`( exchange -- value )` — Wait until `exchange` completes, and claim its result. A result can be claimed only once; a later claim raises `contract.
+`( exchange -- value )` — Wait until `exchange` completes, and claim its result. A result can be claimed only once; a later claim raises `` `contract ``.
+
+#### Examples
+
+Wait for an exchange to finish and claim its terminal result once:
+
+```ecl
+resource operation request port.begin `ex set
+ex port.result
+ex port.close
+```
 
 ### send
 `( sender message -- )` — Queue `message` on `sender` as one message: the whole message is queued, or none of it is. An empty value is a valid message. `message` must fit the structured-value limits.
 
+#### Examples
+
+Queue one complete structured message on a message sender endpoint:
+
+```ecl
+sender {kind ping} port.send
+```
+
 ### shutdown
-`( resource -- )` — Shut `resource` down gracefully, as its kind specifies, and wait until its cleanup has finished. A resource whose kind has no graceful shutdown raises `domain.
+`( resource -- )` — Shut `resource` down gracefully, as its kind specifies, and wait until its cleanup has finished. A resource whose kind has no graceful shutdown raises `` `domain ``.
+
+#### Examples
+
+Gracefully shut down a TCP listener and wait for cleanup:
+
+```ecl
+{address "127.0.0.1" port 0} net.listen
+port.shutdown
+```
 
 ## proc
 
@@ -1979,6 +4114,18 @@ output may not be valid UTF-8.
 ### kill
 `( resource -- )` — Request forced termination of the process group, and arrange for the direct child to be reaped. `kill` does not wait for exit. Calling `kill` again has no further effect, and it is safe after the process has exited on its own, as long as the resource is open. Use `proc.wait` to wait for termination, and `port.close` to close the resource and wait for cleanup.
 
+#### Examples
+
+Force-terminate a running child process group and wait for its status:
+
+```ecl
+{executable "/bin/sleep" args ("10")} proc.spawn `p set
+p proc.kill
+p proc.wait `kind at
+p port.close
+# => signaled
+```
+
 ### spawn
 `( spec -- resource )` — Start the executable that `spec` specifies, with pipes for stdin, stdout, and stderr, and return the process resource. `spec` is a symbol-keyed dictionary:
 - `` `executable ``, required: an absolute path string.
@@ -1990,17 +4137,72 @@ Strings must not contain NUL, and environment names must be nonempty and contain
 
 The child, its process group, its pipe tasks, and its membership in the calling task scope are all established before `spawn` returns the port. The calling task scope owns the live child. When that task scope closes, it signals the process group and waits until the child is reaped, even if a copy of the port value is stored elsewhere. Returning or storing the port does not change its owner. Only `@give` changes the owner, and the unit that receives the port kills the process group when that unit ends. Use `proc.run` for bounded capture, or drain both output streams concurrently.
 
+#### Examples
+
+```ecl
+{executable "/bin/cat"} proc.spawn `p set
+p "hi" bytes proc.write
+p proc.stdin port.finish
+p proc.stdout io.read
+p proc.wait pop
+p port.close
+# => "hi"
+```
+
 ### stderr
 `( resource -- stream )` — Return the process's stderr as a readable byte endpoint. It follows the same rules as `stdout`.
+
+#### Examples
+
+```ecl
+{executable "/bin/sh" args ("-c" "echo err >&2")} proc.spawn `p set
+p proc.stderr io.read
+p proc.wait pop
+p port.close
+# => "err\n"
+```
 
 ### stdin
 `( resource -- stream )` — Return the process's stdin as a writable byte endpoint for `stream.write` and `port.finish`. Each call returns a new borrowed endpoint value for the same pipe. The pipe closes with the process resource, so `port.close` on the endpoint raises `` `type ``.
 
+#### Examples
+
+```ecl
+{executable "/bin/cat"} proc.spawn `p set
+p proc.stdin dup "hi" io.write port.finish
+p proc.stdout io.read
+p proc.wait pop
+p port.close
+# => "hi"
+```
+
 ### stdout
 `( resource -- stream )` — Return the process's stdout as a readable byte endpoint for `stream.read`, `stream.read-line`, `stream.read-all`, and the `io` readers. Each call returns a new borrowed endpoint value for the same pipe. A line reader's read-ahead belongs to the endpoint value, so read all lines through one value. Drain stderr concurrently when it can fill, or use `proc.run` to capture both streams.
 
+#### Examples
+
+```ecl
+{executable "/bin/sh" args ("-c" "echo out")} proc.spawn `p set
+p proc.stdout io.read
+p proc.wait pop
+p port.close
+# => "out\n"
+```
+
 ### terminate
 `( resource -- )` — Request ordinary termination of the process group, and return without waiting for exit. During cleanup, the termination escalates to forced termination when needed. Calling `terminate` again has no further effect, and it is safe after the process has exited on its own, as long as the resource is open. Use `proc.wait` to wait for termination, and `port.close` to close the resource and wait for cleanup.
+
+#### Examples
+
+Request ordinary termination of a child process group and wait for exit:
+
+```ecl
+{executable "/bin/sleep" args ("10")} proc.spawn `p set
+p proc.terminate
+p proc.wait `kind at
+p port.close
+# => signaled
+```
 
 ### wait
 `( resource -- termination )` — Park until the direct child terminates, and return its termination as one of these dictionaries:
@@ -2011,14 +4213,58 @@ The child, its process group, its pipe tasks, and its membership in the calling 
 
 `wait` does not drain stdout or stderr. Every waiter, and every later call, receives the same dictionary. A nonzero exit code is ordinary termination data, not an ECL error. A pipe failure raises `` `io ``. Full output pipes can prevent the child from exiting, so drain both pipes concurrently or use `proc.run`. `wait` requires an open resource. After the resource closes, a program can await a wait exchange that completed earlier, but it cannot begin another wait. `wait` leaves the resource open; use `port.close` to close it and wait for cleanup.
 
+#### Examples
+
+```ecl
+{executable "/bin/cat"} proc.spawn `p set
+p proc.stdin port.finish
+p proc.wait
+p port.close
+# => {kind exited code 0}
+```
+
 ### read-stderr
 `( resource max -- bytes )` — Read at most `max` bytes from stderr, where `max` is a positive integer. The read parks when no data is ready. The result is a list of integers in `0...255`, and it may be shorter than `max`. The result `[]` means the end of output, and every later read also returns `[]`. A `max` that is not an integer raises `` `type ``, and a `max` that is not positive raises `` `domain ``. Only one stderr read may be pending at a time, so an overlapping read raises `` `contract ``. A pipe failure raises `` `io ``. Drain stdout concurrently when it can fill, or use `proc.run` to capture both streams.
+
+#### Examples
+
+```ecl
+{executable "/bin/sh" args ("-c" "echo err >&2")} proc.spawn `p set
+p 64 proc.read-stderr chars
+p proc.wait pop
+p port.close
+# => "err\n"
+```
 
 ### read-stdout
 `( resource max -- bytes )` — Read at most `max` bytes from stdout, where `max` is a positive integer. The read parks when no data is ready. The result is a list of integers in `0...255`, and it may be shorter than `max`. The result `[]` means the end of output, and every later read also returns `[]`. A `max` that is not an integer raises `` `type ``, and a `max` that is not positive raises `` `domain ``. Only one stdout read may be pending at a time, so an overlapping read raises `` `contract ``. A pipe failure raises `` `io ``. Use `chars` to decode UTF-8. Drain stderr concurrently when it can fill, or use `proc.run` to capture both streams.
 
+#### Examples
+
+```ecl
+{executable "/bin/cat"} proc.spawn `p set
+p "hi" bytes proc.write
+p proc.stdin port.finish
+p 64 proc.read-stdout chars
+p proc.wait pop
+p port.close
+# => "hi"
+```
+
 ### write
 `( resource bytes -- )` — Queue `bytes`, a list of integers in `0...255`, for the process's stdin. The write parks while the bounded queue is full. Convert text with `bytes`. Concurrent calls are served in the order in which they reach the scheduler, and each call's bytes stay contiguous. A value that is not a list raises `` `type ``; an element outside `0...255` raises `` `domain ``; a write to a finished, closed, or broken stdin raises `` `io ``. When `write` returns, the bytes have been accepted, but they may not all have reached the child yet. Drain stdout and stderr concurrently to avoid a pipe deadlock.
+
+#### Examples
+
+```ecl
+{executable "/bin/cat"} proc.spawn `p set
+p "hello" bytes proc.write
+p proc.stdin port.finish
+p 64 proc.read-stdout chars
+p proc.wait pop
+p port.close
+# => "hello"
+```
 
 ### run
 `( spec -- result )` — Run a process to completion and return `{term termination stdout stdout-bytes stderr stderr-bytes}`. `run` spawns the process through the ordinary port controller, writes all of stdin while it drains stdout and stderr concurrently, waits until the direct child is reaped, and waits for cleanup. `spec` takes the `proc.spawn` fields, under the same rules for paths, strings, and host authority, plus these optional run-only fields, which `proc.spawn` rejects:
@@ -2030,6 +4276,14 @@ The child, its process group, its pipe tasks, and its membership in the calling 
 Each capture limit must be no larger than its host maximum, and a limit of zero permits only empty output on that stream. Stdin is finished after it is written, even when `` `stdin `` is omitted. The result always contains all three keys: `` `term `` has the `proc.wait` shape, and `` `stdout `` and `` `stderr `` are byte lists, which are empty when nothing was captured. A nonzero exit code is returned as data, so inspect `` `term `` to decide whether the command succeeded, and decode output explicitly with `chars`.
 
 When a capture exceeds its limit, `run` kills and cleans up the process, and then raises `` `overflow ``. When the deadline expires, `run` does the same and then raises `` `timeout ``. When the task is cancelled, `run` raises `` `cancelled ``, also after cleanup has finished. A field of the wrong type raises `` `type ``; an invalid value or denied authority raises `` `domain ``; a failure to spawn, a pipe failure, broken input, or a failure to reap raises `` `io ``. The deadline covers the child task that opens and runs the process. Each output collector enforces its own limit, and a collector that fails cancels the remaining work and waits for the resource's cleanup. Writing stdin successfully does not mean that the pipe has delivered the bytes, so a pipe that breaks later still fails the run.
+
+#### Examples
+
+```ecl
+{executable "/bin/cat"} `stdin "hello" bytes put proc.run
+`stdout at chars
+# => "hello"
+```
 
 ## rand
 
@@ -2048,8 +4302,24 @@ Explicit-state pseudorandom draws are pure except for `entropy`; see [Randomness
 ### entropy
 `( -- key )` — Read one int from the host CSPRNG.
 
+#### Examples
+
+Seed a generator state from host entropy:
+
+```ecl
+rand.entropy 0 pair
+# Leaves [key 0], where key is drawn from the host CSPRNG.
+```
+
 ### float
 `( state -- state result )` — Draw one uniform float in `[0, 1)`.
+
+#### Examples
+
+```ecl
+[0 0] rand.float pair
+# => ([0 1] 0.8833108082136426)
+```
 
 ### int
 `( state bound -- state result )` — Draw one unbiased uniform int in `[0, bound)`.
@@ -2088,8 +4358,22 @@ Operations on the conventional `result` dict.
 ### err
 `( error -- result )` — Wrap `error` in an unsuccessful result dict.
 
+#### Examples
+
+```ecl
+`io error.new result.err
+# => {err {kind io}}
+```
+
 ### ok
 `( values -- result )` — Wrap `values` in a successful result dict.
+
+#### Examples
+
+```ecl
+[1 2] result.ok
+# => {ok [1 2]}
+```
 
 ### either
 `( result on-ok on-err -- ... )` — If `result` is successful, apply `on-ok` to its values. Otherwise, apply `on-err` to its error.
@@ -2104,6 +4388,15 @@ Operations on the conventional `result` dict.
 ### err?
 `( result -- bool )` — Return 1 when a result is unsuccessful.
 
+#### Examples
+
+```ecl
+`io error.new result.err result.err?
+# => 1
+[1] result.ok result.err?
+# => 0
+```
+
 ### map
 `( result quotation -- result )` — If `result` is successful, then apply `quotation` to its values in a new unit and return a new result. Otherwise return `result` unchanged.
 
@@ -2117,23 +4410,78 @@ Operations on the conventional `result` dict.
 ### map-err
 `( result (q: error -- error) -- result )` — If `result` is successful, return it unchanged. Otherwise apply `q` to its error and return a new unsuccessful result.
 
+#### Examples
+
+```ecl
+`io error.new result.err ("retry" error.with-message) result.map-err
+# => {err {kind io msg "retry"}}
+```
+
 ### ok?
 `( result -- bool )` — Return 1 when a result is successful.
+
+#### Examples
+
+```ecl
+[1] result.ok result.ok?
+# => 1
+`io error.new result.err result.ok?
+# => 0
+```
 
 ### or-default
 `( result default -- value )` — If `result` is successful, extract the success values; otherwise return `default`.
 
+#### Examples
+
+```ecl
+[42] result.ok [0] result.or-default
+# => [42]
+`io error.new result.err [0] result.or-default
+# => [0]
+```
+
 ### or-raise
 `( result -- values )` — If `result` is successful, extract the success values; otherwise raise its error.
+
+#### Examples
+
+```ecl
+[42] result.ok result.or-raise
+# => [42]
+```
 
 ### recover
 `( result quotation -- result )` — If `result` is successful, return it unchanged. Otherwise apply `quotation` to its error and return a new result.
 
+#### Examples
+
+```ecl
+`io error.new result.err (pop 0) result.recover
+# => {ok [0]}
+```
+
 ### all
 `( results -- result )` — Return the leftmost unsuccessful element of `results`, or a successful result containing the success values of all of `results`.
 
+#### Examples
+
+```ecl
+({ok [1]} {ok [2]}) result.all
+# => {ok ([1] [2])}
+({ok [1]} {err {kind io}}) result.all
+# => {err {kind io}}
+```
+
 ### partition
 `( results -- successes errors )` — Partition results into success lists and error dicts, both in input order, without re-raising.
+
+#### Examples
+
+```ecl
+({ok [1]} {err {kind io}} {ok [2]}) result.partition pair
+# => (([1] [2]) ({kind io}))
+```
 
 ### recover-kinds
 `( result kinds quotation -- result )` — Recover an unsuccessful result only when its kind is in `kinds`. Return every other result unchanged.
@@ -2156,7 +4504,7 @@ Inert inspection of ECL source: what a source declares, found by the reader's di
 
 ```ecl
 "() `example @defm" parse source.declarations
-# => (example)
+# => (`example)
 ```
 
 ## str
@@ -2176,6 +4524,13 @@ Operations on strings.
 ### join
 `( strings separator -- string )` — Join `strings` with `separator`.
 
+#### Examples
+
+```ecl
+["a" "b" "c"] "-" str.join
+# => "a-b-c"
+```
+
 ### split
 `( string separator -- parts )` — Split `string` at every occurrence of `separator`. When `separator` is "", `parts` is a list of single-codepoint strings.
 
@@ -2189,8 +4544,24 @@ Operations on strings.
 ### str?
 `( value -- bool )` — Return 1 when `value` is a list of chars.
 
+#### Examples
+
+```ecl
+"abc" str.str?
+# => 1
+[97 98 99] str.str?
+# => 0
+```
+
 ### lower
 `( string -- string )` — Lowercase the ASCII codepoints in `string`.
+
+#### Examples
+
+```ecl
+"Hello, Wörld!" str.lower
+# => "hello, wörld!"
+```
 
 ### trim
 `( string -- string )` — Remove ASCII whitespace from both ends of a string.
@@ -2205,8 +4576,22 @@ Operations on strings.
 ### trim-left
 `( string -- string )` — Remove leading ASCII whitespace.
 
+#### Examples
+
+```ecl
+"  hello  " str.trim-left
+# => "hello  "
+```
+
 ### trim-right
 `( string -- string )` — Remove trailing ASCII whitespace.
+
+#### Examples
+
+```ecl
+"  hello  " str.trim-right
+# => "  hello"
+```
 
 ### upper
 `( string -- string )` — Uppercase the ASCII codepoints in `string`.
@@ -2231,11 +4616,36 @@ Operations on strings.
 ### ends?
 `( string suffix -- bool )` — Return 1 when `string` ends with `suffix`.
 
+#### Examples
+
+```ecl
+"main.ecl" ".ecl" str.ends?
+# => 1
+"main.ecl" ".zig" str.ends?
+# => 0
+```
+
 ### index-of
 `( string needle -- index )` — Return the index of `needle`'s first occurrence in `string`, or the length of `string` when `needle` does not occur. Return 0 when `needle` is "".
 
+#### Examples
+
+```ecl
+"banana" "na" str.index-of
+# => 2
+"banana" "xy" str.index-of
+# => 6
+```
+
 ### repeat
 `( string count -- string )` — Concatenate `count` copies of `string`.
+
+#### Examples
+
+```ecl
+"ab" 3 str.repeat
+# => "ababab"
+```
 
 ### replace
 `( string needle replacement -- string )` — Replace every occurrence of `needle` in `string`. An empty needle inserts the replacement between adjacent codepoints.
@@ -2250,11 +4660,34 @@ Operations on strings.
 ### starts?
 `( string prefix -- bool )` — Return 1 when `string` starts with `prefix`.
 
+#### Examples
+
+```ecl
+"hello" "he" str.starts?
+# => 1
+"hello" "lo" str.starts?
+# => 0
+```
+
 ### pad-left
 `( string width pad -- string )` — Add leading copies of the char `pad` until `string` reaches `width`; return a longer string unchanged.
 
+#### Examples
+
+```ecl
+"42" 5 \0 str.pad-left
+# => "00042"
+```
+
 ### pad-right
 `( string width pad -- string )` — Add trailing copies of the char `pad` until `string` reaches `width`; return a longer string unchanged.
+
+#### Examples
+
+```ecl
+"hi" 5 \. str.pad-right
+# => "hi..."
+```
 
 ## stream
 
@@ -2263,23 +4696,82 @@ Byte streams. A stream is a byte endpoint. The standard streams, a file opened w
 ### err
 `( -- stream )` — Return the standard error stream.
 
+#### Examples
+
+```ecl
+stream.err "error\n" bytes stream.write
+# Writes "error\n" to stderr.
+```
+
 ### in
 `( -- stream )` — Return the standard input stream.
+
+#### Examples
+
+Read all available bytes from standard input:
+
+```ecl
+stream.in stream.read-all
+# Leaves all bytes read from stdin.
+```
 
 ### out
 `( -- stream )` — Return the standard output stream.
 
+#### Examples
+
+```ecl
+stream.out "hello\n" bytes stream.write
+# Writes "hello\n" to stdout.
+```
+
 ### read
 `( stream max -- bytes )` — Read at most `max` bytes from `stream`. The read parks until data is available or the stream reaches the end of input.
+
+#### Examples
+
+```ecl
+`cwd "notes.txt" fs.open-reader `r set
+r 16 stream.read
+r port.close
+# Leaves at most 16 bytes from notes.txt.
+```
 
 ### read-all
 `( stream -- bytes )` — Read to the end of input and return every byte as one list. A later `read-all` on the same stream returns `[]`. `read-all` raises the same errors as `read`.
 
+#### Examples
+
+```ecl
+`cwd "notes.txt" fs.open-reader `r set
+r stream.read-all
+r port.close
+# Leaves every byte of notes.txt.
+```
+
 ### read-line
 `( stream -- bytes )` — Read through the next newline and return those bytes, including \n.
 
+#### Examples
+
+```ecl
+`cwd "notes.txt" fs.open-reader `r set
+r stream.read-line chars
+r port.close
+# Leaves the first line of notes.txt, including its trailing newline.
+```
+
 ### write
 `( stream data -- )` — Write bytes. `data` is a list of integer bytes in `0...255`, or a list of such lists. The lists are written contiguously and in order, so a program that assembles output from pieces does not need to join them first. A string raises `` `type ``; use `io.write` to encode and write text. A byte element outside `0...255` raises `` `domain ``. A write to a finished stream, or a transport failure, raises `` `io ``.
+
+#### Examples
+
+Write a byte list, or a list of byte lists contiguously without joining them:
+
+```ecl
+stream.out "hello " bytes "world\n" bytes pair stream.write
+# Writes "hello world\n" to stdout.
+```
 
 ## table
 
@@ -2317,6 +4809,13 @@ dup ["region"] table.select ((first) each) each
 ### rename
 `( table mapping -- table )` — Rename columns in `table` mapping names to their replacements in `mapping`.
 
+#### Examples
+
+```ecl
+{"a" [1 2] "b" [3 4]} {"a" "x"} table.rename
+# => {"x" [1 2] "b" [3 4]}
+```
+
 ### select
 `( table names -- table )` — Select the columns `names`.
 
@@ -2329,6 +4828,15 @@ dup ["region"] table.select ((first) each) each
 
 ### table?
 `( candidate -- bool )` — Return 1 when `candidate` is a table, and 0 otherwise.
+
+#### Examples
+
+```ecl
+{"a" [1 2] "b" [3 4]} table.table?
+# => 1
+{"a" [1 2] "b" [3]} table.table?
+# => 0
+```
 
 ### from-rows
 `( names rows -- table )` — Construct a table with columns `names` and rows `rows`.
@@ -2343,8 +4851,22 @@ dup ["region"] table.select ((first) each) each
 ### with-column
 `( table name column -- table )` — Update table with the column name `name` and data `column`. If `name` is already present, it will be replaced.
 
+#### Examples
+
+```ecl
+{"a" [1 2]} "b" [10 20] table.with-column
+# => {"a" [1 2] "b" [10 20]}
+```
+
 ### from-header-rows
 `( rows -- table )` — Construct a table from `rows`, where the first row contains the column names and the remaining rows are data.
+
+#### Examples
+
+```ecl
+[("name" "score") ("Ada" 10) ("Lin" 20)] table.from-header-rows
+# => {"name" ("Ada" "Lin") "score" [10 20]}
+```
 
 ### from-records
 `( records -- table )` — Construct a table from a list of dicts. The keys of the first element of `records` are used as the columns.
@@ -2359,8 +4881,22 @@ dup ["region"] table.select ((first) each) each
 ### group-by
 `( table names -- groups )` — Group row indices in `table` by `names`.
 
+#### Examples
+
+```ecl
+{"region" ["east" "west" "east"] "amount" [10 20 30]} ["region"] table.group-by
+# => {"east" [0 2] "west" [1]}
+```
+
 ### header-rows
 `( table -- rows )` — Return `table`'s rows in order, prepended by a row of column names.
+
+#### Examples
+
+```ecl
+{"name" ("Ada" "Lin") "score" [10 20]} table.header-rows
+# => (("name" "score") ("Ada" 10) ("Lin" 20))
+```
 
 ### records
 `( table -- records )` — Return one dict per row.
@@ -2375,11 +4911,32 @@ dup ["region"] table.select ((first) each) each
 ### rows
 `( table -- rows )` — Return `table`'s rows in order.
 
+#### Examples
+
+```ecl
+{"name" ("Ada" "Lin") "score" [10 20]} table.rows
+# => (("Ada" 10) ("Lin" 20))
+```
+
 ### inner-join
 `( left right pairs -- table )` — Return the stable inner equijoin for `[left-name right-name]` key pairs. Duplicate keys expand to the full many-to-many product in left-row then right-row order, and no key pairs give the cross product. The result contains every left column and the right non-key columns; colliding non-key names are `` `domain ``.
 
+#### Examples
+
+```ecl
+{"id" [1 2] "name" ("Ada" "Lin")} {"id" [2 3] "score" [90 80]} [["id" "id"]] table.inner-join
+# => {"id" [2] "name" ("Lin") "score" [90]}
+```
+
 ### left-join-with
-`( left right pairs fill -- table )` — Return the stable left equijoin, using fill values for unmatched rows. `fill` must hold a value for every appended right column.
+`( left right pairs fill -- table )` — Return the stable left equijoin, using fill values for unmatched rows. `fill` is a dictionary keyed by column name that must hold a value for every appended right column.
+
+#### Examples
+
+```ecl
+{"id" [1 2] "name" ("Ada" "Lin")} {"id" [2] "score" [90]} [["id" "id"]] {"score" 0} table.left-join-with
+# => {"id" [1 2] "name" ("Ada" "Lin") "score" [0 90]}
+```
 
 ## tar
 
@@ -2388,8 +4945,27 @@ Tar reading and extraction that are safe against hostile input. Binary payloads 
 ### read
 `( bytes -- members )` — Validate a tar byte list with the same parser and limits for hostile input that `unpack` relies on, and return its members in archive order as `{path string kind symbol bytes list}` dictionaries. `read` writes nothing to the filesystem. The kinds are `` `file `` and `` `directory ``, and a directory's bytes are `[]`. An unsafe, linked, special, duplicate, malformed, or over-limit member, or an element that is not an integer in `0...255`, raises `` `domain ``; an input that is not a list raises `` `type ``.
 
+#### Examples
+
+Inspect the validated members of a tar archive without writing to disk:
+
+```ecl
+`cwd "archive.tar" fs.read-bytes tar.read
+# Leaves ({path "hello.txt" kind file bytes [104 101 108 108 111 10]} ...).
+```
+
 ### unpack
 `( root destination bytes -- regular-file-paths )` — Validate a tar byte list and unpack it atomically at `destination`, which must not exist yet. `destination` is a canonical relative path under a filesystem root or a directory resource. Return the normalized paths of the regular files, in archive order.
+
+#### Examples
+
+Unpack a tar archive atomically into an absent directory and return the
+extracted regular file paths:
+
+```ecl
+`cwd "unpacked" `cwd "archive.tar" fs.read-bytes tar.unpack
+# Leaves ("hello.txt" ...).
+```
 
 ## task
 
@@ -2410,32 +4986,104 @@ Request and reply:
 ### address
 `( task -- address )` — The address of `task`'s mailbox.
 
+#### Examples
+
+```ecl
+(task.receive 1 +) @spawn dup task.address 41 task.send task.await
+# => {ok [42]}
+```
+
 ### await
 `( task -- result )` — Park until `task` completes; return a result value containing the completed task's stack.
+
+#### Examples
+
+```ecl
+(20 22 +) @spawn task.await
+# => {ok [42]}
+```
 
 ### await-any
 `( tasks -- index result )` — Park until the first task in `tasks` completes and return its result.
 
+#### Examples
+
+```ecl
+((50 clock.sleep 1) @spawn (2) @spawn) collect task.await-any pair
+# => (1 {ok [2]})
+```
+
 ### await-for
 `( task milliseconds -- result )` — Await a task with a nonnegative int deadline; expiry returns `{err {kind timeout}}` without cancelling the task.
+
+#### Examples
+
+```ecl
+(100 clock.sleep) @spawn 5 task.await-for `err at `kind at
+# => timeout
+```
 
 ### cancel
 `( task -- )` — Request cancellation of `task`; its result becomes `{err {kind cancelled …}}`.
 
+#### Examples
+
+```ecl
+(1000 clock.sleep) @spawn dup task.cancel task.await `err at `kind at
+# => cancelled
+```
+
 ### cancel-self
 `( -- )` — Request cancellation of the current task.
+
+#### Examples
+
+```ecl
+(task.cancel-self 100 clock.sleep) @spawn task.await `err at `kind at
+# => cancelled
+```
 
 ### pending
 `( -- tasks )` — Push all pending descendant tasks.
 
+#### Examples
+
+```ecl
+(1000 clock.sleep) @spawn `t set
+task.pending len
+t task.cancel
+# => 1
+```
+
 ### receive
 `( -- value )` — Pop the oldest message from the current task's mailbox, parking if the mailbox is empty.
+
+#### Examples
+
+```ecl
+(task.receive 2 *) @spawn dup task.address 21 task.send task.await
+# => {ok [42]}
+```
 
 ### receive-for
 `( milliseconds -- result )` — `task.receive` with a nonnegative int deadline: `{ok value}`, or `{err {kind timeout}}`.
 
+#### Examples
+
+```ecl
+(5 task.receive-for `err at `kind at) @spawn task.await
+# => {ok (`timeout)}
+```
+
 ### self
 `( -- address )` — The address of the current task's mailbox.
+
+#### Examples
+
+```ecl
+(task.self 99 task.send task.receive) @spawn task.await
+# => {ok [99]}
+```
 
 ### send
 `( address value -- )` — Push a value to the mailbox at `address`. Any value may be sent except one containing a task handle, which is `` `type ``. If the mailbox is full, park until a message is received from it.
@@ -2454,6 +5102,15 @@ The bundled test runner, written in ordinary ECL on top of the `tests` and `@tes
 ### run
 `( -- )` — Discover every module's tests and invoke them sequentially, printing one `ok` or `FAIL` line to stderr for every result. Exit with status code 1 if any test failed.
 
+#### Examples
+
+Inside a test session (such as `ecl test`), `test.default.run` executes every
+discovered module test and reports results to stderr:
+
+```ecl
+test.default.run
+```
+
 ## time
 
 Pure UTC time over the millisecond timestamps `clock.unix` produces. Every word accepts and returns whole milliseconds; a timestamp is `{unix ms}` and nothing else — a `{monotonic ms}` instant, an untagged int, a float payload, or a dictionary with any other key is `` `type ``. Arithmetic is checked: leaving the int millisecond range is `` `overflow ``. Calendar words use the proleptic Gregorian calendar with no leap seconds, so Unix time here is the POSIX count in which every day has exactly 86,400,000 milliseconds. The representable range runs from `-292275055-05-16T16:47:04.192` through `292278994-08-17T07:12:55.807`.
@@ -2461,14 +5118,42 @@ Pure UTC time over the millisecond timestamps `clock.unix` produces. Every word 
 ### add
 `( timestamp milliseconds -- timestamp )` — Shift a timestamp by a signed integer millisecond duration.
 
+#### Examples
+
+```ecl
+0 time.from-unix 5 time.minutes time.add time.format
+# => "1970-01-01T00:05:00.000Z"
+```
+
 ### cmp
 `( left right -- ordering )` — Three-way compare two timestamps as −1, 0, or 1. Whole-value `match?` also compares timestamps; `<` and `=` do not.
+
+#### Examples
+
+```ecl
+1000 time.from-unix 2000 time.from-unix time.cmp
+# => -1
+```
 
 ### days
 `( n -- milliseconds )` — Convert `n` whole days of 86,400 seconds to milliseconds.
 
+#### Examples
+
+```ecl
+2 time.days
+# => 172800000
+```
+
 ### diff
 `( later earlier -- milliseconds )` — Return `later` minus `earlier` in signed milliseconds.
+
+#### Examples
+
+```ecl
+5000 time.from-unix 1500 time.from-unix time.diff
+# => 3500
+```
 
 ### format
 `( timestamp -- string )` — Render a timestamp as `YYYY-MM-DDTHH:MM:SS.mmmZ`: always UTC, always three fractional digits, so `format` then `parse` returns the same timestamp and `parse` then `format` returns the same text for every string in that shape. A year outside 0000 through 9999 cannot be written in four digits and is `` `domain ``.
@@ -2483,14 +5168,42 @@ Pure UTC time over the millisecond timestamps `clock.unix` produces. Every word 
 ### from-unix
 `( milliseconds -- timestamp )` — Tag an integer Unix millisecond count as `{unix milliseconds}`. Negative counts denote instants before 1970.
 
+#### Examples
+
+```ecl
+1000 time.from-unix
+# => {unix 1000}
+```
+
 ### from-utc
 `( fields -- timestamp )` — Build a timestamp from a dictionary of int UTC calendar fields. `` `year ``, `` `month ``, and `` `day `` are required; `` `hour ``, `` `minute ``, `` `second ``, and `` `millisecond `` default to 0; `` `weekday `` is optional and must agree with the date. Any other key is `` `domain ``; a non-symbol key or non-int value is `` `type ``. Month is 1 through 12, day is 1 through the month's length in that year, hour 0 through 23, minute and second 0 through 59, and millisecond 0 through 999; anything else is `` `domain ``. `to-utc` output round-trips exactly.
+
+#### Examples
+
+```ecl
+{year 2000 month 2 day 29} time.from-utc time.format
+# => "2000-02-29T00:00:00.000Z"
+```
 
 ### hours
 `( n -- milliseconds )` — Convert `n` whole hours to milliseconds.
 
+#### Examples
+
+```ecl
+2 time.hours
+# => 7200000
+```
+
 ### minutes
 `( n -- milliseconds )` — Convert `n` whole minutes to milliseconds.
+
+#### Examples
+
+```ecl
+5 time.minutes
+# => 300000
+```
 
 ### parse
 `( text -- timestamp )` — Parse an RFC 3339 `date-time`, converting any offset to UTC: `YYYY-MM-DDTHH:MM:SS`, an optional fraction, then `Z` or a numeric `±HH:MM` offset that is subtracted to reach UTC. The whole text may be at most 35 characters, so a fraction holds one to fourteen digits before `Z` or one to nine before a numeric offset; longer text is `` `parse ``. `T` and `Z` may be lower case. The first three fractional digits are kept and the rest are discarded, so `"…:00.1239Z"` and `"…:00.123Z"` parse alike. Text outside the grammar, such as a space separator, a missing designator, trailing characters, a non-ASCII scalar, or an empty fraction, is `` `parse ``; a well-formed field outside its range, including second `60`, is `` `domain ``.
@@ -2505,8 +5218,22 @@ Pure UTC time over the millisecond timestamps `clock.unix` produces. Every word 
 ### seconds
 `( n -- milliseconds )` — Convert `n` whole seconds to milliseconds.
 
+#### Examples
+
+```ecl
+30 time.seconds
+# => 30000
+```
+
 ### to-unix
 `( timestamp -- milliseconds )` — Return the integer Unix millisecond count inside a timestamp.
+
+#### Examples
+
+```ecl
+"1970-01-01T00:00:01.000Z" time.parse time.to-unix
+# => 1000
+```
 
 ### to-utc
 `( timestamp -- fields )` — Decompose a timestamp into the UTC calendar fields `{year month day hour minute second millisecond weekday}`, all ints. `` `weekday `` counts from Monday as 0 through Sunday as 6. Years before 1 are negative in astronomical numbering: year 0 is 1 BC and is a leap year.

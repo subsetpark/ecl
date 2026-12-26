@@ -16,3 +16,142 @@
 | `port.cancel` | `( exchange -- )` | Request cancellation; requesting it again has no effect. Completion can still be awaited, and it happens only after the controller returns. |
 | `port.shutdown` | `( resource -- )` | Stop accepting new operations, perform the kind's registered graceful shutdown, and wait until cleanup has finished. A resource whose kind has no graceful shutdown raises `` `domain ``. A repeated call has the same outcome. |
 | `port.close` | `( resource-or-exchange -- )` | Abort, and wait until cleanup has finished. Closing any resource or exchange again has no effect. |
+
+### await
+
+#### Examples
+
+Wait for an exchange to finish without claiming its result:
+
+```ecl
+resource operation request port.begin `ex set
+ex port.await
+ex port.close
+```
+
+### begin
+
+#### Examples
+
+Start an asynchronous port operation and claim its result later:
+
+```ecl
+resource operation request port.begin `ex set
+ex port.result
+ex port.close
+```
+
+### call
+
+#### Examples
+
+Run a single request/response port operation and close its exchange
+automatically:
+
+```ecl
+resource operation request port.call
+```
+
+### cancel
+
+#### Examples
+
+Request cancellation of a running exchange and wait for cleanup:
+
+```ecl
+resource operation request port.begin `ex set
+ex port.cancel
+ex port.close
+```
+
+### close
+
+#### Examples
+
+Abort and clean up a port resource immediately:
+
+```ecl
+{address "127.0.0.1" port 0} net.listen
+port.close
+```
+
+### endpoint
+
+#### Examples
+
+Borrow a directional endpoint from a resource or exchange using a library
+selector:
+
+```ecl
+resource selector port.endpoint
+```
+
+### finish
+
+#### Examples
+
+Signal end-of-input on a process's stdin pipe so the child sees EOF:
+
+```ecl
+{executable "/bin/cat"} proc.spawn `p set
+p "hi" bytes proc.write
+p proc.stdin port.finish
+p 64 proc.read-stdout chars
+p port.close
+# => "hi"
+```
+
+### open
+
+#### Examples
+
+Initialize a resource from a library's factory port and configuration:
+
+```ecl
+factory config port.open `res set
+res port.close
+```
+
+### receive
+
+#### Examples
+
+Receive the next structured message event (`{kind message value v}` or
+`{kind eof}`) from a message receiver endpoint:
+
+```ecl
+receiver port.receive
+```
+
+### result
+
+#### Examples
+
+Wait for an exchange to finish and claim its terminal result once:
+
+```ecl
+resource operation request port.begin `ex set
+ex port.result
+ex port.close
+```
+
+### send
+
+#### Examples
+
+Queue one complete structured message on a message sender endpoint:
+
+```ecl
+sender {kind ping} port.send
+```
+
+### shutdown
+
+#### Examples
+
+Gracefully shut down a TCP listener and wait for cleanup:
+
+```ecl
+{address "127.0.0.1" port 0} net.listen
+port.shutdown
+```

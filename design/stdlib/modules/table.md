@@ -61,3 +61,86 @@ dup ["region"] table.select ((first) each) each
 {"name" ("Ada" "Lin") "score" [10 20]} ("score") table.select
 # => {"score" [10 20]}
 ```
+
+### from-header-rows
+
+#### Examples
+
+```ecl
+[("name" "score") ("Ada" 10) ("Lin" 20)] table.from-header-rows
+# => {"name" ("Ada" "Lin") "score" [10 20]}
+```
+
+### group-by
+
+#### Examples
+
+```ecl
+{"region" ["east" "west" "east"] "amount" [10 20 30]} ["region"] table.group-by
+# => {"east" [0 2] "west" [1]}
+```
+
+### header-rows
+
+#### Examples
+
+```ecl
+{"name" ("Ada" "Lin") "score" [10 20]} table.header-rows
+# => (("name" "score") ("Ada" 10) ("Lin" 20))
+```
+
+### inner-join
+
+#### Examples
+
+```ecl
+{"id" [1 2] "name" ("Ada" "Lin")} {"id" [2 3] "score" [90 80]} [["id" "id"]] table.inner-join
+# => {"id" [2] "name" ("Lin") "score" [90]}
+```
+
+### left-join-with
+
+#### Examples
+
+```ecl
+{"id" [1 2] "name" ("Ada" "Lin")} {"id" [2] "score" [90]} [["id" "id"]] {"score" 0} table.left-join-with
+# => {"id" [1 2] "name" ("Ada" "Lin") "score" [0 90]}
+```
+
+### rename
+
+#### Examples
+
+```ecl
+{"a" [1 2] "b" [3 4]} {"a" "x"} table.rename
+# => {"x" [1 2] "b" [3 4]}
+```
+
+### rows
+
+#### Examples
+
+```ecl
+{"name" ("Ada" "Lin") "score" [10 20]} table.rows
+# => (("Ada" 10) ("Lin" 20))
+```
+
+### table?
+
+#### Examples
+
+```ecl
+{"a" [1 2] "b" [3 4]} table.table?
+# => 1
+{"a" [1 2] "b" [3]} table.table?
+# => 0
+```
+
+### with-column
+
+#### Examples
+
+```ecl
+{"a" [1 2]} "b" [10 20] table.with-column
+# => {"a" [1 2] "b" [10 20]}
+```
