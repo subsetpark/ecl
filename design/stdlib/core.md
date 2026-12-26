@@ -1393,15 +1393,6 @@ Read a variable that is set in the process environment:
 # => -1
 ```
 
-### linrec
-
-#### Examples
-
-```ecl
-5 (0 =) (pop 1) (dup 1 -) (*) linrec
-# => 120
-```
-
 ### log
 
 #### Examples

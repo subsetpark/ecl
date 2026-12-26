@@ -46,8 +46,6 @@ const max_frame_count = std.math.maxInt(u32);
 const FrameIndex = enum(u32) { _ };
 const EffectCheckIndex = enum(u32) { _ };
 const ApplicationFrameIndex = enum(u32) { _ };
-const ApplicationProvenanceNonce = enum(u32) { _ };
-var next_application_provenance_nonce: std.atomic.Value(u64) = .init(1);
 const fuel_quantum: u32 = 1024;
 pub const kernel_poll_quantum: u32 = 65_536;
 pub const IdiomMode = enum { automatic, generic_only };
@@ -577,10 +575,9 @@ const Eval = struct {
     /// internal tail calls cannot overwrite the control choice that the
     /// checked activation's source made.
     effect_tail: MaybeIndex(EffectCheckIndex) = .none,
-    /// The authority for the current generic application's selection
-    /// boundary. An iterative continuation creates a new boundary for each
-    /// element, and a control quotation that is explicitly tail-transparent
-    /// inherits the enclosing boundary.
+    /// The authority for the enclosing application's selection boundary. Each
+    /// application creates a boundary for its quotation, and a tail call
+    /// through `apply`, `branch`, `if`, or `cond` inherits that boundary.
     application_tail: MaybeIndex(ApplicationFrameIndex) = .none,
     /// The application frame that this Eval was entered from through a
     /// dynamic `apply`, or none. If this Eval completes or transfers tail
@@ -801,7 +798,6 @@ pub const ApplicationStep = union(enum) {
     apply: struct {
         quotation: *Header,
         seeded: u32,
-        provenance: ApplicationProvenance = .boundary,
         /// How the quotation runs. One frame may launch its quotations
         /// differently each time. For example, a guard runs its tests over a
         /// soft floor and its actions in place.
@@ -837,39 +833,6 @@ pub const Launch = union(enum) {
     /// floor is the application's window.
     measured: *SoftFloor,
 };
-/// An opaque capability for one live application frame, which is never
-/// dereferenced. The fiber encodes a process-unique nonce together with the
-/// frame index, and it validates both before use. Ordinary callers can
-/// neither construct nor inspect the capability.
-pub const ApplicationProvenanceTarget = opaque {};
-
-fn nextApplicationNonce() error{OutOfMemory}!ApplicationProvenanceNonce {
-    var next = next_application_provenance_nonce.load(.monotonic);
-    while (next <= std.math.maxInt(u32)) {
-        if (next_application_provenance_nonce.cmpxchgWeak(
-            next,
-            next + 1,
-            .monotonic,
-            .monotonic,
-        )) |observed| {
-            next = observed;
-        } else return @fromBackingInt(@intCast(@as(u32, @intCast(next))));
-    }
-    return error.OutOfMemory;
-}
-
-fn encodeApplicationProvenanceTarget(
-    index: ApplicationFrameIndex,
-    nonce: ApplicationProvenanceNonce,
-) *const ApplicationProvenanceTarget {
-    comptime if (@sizeOf(usize) != 8)
-        @compileError("application provenance capabilities require a 64-bit target");
-    const raw = (@as(usize, @backingInt(nonce)) << 32) |
-        @as(usize, @backingInt(index));
-    std.debug.assert(raw != 0);
-    return @ptrFromInt(raw);
-}
-
 /// The current root of an activation, which is where its own definitions are
 /// stored. When it is a module's root, it also identifies the module whose
 /// code is running. A module word runs in its module's root. Every other
@@ -887,10 +850,6 @@ fn rootSite(fiber: *const Fiber) ExecutionSite {
     };
 }
 
-pub const ApplicationProvenance = union(enum) {
-    boundary,
-    selected_target: *const ApplicationProvenanceTarget,
-};
 /// The parts of an application that stay the same across every quotation
 /// it runs: the combinator state, how to resume and free that state, and
 /// where the quotations run. An application passes this value whole to its
@@ -914,7 +873,6 @@ pub const Application = struct {
     quotation: *Header,
     driver: ApplicationDriver,
     seeded: u32,
-    provenance: ApplicationProvenance,
 
     /// Releases an application that never became a frame.
     fn discard(self: Application, releases: *heap.ReleaseDomain, allocator: std.mem.Allocator) void {
@@ -1019,7 +977,6 @@ pub fn HousedApplication(comptime Driver: type) type {
                     .site = site,
                 },
                 .seeded = seeded,
-                .provenance = .boundary,
             };
         }
     };
@@ -1045,7 +1002,6 @@ pub fn typedApplication(
         .quotation = quotation,
         .driver = .{ .context = @ptrCast(driver), .resume_fn = adapters.run, .deinit_fn = adapters.deinit, .site = site },
         .seeded = seeded,
-        .provenance = .boundary,
     };
 }
 const ApplicationMode = union(enum) {
@@ -1064,7 +1020,6 @@ const ApplicationFrame = struct {
     /// under. The frame owns it, and each launched evaluation borrows it.
     activation: Activation,
     selection: ApplicationSelection,
-    provenance_nonce: ?ApplicationProvenanceNonce = null,
     fn deinit(self: ApplicationFrame, releases: *heap.ReleaseDomain, allocator: std.mem.Allocator) void {
         self.activation.release(releases);
         var selection = self.selection;
@@ -3181,37 +3136,6 @@ pub const Fiber = struct {
         return current.application_tail;
     }
 
-    fn validateApplicationProvenanceTarget(
-        self: *Fiber,
-        target: *const ApplicationProvenanceTarget,
-    ) ?ApplicationFrameIndex {
-        const raw = @intFromPtr(target);
-        const raw_index: u32 = @truncate(raw);
-        const raw_nonce: u32 = @truncate(raw >> 32);
-        if (raw_nonce == 0 or raw_index >= self.frames.items.len) return null;
-        const index: ApplicationFrameIndex = @fromBackingInt(@intCast(raw_index));
-        const frame = &self.frames.items[@backingInt(index)];
-        if (frame.* != .application) return null;
-        const nonce = frame.application.provenance_nonce orelse return null;
-        if (@backingInt(nonce) != raw_nonce) return null;
-        return index;
-    }
-
-    /// Captures the current tail-selection boundary for trusted control code
-    /// that must suspend through bounded native work before it can launch the
-    /// quotation that it selected. The frame owns the nonce. Moving the frame
-    /// preserves the nonce, and retiring the frame makes the handle stale.
-    pub fn applicationProvenanceTarget(
-        self: *Fiber,
-    ) error{OutOfMemory}!?*const ApplicationProvenanceTarget {
-        const index = self.tailApplicationIndex().get() orelse return null;
-        const frame = &self.frames.items[@backingInt(index)];
-        std.debug.assert(frame.* == .application);
-        if (frame.application.provenance_nonce == null)
-            frame.application.provenance_nonce = try nextApplicationNonce();
-        return encodeApplicationProvenanceTarget(index, frame.application.provenance_nonce.?);
-    }
-
     /// Retires an exhausted Eval and takes ownership of it. A dynamically
     /// applied quotation moves the header that it already owns into the
     /// application frame, and every other Eval is released as usual. This delays
@@ -3288,18 +3212,7 @@ pub const Fiber = struct {
             return err;
         };
         const base = StackWindow.init(self.stack.items.len, application.seeded) orelse unreachable;
-        const provenance_target: ?ApplicationFrameIndex = switch (application.provenance) {
-            .boundary => null,
-            .selected_target => |target| self.validateApplicationProvenanceTarget(target) orelse {
-                inherited.release(self.releases);
-                application.discard(self.releases, self.allocator);
-                return self.fail(.domain, "application provenance target is stale or foreign");
-            },
-        };
-        const select_initial = application.provenance != .boundary;
-        // An application that selects its quotation for a contract is found
-        // through that quotation's own code, so the quotation runs as written.
-        const flattened = if (select_initial) null else flatten.of(self, application.driver.site, application.quotation) catch {
+        const flattened = flatten.of(self, application.driver.site, application.quotation) catch {
             inherited.release(self.releases);
             application.discard(self.releases, self.allocator);
             return error.OutOfMemory;
@@ -3347,12 +3260,6 @@ pub const Fiber = struct {
             .isolated => self.floor.set(base.base(), null),
             .measured => |floor| self.floor.enter(floor, base.base()),
         }
-        if (select_initial) {
-            const target = provenance_target.?;
-            const frame = &self.frames.items[@backingInt(target)];
-            std.debug.assert(frame.* == .application);
-            frame.application.selection.selectBorrowed(application.quotation);
-        }
         // The combinator state that the frame holds keeps the quotation for
         // the whole invocation, so each application borrows it. A flattened
         // list is held by the evaluation that runs it, because the cache that
@@ -3368,8 +3275,7 @@ pub const Fiber = struct {
             .position = .{ .source = 0 },
             .site = application.driver.site,
             .activation = lent,
-            .application_tail = .some(provenance_target orelse application_index),
-            .application_selection = if (select_initial) .some(provenance_target.?) else .none,
+            .application_tail = .some(application_index),
         };
     }
     /// Opens a construction boundary for `@defm`. The name has already been
@@ -4944,7 +4850,6 @@ fn resumeFrames(self: *Fiber) MachineError!bool {
                         .quotation = application.quotation,
                         .driver = driver,
                         .seeded = application.seeded,
-                        .provenance = application.provenance,
                     }, application.launch, activation);
                     return true;
                 },
@@ -4970,7 +4875,6 @@ fn resumeFrames(self: *Fiber) MachineError!bool {
                         .mode = .{ .in_place = base },
                         .activation = activation,
                         .selection = application_selection,
-                        .provenance_nonce = continuation.provenance_nonce,
                     } });
                     application_selection = .{};
                     defer suspended.deinit(self.releases, self.allocator);

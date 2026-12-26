@@ -1056,7 +1056,7 @@ because the caller's executable may hold the last reference to the callee.
 Combinators mark their documented tail positions (SPEC, *Application contexts*)
 in the same machinery.
 
-The words that run a test quotation (`if`, `cond`, `while`, and `linrec`) share
+The words that run a test quotation (`if`, `cond`, and `while`) share
 one implementation of the test (`combinators.TestRun`). Each of them keeps the
 calling evaluation suspended beneath its application, even when that evaluation
 has no forms left (`machine.Fiber.beginKeepingCaller`). This has two effects.
