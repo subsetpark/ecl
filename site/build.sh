@@ -2,8 +2,8 @@
 # Build script for Cloudflare Pages.
 #
 # Cloudflare Pages settings:
-#   Build command:          bash site/build.sh
-#   Build output directory: site/site
+#   Build command:          bash build.sh
+#   Build output directory: site
 #   Environment variable:   SKIP_DEPENDENCY_INSTALL=1
 set -euo pipefail
 
@@ -27,8 +27,7 @@ curl -fsSL --retry 3 "https://github.com/neovim/neovim/releases/download/${NVIM_
   | tar -xz -C "$TOOLS"
 export PATH="$TOOLS/nvim-linux-x86_64/bin:$PATH"
 
-# 3. Render site/ -> site/site/
-cd site
+# 3. Render ./ -> site/
 "$BAG_BIN" index.janet
 test -f site/index.html
 grep -q 'class="Comment"' site/index.html
