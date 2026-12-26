@@ -1,7 +1,7 @@
 (import ./highlight :as hl)
 
 (bagatto/set-defaults! {:attrs bagatto/parse-mago})
-(bagatto/set-output-dir! "site")
+(bagatto/set-output-dir! "./site")
 
 (defn renderer
   [key path &opt i]
@@ -27,11 +27,11 @@
                  (make-path prefix slug)
                  title))
 
-(def data {:meta {:src "ecl.jdn"
+(def data {:meta {:src "./ecl.jdn"
                   :attrs bagatto/parse-jdn}
            :assets {:src (bagatto/slurp-* "./assets/*")}
-           :home {:src "content/home.md"}
-           :getting-started {:src "content/getting-started.md"}
+           :home {:src "./content/home.md"}
+           :getting-started {:src "./content/getting-started.md"}
            :docs {:src (bagatto/slurp-* "./docs/*")}})
 
 (def site {:index {:dest "index.html"
