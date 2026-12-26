@@ -1112,11 +1112,5 @@ test "frames: tail position reuses control" {
     try std.testing.expect(try maxFrames("((0 =) (1 - countdown) unless) `countdown def 20000 countdown") <= 2);
     const module = "(( n -- ) ((0 >) (1 - countdown) (pop) if) `countdown def) `m @defm ";
     try std.testing.expectEqual(try maxFrames(module ++ "20 m.countdown"), try maxFrames(module ++ "20000 m.countdown"));
-    // `linrec`'s pending applications are a count, and an iteration's
-    // finished continuations do not accumulate.
-    try std.testing.expectEqual(
-        try maxFrames("10000 (dup 0 =) () (1 -) (1 +) linrec"),
-        try maxFrames("20000 (dup 0 =) () (1 -) (1 +) linrec"),
-    );
     try std.testing.expect(try maxFrames("100000 () times") <= 2);
 }

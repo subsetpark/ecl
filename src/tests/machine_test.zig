@@ -376,6 +376,9 @@ test "errors: guard restoration preserves the enclosing application selection" {
             ,
             .column = 20,
         },
+        // `while` is a loop with its own application boundary, like `times`, so
+        // neither its test nor its body replaces the enclosing `fold`
+        // quotation as the contract failure location.
         .{
             .source_name = "guard-while.ecl",
             .source =
@@ -388,7 +391,7 @@ test "errors: guard restoration preserves the enclosing application selection" {
             \\`guardwhile @defm
             \\guardwhile.run
             ,
-            .column = 25,
+            .column = 2,
         },
     };
     for (cases) |case| {

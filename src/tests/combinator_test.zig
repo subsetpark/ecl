@@ -237,9 +237,8 @@ test "measured: above and below restore what the quotation consumed" {
         .{
             .name = "guards do not consume what a test admitted",
             .source = "5 ([(0 <) (pop 1) (pop 2)] cond) below 5 ((0 >) (1 -) while) below " ++
-                "1 2 3 ((dup 2 =) (pop 100) (1 -) (+) linrec) below " ++
                 "5 ([(0 <) (1) (2)] cond) below 5 ((0 <) (1 -) while) below 5 ([(0 <) (1) (2)] cond) above",
-            .expected = "5 2 5 0 1 2 3 102 5 2 5 2 5",
+            .expected = "5 2 5 0 5 2 5 2 5",
         },
         .{ .name = "a cleave inside a floor consumes what its quotations did", .source = "1 2 3 ([(+) (pop)] cleave) below 1 2 3 ([(pop) (7)] cleave) above", .expected = "1 2 3 5 1 2 7 3" },
         .{ .name = "a test that leaves nothing reads beneath", .source = "0 5 [(pop) (1) (2)] cond 0 5 (pop) (1 -) while", .expected = "0 5 2 0 5" },
@@ -264,7 +263,6 @@ test "measured: above and below restore what the quotation consumed" {
         .{ .name = "a cleave resumes after a suspended restore", .source = "70000 (1) times [(70000 (pop) times) (7)] cleave", .expected = "7" },
         .{ .name = "a cleave resumes after a suspended drop and push", .source = "70000 (1) times [(70000 (pop) times 8)] cleave", .expected = "8" },
         .{ .name = "a cleave's collect and drop are bounded work", .source = "20000 (1) times [(10000 (pop) times 7) ()] cleave 10001 pack dup len swap last", .expected = "10001 7" },
-        .{ .name = "linrec runs in constant space", .source = "100000 (dup 0 =) (pop) (1 -) () linrec 20000 (dup 0 =) (pop 0) (1 -) (1 +) linrec", .expected = "20000" },
     });
     try support.expectErrors(&.{
         .{ .name = "an isolated application beneath admits nothing", .source = "3 [1 2] ((+) each) below", .kind = "underflow", .word = "+" },
@@ -565,208 +563,10 @@ test "measured quotations keep their caller's right to define" {
     try support.expectStacks(&.{
         .{ .name = "cond test", .source = "[(1 `guard-effect set 0) () (guard-effect)] cond", .expected = "1" },
         .{ .name = "while condition", .source = "0 (1 `while-guard-effect set 0) () while while-guard-effect", .expected = "0 1" },
-        .{ .name = "linrec predicate", .source = "0 (7 `linrec-effect set 1) (pop linrec-effect) () () linrec", .expected = "7" },
         .{ .name = "above", .source = "((1) `measured-above def) above measured-above", .expected = "1" },
         .{ .name = "cleave", .source = "[((1) `measured-cleave def)] cleave measured-cleave", .expected = "1" },
         .{ .name = "bi binds one body to two names", .source = "(7) (`bi-left def) (`bi-right def) bi bi-left bi-right", .expected = "7 7" },
     });
-}
-
-test "linrec: terminal selection recursive descent and guard restoration are inline" {
-    try support.expectStacks(&.{
-        .{
-            .name = "terminal base skips recursive quotations",
-            .source = "7 (dup 7 =) (pop 99) (missing-pre) (missing-post) linrec",
-            .expected = "99",
-        },
-        .{
-            .name = "factorial has pre and post work",
-            .source = "5 (dup 0 =) (pop 1) (dup 1 -) (*) linrec",
-            .expected = "120",
-        },
-        .{
-            .name = "destructive predicate restores the complete checkpoint",
-            .source = "10 20 (pop 10 =) (30) (missing-pre) (missing-post) linrec",
-            .expected = "10 20 30",
-        },
-        .{
-            .name = "predicate values below the boolean are discarded",
-            .source = "8 (111 1) (1 +) (missing-pre) (missing-post) linrec",
-            .expected = "9",
-        },
-    });
-    try support.expectErrors(&.{
-        .{ .name = "predicate type", .source = "0 1 () () () linrec", .kind = "type", .word = "linrec" },
-        .{ .name = "base type", .source = "0 () 1 () () linrec", .kind = "type", .word = "linrec" },
-        .{ .name = "pre type", .source = "0 () () 1 () linrec", .kind = "type", .word = "linrec" },
-        .{ .name = "post type", .source = "0 () () () 1 linrec", .kind = "type", .word = "linrec" },
-        .{ .name = "missing parameter", .source = "() () () linrec", .kind = "underflow", .word = "linrec" },
-        .{ .name = "predicate leaves no boolean", .source = "0 (pop) () () () linrec", .kind = "underflow", .word = "linrec" },
-        .{ .name = "predicate non-boolean", .source = "0 (pop 2) () () () linrec", .kind = "type", .word = "linrec" },
-    });
-}
-
-test "linrec: predicate IO effects survive checkpoint restoration" {
-    var runtime_heap: test_heap.SessionHeap = .init;
-    defer test_heap.retire(&runtime_heap);
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var diagnostics = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer diagnostics.deinit();
-    var runtime_inputs = try runtime_fixture.Fixture.init();
-    defer runtime_inputs.deinit();
-    var runtime = try session.Session.init(runtime_heap.allocator(), &.{}, runtime_inputs.inputs(.{
-        .io = std.testing.io,
-        .output = &output.writer,
-        .diagnostics = &diagnostics.writer,
-    }), .default, .evaluate);
-    defer runtime.deinit();
-    try expectStack(
-        &runtime,
-        "0 (\"guard\" io.print 1) (pop 7) (missing-pre) (missing-post) linrec",
-        "7",
-    );
-    try std.testing.expectEqualStrings("guard\n", output.written());
-}
-
-test "linrec: quotations keep source scope module home and within authority" {
-    try support.expectStacks(&.{
-        .{
-            .name = "all four escaped quotations stay source sealed",
-            .source = "((dup 0 =) `terminal? defp (pop 10) `base-op defp " ++
-                "(dup 1 -) `pre-op defp (+) `post-op defp " ++
-                "((terminal?)) `predicate def ((base-op)) `base def " ++
-                "((pre-op)) `pre def ((post-op)) `post def) `linrec-quotes @defm " ++
-                "(pop 1) `terminal? def (pop 999) `base-op def " ++
-                "(pop 0) `pre-op def (pop pop 999) `post-op def " ++
-                "2 linrec-quotes.predicate linrec-quotes.base " ++
-                "linrec-quotes.pre linrec-quotes.post linrec",
-            .expected = "13",
-        },
-        .{
-            .name = "cross-module quotations remain inside one caller effect boundary",
-            .source = "(((dup 0 =)) `predicate def ((pop 10)) `base def " ++
-                "((dup 1 -)) `pre def ((+)) `post def) `linrec-source @defm " ++
-                "((n -- result) (linrec-source.predicate linrec-source.base " ++
-                "linrec-source.pre linrec-source.post linrec) `run def) " ++
-                "`linrec-runner @defm 2 linrec-runner.run",
-            .expected = "13",
-        },
-    });
-}
-
-test "linrec: cross-module descent preserves the enclosing effect boundary and trace" {
-    var runtime_heap: test_heap.SessionHeap = .init;
-    defer test_heap.retire(&runtime_heap);
-    var runtime_inputs = try runtime_fixture.Fixture.init();
-    defer runtime_inputs.deinit();
-    var runtime = try session.Session.init(runtime_heap.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
-    defer runtime.deinit();
-    switch (try runtime.runUnit(
-        "linrec-source.ecl",
-        "(((dup 0 =)) `predicate def (()) `base def ((1 -)) `pre def " ++
-            "((dup)) `post def) `linrec-source @defm",
-    )) {
-        .ok => {},
-        .err => |failure| {
-            runtime.release(failure);
-            return error.TestUnexpectedResult;
-        },
-        .incomplete => return error.TestUnexpectedResult,
-    }
-    switch (try runtime.runUnit(
-        "linrec-runner.ecl",
-        "((n -- result) (linrec-source.predicate linrec-source.base " ++
-            "linrec-source.pre linrec-source.post linrec) `run def) " ++
-            "`linrec-runner @defm",
-    )) {
-        .ok => {},
-        .err => |failure| {
-            runtime.release(failure);
-            return error.TestUnexpectedResult;
-        },
-        .incomplete => return error.TestUnexpectedResult,
-    }
-    const failure = switch (try runtime.runUnit("linrec-call.ecl", "1 linrec-runner.run")) {
-        .err => |item| item,
-        .ok, .incomplete => return error.TestUnexpectedResult,
-    };
-    defer runtime.release(failure);
-    try support.expectLanguageError(failure, .{
-        .name = "cross-module post effect",
-        .source = "1 linrec-runner.run",
-        .kind = "contract",
-        .word = "linrec-runner.run",
-        .data = &.{
-            .{ .name = "seeded", .expected = .{ .int = 1 } },
-            .{ .name = "observed", .expected = .{ .int = 2 } },
-        },
-    });
-    var rendered = try runtime.renderValue(failure);
-    defer rendered.deinit();
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        rendered.bytes(),
-        "trace (`linrec-runner.run)",
-    ) != null);
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        rendered.bytes(),
-        "source \"linrec-runner.ecl\"",
-    ) != null);
-}
-
-test "linrec: failures in every quotation roll back the enclosing unit" {
-    var runtime_heap: test_heap.SessionHeap = .init;
-    defer test_heap.retire(&runtime_heap);
-    var runtime_inputs = try runtime_fixture.Fixture.init();
-    defer runtime_inputs.deinit();
-    var runtime = try session.Session.init(runtime_heap.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
-    defer runtime.deinit();
-    try expectStack(&runtime, "77", "77");
-
-    const cases = [_]support.ErrorCase{
-        .{ .name = "predicate", .source = "1 (missing-predicate) () () () linrec", .kind = "undefined-word", .word = "missing-predicate" },
-        .{ .name = "base", .source = "0 (dup 0 =) (missing-base) () () linrec", .kind = "undefined-word", .word = "missing-base" },
-        .{ .name = "pre", .source = "1 (dup 0 =) () (missing-pre) () linrec", .kind = "undefined-word", .word = "missing-pre" },
-        .{ .name = "post", .source = "1 (dup 0 =) () (1 -) (missing-post) linrec", .kind = "undefined-word", .word = "missing-post" },
-    };
-    for (cases) |case| {
-        const failure = switch (try runtime.runUnit(case.name, case.source)) {
-            .err => |item| item,
-            .ok, .incomplete => return error.TestUnexpectedResult,
-        };
-        defer runtime.release(failure);
-        try support.expectLanguageError(failure, case);
-        var display = try runtime.stackDisplay();
-        defer display.deinit();
-        try std.testing.expectEqualStrings("77", display.bytes());
-    }
-}
-
-test "linrec: depth is a count under one frame and cancellation reaches guard restore" {
-    // Every level applies the same quotations: the pending `post`
-    // applications are a count, so depth costs no frames.
-    for ([_][]const u8{ "10000", "20000" }) |depth| {
-        var depth_heap: test_heap.SessionHeap = .init;
-        defer test_heap.retire(&depth_heap);
-        var runtime_inputs = try runtime_fixture.Fixture.init();
-        defer runtime_inputs.deinit();
-        var depth_runtime = try session.Session.init(depth_heap.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
-        defer depth_runtime.deinit();
-        var source: [64]u8 = undefined;
-        try expectStack(
-            &depth_runtime,
-            try std.fmt.bufPrint(&source, "{s} (dup 0 =) () (1 -) (1 +) linrec", .{depth}),
-            depth,
-        );
-    }
-
-    try support.expectStack(
-        "(200 ((100 =) (task.cancel-self) () if dup 0 =) " ++
-            "(pop) (1 -) () linrec) @spawn task.await `err at `kind at",
-        "cancelled",
-    );
 }
 
 test "nested in-place applications finish in one unwind" {
@@ -1403,7 +1203,7 @@ test "if: a test reads the stack and the chosen branch runs on it unchanged" {
     });
 }
 
-test "tests: if, cond, while and linrec report a failing test in the same way" {
+test "tests: if, cond, and while report a failing test in the same way" {
     // Each word calls the same test at the same column, so the reports differ
     // only in the word.
     const Case = struct { @"test": []const u8, kind: []const u8 };
@@ -1411,7 +1211,6 @@ test "tests: if, cond, while and linrec report a failing test in the same way" {
         .{ .word = "if", .before = "(", .after = ") (1) (2)     " },
         .{ .word = "cond", .before = "[(", .after = ") (1) (2)]   " },
         .{ .word = "while", .before = "(", .after = ") (1)         " },
-        .{ .word = "linrec", .before = "(", .after = ") (1) (2) () " },
     };
     const cases = [_]Case{
         .{ .@"test" = "dup", .kind = "type" },

@@ -952,7 +952,7 @@ Three quotation-application behaviors exist:
 - **Inline**: the quotation runs on the current stack. The inline words
   are `apply`, `dip`, `dip2`, `dip-n`, `both`, `branch`, `case`, `times`,
   and `for`, and the action quotations of `if`, `when`, `unless`, `cond`,
-  `while`, and `linrec`. `for` pushes each element before it runs its quotation, so
+  and `while`. `for` pushes each element before it runs its quotation, so
   the values beneath the collection can hold running state:
   `0 0 [3 5 7] (|sum count x| sum x + count 1 +) for` leaves `15 3`. `for`
   places no contract on its quotation, and whatever each run consumes or
@@ -967,8 +967,8 @@ Three quotation-application behaviors exist:
   quotations run last to first, each consuming from the top of what the ones
   after it left, and their results replace everything consumed, in the order
   of the quotations; `bracket` is the spread of two quotations taken from
-  the stack. The test quotations of `if`, `when`, `unless`, `cond`, `while`,
-  and `linrec` run this way too: a test may consume, rearrange, or add values; its top value must
+  the stack. The test quotations of `if`, `when`, `unless`, `cond`, and
+  `while` run this way too: a test may consume, rearrange, or add values; its top value must
   be a 0/1 boolean, and its complete result is discarded and the previous stack
   state is restored before control continues. That restore, like a cleave's
   return to the same inputs, is the combinator not consuming: what the
@@ -989,34 +989,13 @@ stay on the stack, such as a stored boolean or a comparison of locals:
 `(|n limit| n limit > ("over") ("under") branch)`. A test quotation could not
 refer to `n` or `limit`, because a local is not visible in a nested quotation.
 
-`if`, `cond`, `while`, and `linrec` report a bad test result in the same way, at
+`if`, `cond`, and `while` report a bad test result in the same way, at
 the form that called the word. They raise `` `type `` when the top value is not a
 0/1 boolean, and `` `underflow `` when the stack holds no value to read.
 
 Tail calls are guaranteed: through word calls, `if`, `cond`, `branch`, and every combinator's
 documented tail position, iteration and tail recursion run in constant space
 and never exhaust a host call stack.
-
-### Explicit linear recursion
-
-`linrec` has the ambient-row effect `( predicate base pre post -- ... )`; all
-four parameters must be quotations. It applies them inline on the current
-operand stack, using this recursion scheme:
-
-```text
-predicate true  -> base
-predicate false -> pre; linrec; post
-```
-
-At every descent, `predicate` runs measured, as the application
-contexts above describe. Its top result must be 0 or 1. On 1, `base` runs from
-the restored state. On 0, `pre` runs from the restored state, the recursive
-descent begins from `pre`'s resulting stack, and `post` runs after that descent
-returns. Consequently the four applications share ambient stack state
-intentionally; none has an isolated quotation contract. Fewer than four
-operands raise `` `underflow ``, a parameter that is not a quotation raises
-`` `type ``, and a missing or non-boolean predicate result follows the
-ordinary guard behavior, raising `` `underflow `` or `` `type ``.
 
 #### The `@` spelling convention
 

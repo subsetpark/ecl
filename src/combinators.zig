@@ -76,7 +76,6 @@ pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
         .{ .name = "if", .primitive = ifWord, .effect = "... test then else -- ...", .doc = "Evaluate `test` and then restore any consumed elements. If `test` pushes 1, evaluate `then`. If `test` pushes 0, evaluate `else`. The chosen quotation runs on the stack as it was before `test`, without the boolean. To choose by a boolean that is already on the stack, use `branch`." },
         .{ .name = "branch", .primitive = branchWord, .effect = "bool then else -- ...", .doc = "Consume `bool`. Evaluate `then` when it is 1, and `else` when it is 0." },
         .{ .name = "while", .primitive = whileWord, .effect = "cond body -- ...", .doc = "Evaluate `cond` and then restore any consumed elements. If `cond` pushes 1, consume the boolean, evaluate `body` in place and loop. If `cond` pushes 0, consume the boolean and exit." },
-        .{ .name = "linrec", .primitive = linrec, .effect = "predicate base pre post -- ...", .doc = "Linear recursion. Evaluate `predicate` and then restore any consumed elements. If `predicate` pushes 1, consume the boolean and evaluate `base`. If `predicate` pushes 0, consume the boolean, evaluate `pre`, recurse from `pre`'s resulting stack, then evaluate `post`." },
         .{ .name = "dip", .primitive = dip, .effect = "x (q: ... -- ...) -- ... x", .doc = "Run a quotation beneath a protected top stack value: evaluate `q` with `x` removed, then push `x` on top of its results." },
         .{ .name = "dip-n", .primitive = dipN, .effect = "... (q: ... -- ...) n -- ...", .doc = "Run a quotation beneath the top `n` stack values: evaluate `q` with them removed, then push them back in their original order after its results." },
         .{ .name = "above", .primitive = above, .effect = "... (q: ... -- ...) -- ...", .doc = "Evaluate `q`, then restore the values it consumed above its results, in their original order." },
@@ -169,13 +168,11 @@ const IfState = struct {
 };
 
 fn whileWord(fiber: *Fiber) MachineError!void {
-    const provenance_target = try fiber.applicationProvenanceTarget();
     const quotations = try takeQuotations(fiber, 2, "two quotations");
     return beginTest(fiber, WhileState{
         .condition = .init(quotations[0]),
         .body = .init(quotations[1]),
         .test_run = .of(fiber),
-        .provenance_target = provenance_target,
     }, quotations[0]);
 }
 
@@ -195,8 +192,8 @@ fn takeQuotations(fiber: *Fiber, comptime count: usize, comptime expected: []con
     return quotations;
 }
 
-/// What `if`, `cond`, `while`, and `linrec` each keep about their tests. All
-/// four run a test in the same way:
+/// What `if`, `cond`, and `while` each keep about their tests. All three run a
+/// test in the same way:
 ///
 /// 1. The calling evaluation stays suspended beneath the application, even
 ///    when it has no forms left (`beginTest`).
@@ -321,10 +318,6 @@ fn finishTest(comptime State: type, state: *State, fiber: *Fiber, window: StackW
     return finishWork(State, state, fiber, .restored);
 }
 
-fn selectedProvenance(target: ?*const machine.ApplicationProvenanceTarget) machine.ApplicationProvenance {
-    return if (target) |selected| .{ .selected_target = selected } else .boundary;
-}
-
 /// Runs the pending work of a guard's frame. When the work does not finish
 /// within the turn, this function suspends the frame under a work driver that
 /// finishes the work and then resumes the frame at `pending`.
@@ -367,7 +360,6 @@ const WhileState = struct {
     body: heap.Owned(*Header),
     measured: heap.Owned(TestRegion) = .init(.{}),
     test_run: TestRun,
-    provenance_target: ?*const machine.ApplicationProvenanceTarget,
     phase: enum { predicate, body, restored } = .predicate,
 
     fn work(self: *WhileState, fiber: *Fiber) MachineError!bool {
@@ -379,7 +371,6 @@ const WhileState = struct {
         return .{ .apply = .{
             .quotation = self.body.borrow(),
             .seeded = 0,
-            .provenance = selectedProvenance(self.provenance_target),
             .launch = .in_place,
         } };
     }
@@ -1319,84 +1310,6 @@ const CondDriver = struct {
 
     pub const ownership: heap.DriverOwnership = .fields;
 };
-
-/// One `linrec`'s application state, which lives for the whole recursion
-/// under one frame. Every level applies the same four quotations, so the
-/// recursion is the sequence `pre … pre base post … post`, and the levels
-/// that still need `post` can be stored as a count. The branches run in
-/// place.
-const LinrecState = struct {
-    predicate: heap.Owned(*Header),
-    base: heap.Owned(*Header),
-    pre: heap.Owned(*Header),
-    post: heap.Owned(*Header),
-    measured: heap.Owned(TestRegion) = .init(.{}),
-    test_run: TestRun,
-    provenance_target: ?*const machine.ApplicationProvenanceTarget,
-    /// The number of descents whose `post` has yet to run.
-    depth: usize = 0,
-    phase: enum { predicate, base, pre, post, restored } = .predicate,
-
-    fn work(self: *LinrecState, fiber: *Fiber) MachineError!bool {
-        return self.measured.borrowMut().region.?.advance(fiber);
-    }
-    fn resumeAfter(self: *LinrecState, _: *Fiber, _: @FieldType(LinrecState, "phase")) ?ApplicationStep {
-        return self.branchStep(if (self.test_run.selected) .base else .pre);
-    }
-    fn branchStep(self: *LinrecState, branch: @FieldType(LinrecState, "phase")) ApplicationStep {
-        self.phase = branch;
-        return .{ .apply = .{
-            .quotation = switch (branch) {
-                .base => self.base.borrow(),
-                .pre => self.pre.borrow(),
-                .post => self.post.borrow(),
-                .predicate, .restored => unreachable,
-            },
-            .seeded = 0,
-            .provenance = selectedProvenance(self.provenance_target),
-            .launch = .in_place,
-        } };
-    }
-
-    pub fn resumeApplication(
-        fiber: *Fiber,
-        self: *LinrecState,
-        window: StackWindow,
-        _: *machine.ApplicationContractSite,
-    ) MachineError!?ApplicationStep {
-        self.test_run.enter(fiber);
-        errdefer self.test_run.fail(fiber);
-        switch (self.phase) {
-            .predicate => return finishTest(LinrecState, self, fiber, window),
-            .restored => return self.resumeAfter(fiber, .restored),
-            .pre => {
-                self.depth += 1;
-                return try testStep(fiber, self, self.predicate.borrow());
-            },
-            .base, .post => {
-                if (self.depth == 0) return null;
-                self.depth -= 1;
-                return self.branchStep(.post);
-            },
-        }
-    }
-
-    pub const ownership: heap.DriverOwnership = .fields;
-    pub const housed_application = true;
-};
-
-fn linrec(fiber: *Fiber) MachineError!void {
-    const provenance_target = try fiber.applicationProvenanceTarget();
-    const quotations = try takeQuotations(fiber, 4, "four quotations");
-    return beginTest(fiber, LinrecState{
-        .predicate = .init(quotations[0]),
-        .base = .init(quotations[1]),
-        .pre = .init(quotations[2]),
-        .post = .init(quotations[3]),
-        .test_run = .of(fiber),
-        .provenance_target = provenance_target,
-    }, quotations[0]);
-}
 
 const IterationKind = enum { each, zip_with, for_word, fold, scan, lex_cmp, infra };
 const IterationState = struct {

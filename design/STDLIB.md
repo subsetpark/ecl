@@ -1174,16 +1174,6 @@ they keep the order of their first occurrence:
 # => -1
 ```
 
-### linrec
-`( predicate base pre post -- ... )` — Linear recursion. Evaluate `predicate` and then restore any consumed elements. If `predicate` pushes 1, consume the boolean and evaluate `base`. If `predicate` pushes 0, consume the boolean, evaluate `pre`, recurse from `pre`'s resulting stack, then evaluate `post`.
-
-#### Examples
-
-```ecl
-5 (0 =) (pop 1) (dup 1 -) (*) linrec
-# => 120
-```
-
 ### log
 `( x -- y )` — Evaluate the natural logarithm of `x`.
 
