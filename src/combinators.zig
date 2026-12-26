@@ -1115,7 +1115,6 @@ const CleaveState = struct {
     /// The index of the quotation that is running or that runs next.
     next: usize = 0,
     index: usize = 0,
-    pushed: usize = 0,
     /// Whether a quotation was launched and has not yet returned. A resume
     /// while no quotation is running means that a suspended restore, drop, or
     /// push has finished.
@@ -1175,18 +1174,11 @@ const CleaveState = struct {
                 self.phase = .push;
             },
             .push => {
-                // A spread gathered each region from its top down, with the
-                // last quotation first, so its results are read back to front.
-                const results = self.measured.borrowMut().results.items();
-                const end = self.pushed + work_budget.take(results.len - self.pushed);
-                while (self.pushed != end) : (self.pushed += 1) try fiber.pushOwned(results[
-                    switch (self.sharing) {
-                        .cleave => self.pushed,
-                        .spread => results.len - 1 - self.pushed,
-                    }
-                ]);
-                if (self.pushed != results.len) return false;
-                self.measured.borrowMut().results.clearRetainingCapacity();
+                const order: floor_api.Region.ResultOrder = switch (self.sharing) {
+                    .cleave => .forward,
+                    .spread => .reverse,
+                };
+                if (!try self.measured.borrowMut().pushResults(fiber, order)) return false;
                 self.phase = .done;
                 return true;
             },
