@@ -262,6 +262,7 @@ test "measured: above and below restore what the quotation consumed" {
         .{ .name = "a guard's restore is bounded work", .source = "20000 (1) times (10000 (pop) times 0) (pop) while 20000 pack len 20000 (1) times [(10000 (pop) times 0) (pop) (pop)] cond 19999 pack len", .expected = "20000 19999" },
         .{ .name = "originals and results outgrow their inline positions", .source = "1 2 3 4 5 6 [(+ + + + +) (1 2 3 4 5 6)] cleave 1 2 3 4 5 6 (+ + + + +) above 1 2 3 4 5 6 (+ + + + + \"a\" \"b\" \"c\" \"d\" \"e\") below", .expected = "21 1 2 3 4 5 6 21 1 2 3 4 5 6 1 2 3 4 5 6 21 \"a\" \"b\" \"c\" \"d\" \"e\"" },
         .{ .name = "below suspends across turns while gathering and pushing results", .source = "[1] (pop [2] 69999 (dup) times) below 70000 (pop) times", .expected = "[1]" },
+        .{ .name = "below cancels cleanly mid-gather with retained heap values", .source = "([1] (pop [2] 69999 (dup) times task.cancel-self) below) @spawn task.await `err at `kind at", .expected = "cancelled" },
         .{ .name = "a cleave resumes after a suspended restore", .source = "70000 (1) times [(70000 (pop) times) (7)] cleave", .expected = "7" },
         .{ .name = "a cleave resumes after a suspended drop and push", .source = "70000 (1) times [(70000 (pop) times 8)] cleave", .expected = "8" },
         .{ .name = "a cleave cancels cleanly mid-push with retained heap values", .source = "([1] [(70000 (dup) times pop) (task.cancel-self)] cleave) @spawn task.await `err at `kind at", .expected = "cancelled" },
