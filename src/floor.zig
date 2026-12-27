@@ -334,8 +334,7 @@ pub fn dropBeneath(fiber: *Fiber, count: usize, kept: usize) void {
 /// One in-place reversal of the stack span `[lo, hi)`, advanced under a
 /// work budget. The reversal swaps values inward from both ends, which keeps
 /// every stack position live between steps. Therefore a fiber that is torn
-/// down during a reversal releases each value exactly once. A rotation of a
-/// block of the stack is done as three reversals.
+/// down during a reversal releases each value exactly once.
 const StackReversal = struct {
     lo: usize,
     hi: usize,
@@ -430,8 +429,13 @@ pub const Placement = enum {
 ///
 /// 1. Originals that an inner implicit restore returned are moved to the top
 ///    of the region and dropped.
-/// 2. The region is placed according to `placement`.
-/// 3. The admitted originals are put back in their original order.
+/// 2. The region is placed according to `placement`: `above` leaves it in
+///    place, `discarded` drops it, and `below`, `collected`, and `taken`
+///    gather it into `results`.
+/// 3. The admitted originals are put back in their original order (or
+///    released for `taken`).
+/// 4. For `below`, the gathered results are pushed back above the restored
+///    originals.
 ///
 /// Each phase does user-sized work, and it advances only as far as the
 /// turn's work budget allows. No phase takes a live value off the stack
@@ -442,25 +446,145 @@ pub const Placement = enum {
 /// test or a cleave quotation that only read a value beneath the floor did
 /// not produce it. `above` and `below` produce the values that they
 /// restore.
+/// Storage for values gathered from a measured region. Up to four values stay
+/// inline, so the common case allocates nothing. A region that outgrows four
+/// values moves once into a heap-allocated `Spill` that carries its own
+/// retirement node, so abandoning a large region hands retirement to the
+/// release domain in O(1) without allocating during teardown.
+const ResultBuffer = struct {
+    const inline_capacity = 4;
+
+    const Spill = struct {
+        retirement: heap.ReleaseDomain.Retirement = .{},
+        list: std.ArrayList(Value) = .empty,
+        pushed: usize = 0,
+
+        pub fn advanceRetirement(
+            releases: *heap.ReleaseDomain,
+            allocator: std.mem.Allocator,
+            self: *Spill,
+        ) bool {
+            if (self.pushed < self.list.items.len) {
+                releases.releaseValue(self.list.items[self.pushed]);
+                self.pushed += 1;
+                if (self.pushed < self.list.items.len) return false;
+            }
+            self.list.deinit(allocator);
+            allocator.destroy(self);
+            return true;
+        }
+    };
+
+    near: [inline_capacity]Value = @splat(.{ .int = 0 }),
+    near_len: usize = 0,
+    near_pushed: usize = 0,
+    far: ?*Spill = null,
+
+    const empty: ResultBuffer = .{};
+
+    fn isReset(self: *const ResultBuffer) bool {
+        return if (self.far) |spill| spill.pushed == 0 else self.near_pushed == 0;
+    }
+
+    fn ensureUnusedCapacity(self: *ResultBuffer, allocator: std.mem.Allocator, extra: usize) error{OutOfMemory}!void {
+        if (self.far) |spill| return spill.list.ensureUnusedCapacity(allocator, extra);
+        if (self.near_len + extra <= inline_capacity) return;
+        const spill = try allocator.create(Spill);
+        errdefer allocator.destroy(spill);
+        spill.* = .{ .pushed = self.near_pushed };
+        try spill.list.ensureTotalCapacity(allocator, self.near_len + extra);
+        spill.list.appendSliceAssumeCapacity(self.near[0..self.near_len]);
+        self.near_len = 0;
+        self.near_pushed = 0;
+        self.far = spill;
+    }
+
+    fn appendAssumeCapacity(self: *ResultBuffer, item: Value) void {
+        if (self.far) |spill| return spill.list.appendAssumeCapacity(item);
+        std.debug.assert(self.near_len < inline_capacity);
+        self.near[self.near_len] = item;
+        self.near_len += 1;
+    }
+
+    fn pushReverse(self: *ResultBuffer, fiber: *Fiber, work: *poll_api.WorkBudget) error{OutOfMemory}!bool {
+        if (self.far) |spill| {
+            const granted = work.take(spill.list.items.len - spill.pushed);
+            for (0..granted) |_| try fiber.pushOwned(spill.list.pop().?);
+            return spill.list.items.len == spill.pushed;
+        }
+        const granted = work.take(self.near_len - self.near_pushed);
+        for (0..granted) |_| {
+            self.near_len -= 1;
+            try fiber.pushOwned(self.near[self.near_len]);
+        }
+        return self.near_len == self.near_pushed;
+    }
+
+    fn pushForward(self: *ResultBuffer, fiber: *Fiber, work: *poll_api.WorkBudget) error{OutOfMemory}!bool {
+        if (self.far) |spill| {
+            const items = spill.list.items;
+            const end = spill.pushed + work.take(items.len - spill.pushed);
+            while (spill.pushed != end) {
+                const item = items[spill.pushed];
+                spill.pushed += 1;
+                try fiber.pushOwned(item);
+            }
+            if (spill.pushed != items.len) return false;
+            spill.list.clearRetainingCapacity();
+            spill.pushed = 0;
+            return true;
+        }
+        const end = self.near_pushed + work.take(self.near_len - self.near_pushed);
+        while (self.near_pushed != end) {
+            const item = self.near[self.near_pushed];
+            self.near_pushed += 1;
+            try fiber.pushOwned(item);
+        }
+        if (self.near_pushed != self.near_len) return false;
+        self.near_len = 0;
+        self.near_pushed = 0;
+        return true;
+    }
+
+    fn retire(self: *ResultBuffer, releases: *heap.ReleaseDomain, allocator: std.mem.Allocator) void {
+        if (self.far) |spill| {
+            self.far = null;
+            if (spill.pushed == spill.list.items.len) {
+                spill.list.deinit(allocator);
+                allocator.destroy(spill);
+                return;
+            }
+            releases.retire(spill, &spill.retirement);
+            return;
+        }
+        for (self.near[self.near_pushed..self.near_len]) |item| releases.releaseValue(item);
+        self.* = .empty;
+    }
+};
+
 pub const Region = struct {
     placement: Placement,
     /// The soft floor that `Fiber.beginApplication` runs the quotation over.
     floor: SoftFloor = .{},
-    /// The values that a collected region held, in stack order.
-    results: heap.InlineList(Value, 4, .{ .int = 0 }) = .empty,
+    /// The values that a gathered region held, in stack order for `collected`
+    /// and top-down for `below` and `taken`.
+    results: ResultBuffer = .empty,
     /// The region's base, which is the floor as the quotation left it.
     base: usize = 0,
     /// The number of originals that are put back, which is the floor's count of
     /// originals before the restore starts.
     restored: usize = 0,
     sweep: StackSweep = .from(0),
-    /// The reversal that orders a collected region, or the three reversals that
-    /// rotate the restored originals beneath the region.
-    spans: [3]StackReversal = @splat(.none),
-    reversed: usize = 0,
+    /// The reversal that orders a `collected` region before it is gathered.
+    reversal: StackReversal = .none,
     phase: Phase = .begin,
 
-    const Phase = enum { begin, sweep, drop, clear, reverse, gather, surface, rotate, finished };
+    const Phase = enum { begin, sweep, drop, clear, reverse, gather, surface, push, finished };
+
+    /// The order in which `pushResults` pushes gathered values back onto the
+    /// stack: `forward` pushes in gathered order (for `cleave`), and `reverse`
+    /// pops them back to front (for `below` and `spread`).
+    pub const ResultOrder = enum { forward, reverse };
 
     pub fn init(placement: Placement) Region {
         return .{ .placement = placement };
@@ -468,9 +592,20 @@ pub const Region = struct {
 
     /// Prepares the floor for another quotation after a restore has finished.
     pub fn reset(self: *Region) void {
-        std.debug.assert(self.floor.originals.len() == 0 and self.floor.returned.items.len == 0);
+        std.debug.assert(self.floor.originals.len() == 0 and self.floor.returned.items.len == 0 and self.results.isReset());
         self.phase = .begin;
-        self.reversed = 0;
+    }
+
+    /// Pushes the gathered results back onto the stack as far as the turn's
+    /// work budget allows, transferring ownership of each value before pushing
+    /// it so that failure or cancellation retires every value exactly once.
+    /// Returns true once every result has been pushed.
+    pub fn pushResults(self: *Region, fiber: *Fiber, order: ResultOrder) error{OutOfMemory}!bool {
+        const work = fiber.workBudget();
+        return switch (order) {
+            .reverse => self.results.pushReverse(fiber, work),
+            .forward => self.results.pushForward(fiber, work),
+        };
     }
 
     /// Returns the value that a test left on top of its region. A test that
@@ -498,7 +633,7 @@ pub const Region = struct {
                 if (self.placement == .discarded) {
                     self.phase = .clear;
                 } else if (returned.len == 0) {
-                    self.placeRegion(fiber);
+                    try self.placeRegion(fiber);
                 } else {
                     // The region lies above the floor beneath, and that floor's
                     // returned originals all lie below the region. Therefore only
@@ -517,7 +652,7 @@ pub const Region = struct {
                 fiber.discard(granted);
                 returned.shrinkRetainingCapacity(returned.items.len - granted);
                 if (returned.items.len != 0) return false;
-                self.placeRegion(fiber);
+                try self.placeRegion(fiber);
             },
             .clear => {
                 const granted = work.take(fiber.stack.items.len - self.base);
@@ -527,7 +662,7 @@ pub const Region = struct {
                 self.phase = .surface;
             },
             .reverse => {
-                if (!self.spans[0].advance(fiber.stack.items, work)) return false;
+                if (!self.reversal.advance(fiber.stack.items, work)) return false;
                 try self.results.ensureUnusedCapacity(fiber.allocator, fiber.stack.items.len - self.base);
                 self.phase = .gather;
             },
@@ -550,28 +685,16 @@ pub const Region = struct {
                     continue;
                 }
                 for (0..granted) |_| {
-                    const index = self.restored - originals.len();
                     const original = originals.pop().?;
                     try fiber.pushOwned(original.value);
-                    // With `below`, the originals end up at the base after the
-                    // rotation, so the records refer to those positions now.
-                    const position = if (self.placement == .below) self.base + index else fiber.stack.items.len - 1;
-                    if (original.shared and self.placement.implicit()) try noteReturned(fiber, position);
+                    if (original.shared and self.placement.implicit())
+                        try noteReturned(fiber, fiber.stack.items.len - 1);
                 }
                 if (originals.len() != 0) return false;
-                if (self.placement != .below) {
-                    self.phase = .finished;
-                    continue;
-                }
-                const top = fiber.stack.items.len;
-                const split = top - self.restored;
-                self.spans = .{ .of(self.base, split), .of(split, top), .of(self.base, top) };
-                self.phase = .rotate;
+                self.phase = if (self.placement == .below) .push else .finished;
             },
-            .rotate => {
-                while (self.reversed != self.spans.len) : (self.reversed += 1) {
-                    if (!self.spans[self.reversed].advance(fiber.stack.items, work)) return false;
-                }
+            .push => {
+                if (!try self.pushResults(fiber, .reverse)) return false;
                 self.phase = .finished;
             },
             .finished => return true,
@@ -580,26 +703,25 @@ pub const Region = struct {
 
     /// Chooses the next phase from the placement. When this is called, the
     /// region holds only results.
-    fn placeRegion(self: *Region, fiber: *const Fiber) void {
+    fn placeRegion(self: *Region, fiber: *const Fiber) error{OutOfMemory}!void {
         switch (self.placement) {
-            .above, .below => self.phase = .surface,
+            .above => self.phase = .surface,
             .collected => {
-                self.spans[0] = .of(self.base, fiber.stack.items.len);
+                self.reversal = .of(self.base, fiber.stack.items.len);
                 self.phase = .reverse;
             },
-            // The values are gathered from the top down, so nothing is reversed
-            // first.
-            .taken => {
-                self.spans[0] = .of(fiber.stack.items.len, fiber.stack.items.len);
-                self.phase = .reverse;
+            // `below` pops `results` back onto the stack and `spread` reads
+            // them back to front, so neither reverses the region first.
+            .below, .taken => {
+                try self.results.ensureUnusedCapacity(fiber.allocator, fiber.stack.items.len - self.base);
+                self.phase = .gather;
             },
             .discarded => unreachable,
         }
     }
 
     pub fn retire(self: *Region, releases: *heap.ReleaseDomain, allocator: std.mem.Allocator) void {
-        for (self.results.items()) |item| releases.releaseValue(item);
-        self.results.deinit(allocator);
+        self.results.retire(releases, allocator);
         self.floor.retire(releases, allocator);
     }
 };

@@ -258,12 +258,6 @@ pub const EclErr = struct {
     message_len: usize = 0,
     word: ?intern.TraceWord = null,
     trace_parent: ?intern.TraceWord = null,
-    /// Whether a failure in `word` is reported at its caller. The call site
-    /// itself is not kept, because the activation that held it may be
-    /// released first.
-    word_attribution: env.Attribution = .own,
-    /// Whether a failure in `trace_parent` is reported at its caller.
-    trace_parent_attribution: env.Attribution = .own,
     site: ?FailureSite = null,
     data: [6]ErrorData = @splat(empty_error_data),
     data_len: usize = 0,
@@ -387,18 +381,12 @@ const CallerCode = struct {
         self.program.release(releases, self.code);
     }
 };
-/// A word that is about to run, and where its failures are reported.
-const EnteredWord = struct {
-    word: intern.TraceWord,
-    attribution: env.Attribution,
-};
-/// The named word that an evaluation is traced under, the place where that
-/// word was called from, and whether a failure inside it is reported at that
-/// call site. Every Eval and application frame stores one, and every call
-/// writes one, so the struct is packed into three machine words. The address
-/// of the code that holds the call is stored beside its `hold` tag. Only
-/// `entered` and `borrowed` set those two fields, and the accessors below
-/// read them.
+/// The named word that an evaluation is traced under and the place where that
+/// word was called from. Every Eval and application frame stores one, and
+/// every call writes one, so the struct is packed into three machine words.
+/// The address of the code that holds the call is stored beside its `hold`
+/// tag. Only `entered` and `borrowed` set those two fields, and the accessors
+/// below read them.
 const Activation = struct {
     word: intern.TraceWord,
     /// The address that `hold` refers to: a `*Header` for `borrowed` and
@@ -408,7 +396,6 @@ const Activation = struct {
     /// The index of the calling form in that code.
     index: u32 = 0,
     hold: Hold = .none,
-    attribution: env.Attribution = .own,
     /// Whether the evaluation that stores this activation is `word`'s own
     /// body, entered by dispatch. A locals binder at the start of that body
     /// is the word's arity check, so its failure is the word's failure. An
@@ -436,7 +423,7 @@ const Activation = struct {
 
     /// Returns the activation for `word`'s body entered from `caller` at
     /// `index`. The activation takes over the caller's hold on its code.
-    inline fn entered(word: intern.TraceWord, attribution: env.Attribution, caller: CallerCode, index: u32) Activation {
+    inline fn entered(word: intern.TraceWord, caller: CallerCode, index: u32) Activation {
         return .{
             .word = word,
             .origin = switch (caller.program) {
@@ -445,7 +432,6 @@ const Activation = struct {
             },
             .index = index,
             .hold = @fromBackingInt(@intCast(@backingInt(caller.program))),
-            .attribution = attribution,
             .body = true,
         };
     }
@@ -2596,15 +2582,9 @@ pub const Fiber = struct {
         const owner = current.activation.bodyOwner();
         self.active_word = owner;
         if (owner == no_word) return self.failUnderflowOf("local binding", count);
-        const attribution = current.activation.attribution;
         current.activation.release(self.releases);
         current.activation = .none;
-        const failure = self.failUnderflowOf(self.activeWordName(), count);
-        // A helper's arity check fails at its caller. The call site was
-        // released together with the activation, so the report omits a
-        // position instead.
-        self.pendingFailure().word_attribution = attribution;
-        return failure;
+        return self.failUnderflowOf(self.activeWordName(), count);
     }
     fn failUnderflowOf(self: *Fiber, subject: []const u8, count: usize) MachineError {
         const failure = self.failFmt(
@@ -2836,10 +2816,9 @@ pub const Fiber = struct {
     /// Traces the pending failure through `word`, the definition whose frame
     /// the failing path omitted, unless an inner definition is already
     /// recorded.
-    fn setFailureTraceParent(self: *Fiber, word: intern.TraceWord, attribution: env.Attribution) void {
+    fn setFailureTraceParent(self: *Fiber, word: intern.TraceWord) void {
         if (self.pendingFailureOptional()) |pending| if (pending.trace_parent == null) {
             pending.trace_parent = word;
-            pending.trace_parent_attribution = attribution;
         };
     }
     fn takePrimitiveFailure(self: *Fiber) ?EclErr {
@@ -3415,7 +3394,6 @@ pub const Fiber = struct {
                 .code = executable.code(),
                 .root = root,
                 .trace_word = definitionTraceWord(definition, word.name),
-                .attribution = definition.attribution,
             } },
         };
     }
@@ -3537,7 +3515,6 @@ pub const Fiber = struct {
                 if (seen == nth) return .{
                     .word = inlined.word,
                     .site = .{ .code = inlined.code, .index = inlined.index },
-                    .attribution = inlined.attribution,
                 };
                 seen += 1;
             }
@@ -3867,10 +3844,9 @@ pub const Fiber = struct {
     /// flattening, the word's body would have been the evaluation that is
     /// exhausted here, and the activation passed on would be the word's. The
     /// evaluation's own activation would have ended when the word was entered
-    /// from a list with nothing left: it would have been released, or, for a
-    /// helper leaving its body, given to the word with the helper's call site.
-    /// The returned activation owns its call site's code, because the list
-    /// that kept that code is being retired.
+    /// from a list with nothing left, so it is released here. The returned
+    /// activation owns its call site's code, because the list that kept that
+    /// code is being retired.
     fn handedPastFlattened(self: *Fiber, current: *Eval) ?Activation {
         if (!current.flattened) return null;
         const record = self.flattened.record(current.code) orelse return null;
@@ -3880,12 +3856,6 @@ pub const Fiber = struct {
         const inlined = record.chain[word];
         const own = current.activation;
         current.activation = .none;
-        if (own.attribution == .caller and own.site() != null) {
-            var moved = own.handedOn();
-            moved.word = inlined.word;
-            moved.attribution = inlined.attribution;
-            return moved;
-        }
         own.release(self.releases);
         heap.incRef(inlined.code);
         return .{
@@ -3893,7 +3863,6 @@ pub const Fiber = struct {
             .origin = @intFromPtr(inlined.code),
             .index = inlined.index,
             .hold = .owned,
-            .attribution = inlined.attribution,
         };
     }
     /// Returns the activation that a suspended evaluation passes on even
@@ -3919,7 +3888,6 @@ pub const Fiber = struct {
             .origin = @intFromPtr(inlined.code),
             .index = inlined.index,
             .hold = .borrowed,
-            .attribution = inlined.attribution,
         };
     }
     /// Performs `suspendCurrent` for a word that is about to run, and records
@@ -4565,7 +4533,6 @@ pub const SummaryTarget = union(enum) {
         /// under, which also identifies the word that a failure inside it
         /// is reported for.
         trace_word: intern.TraceWord,
-        attribution: env.Attribution,
     };
 };
 
@@ -4630,7 +4597,7 @@ fn invokeDefinition(self: *Fiber, definition: *env.Definition, word: value.Symbo
     const checked = crossesChecked(self.environment, root, word);
     const cross_home_effect = if (checked) definition.effect else null;
     switch (definition.code()) {
-        .source => |executable| try enterBody(self, executable, .{ .word = trace_word, .attribution = definition.attribution }, root, cross_home_effect),
+        .source => |executable| try enterBody(self, executable, trace_word, root, cross_home_effect),
         .builtin => |primitive| {
             // A declared effect is the called word's contract, so its check
             // reports that word, and a failure inside the builtin reports that
@@ -4680,7 +4647,7 @@ pub const HeldModuleLookup = module_lookup.HeldModuleLookup;
 fn enterBody(
     self: *Fiber,
     executable: *const env.Executable,
-    word: EnteredWord,
+    word: intern.TraceWord,
     resolved_root: ?modules.ModuleRoot,
     effect: ?env.Effect,
 ) MachineError!void {
@@ -4692,7 +4659,7 @@ fn enterBody(
     // has no effect.
     // SAFETY: read only when `effect` is present, which sets it first.
     var effect_check: EffectCheck = undefined;
-    if (effect) |declared| effect_check = try prepareEffectCheck(self, declared, word.word);
+    if (effect) |declared| effect_check = try prepareEffectCheck(self, declared, word);
     // The owner is retained before the turn can end, because a definition
     // read from a word's cell is kept alive only by the turn, and the
     // evaluation outlives the turn.
@@ -4709,20 +4676,9 @@ fn enterBody(
     const suspension = self.suspendCaller() catch return error.OutOfMemory;
     // The word's own activation replaces any activation that a retired
     // quotation passed on, because a tail call does not keep its caller's
-    // frame. When the tail call leaves a helper's body, the word takes the
-    // helper's call site in place of its own, because its own call site is
-    // inside the body whose failures belong to the helper's caller.
-    const activation = if (suspension.inherited.attribution == .caller and suspension.inherited.site() != null) inherited: {
-        suspension.caller.release(self.releases);
-        var moved = suspension.inherited;
-        moved.word = word.word;
-        moved.attribution = word.attribution;
-        moved.body = true;
-        break :inherited moved;
-    } else entered: {
-        suspension.inherited.release(self.releases);
-        break :entered Activation.entered(word.word, word.attribution, suspension.caller, call_index);
-    };
+    // frame.
+    suspension.inherited.release(self.releases);
+    const activation = Activation.entered(word, suspension.caller, call_index);
     var installed = false;
     defer if (!installed) activation.release(self.releases);
     if (effect != null) {
@@ -4839,7 +4795,7 @@ fn resumeFrames(self: *Fiber) MachineError!bool {
             ) catch |err| {
                 // An application that restored its caller fails as that
                 // caller, which reports its own words.
-                if (self.current == null) if (activation.traced()) |word| self.setFailureTraceParent(word, activation.attribution);
+                if (self.current == null) if (activation.traced()) |word| self.setFailureTraceParent(word);
                 activation.release(self.releases);
                 driver.deinit(self.releases, self.allocator);
                 return err;
@@ -5097,13 +5053,12 @@ pub const Construction = opaque {
     }
 };
 
-/// One activation as a failure's trace records it: the word, where it was
-/// called, and where its failures are reported. The site is borrowed from
-/// code that the fiber's frames keep alive until the unwind.
+/// One activation as a failure's trace records it: the word and where it was
+/// called. The site is borrowed from code that the fiber's frames keep alive
+/// until the unwind.
 pub const TraceEntry = struct {
     word: intern.TraceWord,
     site: ?ErrorSite,
-    attribution: env.Attribution,
 };
 /// The view of the fiber that its failure driver uses. It adds what
 /// building and delivering an error value needs from the continuation: the
@@ -5152,12 +5107,11 @@ pub const Unwinding = opaque {
         return .{
             .word = activation.traced() orelse return null,
             .site = activation.site(),
-            .attribution = activation.attribution,
         };
     }
 
-    /// Returns a cursor that locates where a failure is reported: the failing
-    /// token, or the call site that a helper's failure is attributed to.
+    /// Returns a cursor that locates the source span of a call site or
+    /// failing token.
     pub fn locateSite(self: *Unwinding, site: ErrorSite) spans.SpanArchive.LocateCursor {
         const origin = self.fiber().written(site.code, site.index);
         return self.fiber().archive.locateCursor(origin.code, origin.index);

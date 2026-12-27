@@ -391,7 +391,6 @@ pub const ModuleDefinitionBody = union(enum) {
         visibility: Visibility,
         effect: ?ValidatedEffect = null,
         doc: ?*DocumentationString = null,
-        attribution: Attribution = .own,
     },
     native: struct {
         callable: NativeCallable,
@@ -438,12 +437,6 @@ pub const DefinitionRoot = union(enum) {
     module: struct { root: ModuleRoot, name: intern.BindingName },
 };
 
-/// Where a failure inside a word is reported. An `own` word reports a failure
-/// at the failing code in its own body. A `caller` word is a helper, such as
-/// an assertion, and reports a failure at the code that called it. A
-/// definition is `caller` when its body was marked with `helper`.
-pub const Attribution = enum(u8) { own, caller };
-
 /// One definition. Its code is fixed (sealed) when the definition is created,
 /// and it never changes afterward. Execution, publication, and reflection all
 /// read the code through `code`. Creating a definition does not check the
@@ -458,7 +451,6 @@ pub const Definition = struct {
     doc: ?*DocumentationString = null,
     source: ?reader_types.SourceSlice = null,
     root: DefinitionRoot,
-    attribution: Attribution = .own,
 
     /// The code of a definition: a source quotation, a builtin primitive, or
     /// a native callable.
@@ -483,7 +475,6 @@ pub const Definition = struct {
         doc: ?*DocumentationString = null,
         source: ?reader_types.SourceSlice = null,
         root: DefinitionRoot,
-        attribution: Attribution = .own,
     };
 
     /// Creates a definition that runs a host callback. The definition takes
@@ -538,7 +529,6 @@ pub const Definition = struct {
             .doc = metadata.doc,
             .source = metadata.source,
             .root = metadata.root,
-            .attribution = metadata.attribution,
         };
         return result;
     }

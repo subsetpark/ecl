@@ -1323,16 +1323,6 @@ Read a variable that is set in the process environment:
 # => 1
 ```
 
-### helper
-
-#### Examples
-
-```ecl
-(0 > `domain error.new assert) helper `positive! def
-`positive! see
-# Prints: (0 > `domain error.new assert) helper `positive! def
-```
-
 ### id
 
 #### Examples

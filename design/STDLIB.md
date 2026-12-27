@@ -552,6 +552,16 @@ args
 # => "foo" "hé"
 ```
 
+### chunk
+`( list size -- pieces )` — Split `list` into consecutive `size`-width pieces, possibly including fewer than `size` elements in the last piece.
+
+#### Examples
+
+```ecl
+[0 1 2 3 4 5 6] 3 chunk
+# => ([0 1 2] [3 4 5] [6])
+```
+
 ### clamp
 `( value lower upper -- bounded )` — Constrain `value` to the inclusive interval between `lower` and `upper`.
 
@@ -855,6 +865,16 @@ Terminate the process immediately with exit status 0:
 # => (`read `unpack)
 ```
 
+### fail
+`( msg -- )` — Raise an error with the shape `{kind user msg msg}`.
+
+#### Examples
+
+```ecl
+("bad state" fail) @attempt `err at `kind at
+# => user
+```
+
 ### filter
 `( list (p: a -- count) -- matches )` — Apply `p` to every element of `list`, retaining each element as many times as its returned int.
 
@@ -1043,17 +1063,6 @@ they keep the order of their first occurrence:
 # => [1 0]
 {a 1 b 2} `a has?
 # => 1
-```
-
-### helper
-`( quotation -- quotation )` — Mark a quotation read from source as a helper body and return it. A word defined with a helper body reports a failure inside it at the place that called the word, as an assertion does: ``(body) helper `name def``. Every word still appears in `trace`.
-
-#### Examples
-
-```ecl
-(0 > `domain error.new assert) helper `positive! def
-`positive! see
-# Prints: (0 > `domain error.new assert) helper `positive! def
 ```
 
 ### id
@@ -1357,6 +1366,16 @@ they keep the order of their first occurrence:
 # => [1 2]
 ```
 
+### parse-one
+`( string -- x )` — Parse source text describing exactly one form.
+
+#### Examples
+
+```ecl
+"[1 2 3]" parse-one
+# => [1 2 3]
+```
+
 ### partition
 `( list (p: a -- bool) -- matches rejects )` — Split `list` into the elements for which `p` returned 1 and those that returned 0.
 
@@ -1542,7 +1561,7 @@ they keep the order of their first occurrence:
 ```
 
 ### see
-`( name -- )` — Print source that recreates `name`'s binding: its combined annotation, when present, its body, `helper` when the body is a helper body, and the `def` or `defp` that binds it. A name that an import created prints as that `import` or `importp`. A builtin or native word has no source body, so it prints its annotation followed by a placeholder.
+`( name -- )` — Print source that recreates `name`'s binding: its combined annotation, when present, its body, and the `def` or `defp` that binds it. A name that an import created prints as that `import` or `importp`. A builtin or native word has no source body, so it prints its annotation followed by a placeholder.
 
 #### Examples
 
@@ -1876,16 +1895,6 @@ words
 # => [1 2 3]
 ```
 
-### chunk
-`( list size -- pieces )` — Split `list` into consecutive `size`-width pieces, possibly including fewer than `size` elements in the last piece.
-
-#### Examples
-
-```ecl
-[0 1 2 3 4 5 6] 3 chunk
-# => ([0 1 2] [3 4 5] [6])
-```
-
 ### converges
 `( value (q: a -- a) -- list )` — Construct a list containing `value` and the results of successive applications of `q`, until the result matches either `value` or the immediately preceding result.
 
@@ -1896,16 +1905,6 @@ words
 # => [10 5 2 1 0]
 ```
 
-### fail
-`( msg -- )` — Raise an error with the shape `{kind user msg msg}`.
-
-#### Examples
-
-```ecl
-("bad state" fail) @attempt `err at `kind at
-# => user
-```
-
 ### iterations
 `( value count (q: a -- a) -- list )` — Construct a list containing `value` and the results of `count` successive applications of `q`.
 
@@ -1914,16 +1913,6 @@ words
 ```ecl
 1 3 (10 +) iterations
 # => [1 11 21 31]
-```
-
-### parse-one
-`( string -- x )` — Parse source text describing exactly one form.
-
-#### Examples
-
-```ecl
-"[1 2 3]" parse-one
-# => [1 2 3]
 ```
 
 ### scan1

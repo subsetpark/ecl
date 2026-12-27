@@ -265,10 +265,10 @@ test "embedded definitions retain provenance and deferred words stay absent" {
             .data = &.{.{ .name = "source", .expected = .{ .string = "prelude.ecl" } }},
         },
         .{
-            .name = "a prelude helper reports its caller",
+            .name = "fail reports its call site",
             .source = "\"boom\" fail",
             .kind = "user",
-            .word = "raise",
+            .word = "fail",
             .data = &.{
                 .{ .name = "source", .expected = .{ .string = "<kernel-test>" } },
                 .{ .name = "line", .expected = .{ .int = 1 } },

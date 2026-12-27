@@ -110,11 +110,6 @@ const FailureDriver = struct {
     /// record it.
     located: []?spans.LocatedSpan,
     trace_count: usize = 0,
-    /// The trace entry whose call site the failure is reported at, or null
-    /// when the failure is reported at the failing token itself. `attribute`
-    /// sets this field while the call sites are being located.
-    attributed: ?usize = null,
-    attribution_closed: bool = false,
     /// The `sites` list. The driver owns it until the error value has been
     /// built.
     sites: ?Value = null,
@@ -125,18 +120,14 @@ const FailureDriver = struct {
         // The failing word was called at the failing token.
         if (self.failure.word) |word| self.appendTrace(.{
             .word = word,
-            // A word reported at its caller has no known call site here, because
-            // the failing token is inside the word's body.
-            .site = if (self.failure.word_attribution == .caller) null else if (self.failure.site) |site| switch (site) {
+            .site = if (self.failure.site) |site| switch (site) {
                 .token => |token| token,
                 .contract_quotation, .explicit_location => null,
             } else null,
-            .attribution = self.failure.word_attribution,
         });
         if (self.failure.trace_parent) |word| self.appendTrace(.{
             .word = word,
             .site = null,
-            .attribution = self.failure.trace_parent_attribution,
         });
         var nth: usize = 0;
         while (via.currentTrace(nth)) |entry| : (nth += 1) self.appendTrace(entry);
@@ -167,28 +158,6 @@ const FailureDriver = struct {
         self.trace[self.trace_count] = entry;
         self.trace_count += 1;
     }
-    /// Extends the attribution walk over entry `index`. The driver calls this
-    /// function once per entry, in trace order, after it locates the entry's
-    /// call site, so the walk is charged as part of the locating.
-    ///
-    /// A failure inside a helper word is reported as a failure of the code
-    /// that called the helper. The report therefore moves outward through each
-    /// enclosing helper to the first activation that is not a helper. The
-    /// failing word's own entry is located at the failing token, unless that
-    /// word is itself a helper reported at its caller. An unknown call site
-    /// ends the walk but keeps the attribution, so the report omits a position
-    /// rather than citing the helper's body.
-    fn attribute(self: *FailureDriver, index: usize) void {
-        if (self.attribution_closed) return;
-        const first = @intFromBool(self.failure.word != null and self.failure.word_attribution != .caller);
-        if (index < first) return;
-        if (self.trace[index].attribution != .caller) {
-            self.attribution_closed = true;
-            return;
-        }
-        self.attributed = index;
-        if (self.located[index] == null) self.attribution_closed = true;
-    }
     pub fn deinit(
         self: *FailureDriver,
         releases: *heap.ReleaseDomain,
@@ -202,7 +171,6 @@ const FailureDriver = struct {
         storage_allocator.free(self.located);
     }
     fn beginLocation(self: *FailureDriver, via: *Unwinding) void {
-        if (self.attributed) |index| return self.beginValue(self.located[index]);
         switch (via.locate(&self.failure)) {
             .locating => |cursor| self.state = .{ .locate = cursor },
             .located => |location| self.beginValue(location),
@@ -290,7 +258,6 @@ const FailureDriver = struct {
                         .complete => |location| location,
                     };
                 } else null;
-                self.attribute(index.*);
                 index.* += 1;
             },
             .sites => |*cursor| switch (try cursor.advance(work)) {

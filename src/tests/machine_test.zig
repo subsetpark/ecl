@@ -705,7 +705,7 @@ fn expectReportedAt(runtime: *session.Session, source: []const u8, line: i64, co
     };
 }
 
-test "trace sites record each call and helpers report at their caller" {
+test "trace sites record each call and assert and fail report their call site" {
     const allocator = std.testing.allocator;
     var runtime_heap: test_heap.SessionHeap = .init;
     defer test_heap.retire(&runtime_heap);
@@ -714,35 +714,26 @@ test "trace sites record each call and helpers report at their caller" {
     var runtime = try session.Session.init(runtime_heap.allocator(), &.{}, runtime_inputs.inputs(.{}), .default, .evaluate);
     defer runtime.deinit();
 
-    // `assert` is a helper, so its failure is the caller's, in tail position
-    // and out of it. Every trace entry has the site of the call entering it.
+    // `assert` and `fail` are builtins, so their failures are positioned at
+    // their own call sites, in tail position and out of it.
     {
         const failure = (try execute(&runtime, "0 {kind t} assert")).?;
         defer runtime.release(failure);
         try expectLocation(allocator, try field(allocator, failure, "data"), "\"fixture.ecl\"", 1, 12);
-        try expectSite(allocator, failure, 0, "\"prelude.ecl\"", null, null);
-        try expectSite(allocator, failure, 1, "\"fixture.ecl\"", 1, 12);
+        try expectSite(allocator, failure, 0, "\"fixture.ecl\"", 1, 12);
     }
     try expectReportedAt(&runtime, "0 {kind t} assert 5", 1, 12);
     try expectReportedAt(&runtime, "\"boom\" fail", 1, 8);
-
-    // A word marked with `helper` reports at its own caller, whether the
-    // failing call is its last form or not; an unmarked word does not.
-    try expectReportedAt(&runtime, "(0 {kind t} assert 1) helper `inner-check def inner-check", 1, 47);
-    try expectReportedAt(&runtime, "(0 {kind t} assert) helper `tail-check def tail-check", 1, 44);
     try expectReportedAt(&runtime, "(0 {kind t} assert) `plain def plain", 1, 13);
-    // Helpers compose: the report moves out through each of them.
-    try expectReportedAt(&runtime, "(tail-check) helper `outer-check def 1 outer-check", 1, 40);
-    try expectReportedAt(&runtime, "(tail-check) `outer-plain def outer-plain", 1, 2);
-    // A tail-recursive helper holds one call site, however deep it runs.
-    try expectReportedAt(
-        &runtime,
-        "((0 =) ({kind t} raise) (1 - countdown) if) helper `countdown def 100000 countdown",
-        1,
-        74,
-    );
-    // A helper keeps its mark through module construction.
-    try expectReportedAt(&runtime, "((0 {kind t} assert) helper `check def) `checks @defm checks.check", 1, 55);
+
+    // Every trace entry records the call site that entered it.
+    {
+        const failure = (try execute(&runtime, "(0 {kind t} assert 1) `check def check")).?;
+        defer runtime.release(failure);
+        try expectLocation(allocator, try field(allocator, failure, "data"), "\"fixture.ecl\"", 1, 13);
+        try expectSite(allocator, failure, 0, "\"fixture.ecl\"", 1, 13);
+        try expectSite(allocator, failure, 1, "\"fixture.ecl\"", 1, 34);
+    }
 
     // A raised dict that already has a location keeps it and its sites.
     {
@@ -750,18 +741,6 @@ test "trace sites record each call and helpers report at their caller" {
         defer runtime.release(failure);
         try expectLocation(allocator, try field(allocator, failure, "data"), "\"fixture.ecl\"", 1, 27);
         try expectSite(allocator, failure, 0, "\"fixture.ecl\"", 1, 27);
-    }
-
-    // Only a quotation read from source can be marked.
-    {
-        const failure = (try execute(&runtime, "1 2 pair helper")).?;
-        defer runtime.release(failure);
-        try std.testing.expectEqualStrings("domain", try errorKind(allocator, failure));
-    }
-    {
-        const failure = (try execute(&runtime, "1 helper")).?;
-        defer runtime.release(failure);
-        try std.testing.expectEqualStrings("type", try errorKind(allocator, failure));
     }
 }
 

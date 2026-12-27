@@ -838,7 +838,6 @@ pub const OwnedImage = enum(usize) {
                 .doc = word.doc,
                 .source = word.source,
                 .root = definition_root,
-                .attribution = word.attribution,
             }),
             .native => |native| try env.Definition.create(image.allocator, .{ .native = native.callable }, .{
                 .effect = native.effect,

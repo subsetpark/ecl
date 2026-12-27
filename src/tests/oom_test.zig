@@ -580,6 +580,11 @@ fn fullSessionAllocationProbe(allocator: std.mem.Allocator) !void {
             // a guard's restore, a counted dip, and the finalize's tail.
             "1 2 (+) above pop pop pop " ++
             "1 2 3 ((+) dip 5) below pop pop pop pop pop " ++
+            "1 (pop 2 3 4 5 6) below pop pop pop pop pop pop " ++
+            // A measured cleave whose forward push grows the stack with heap values.
+            "1 [([(0 <) (\"a\") (\"b\")] cond) (\"c\" \"d\" \"e\" \"f\" \"g\" \"h\" \"i\" \"j\") " ++
+            "(\"k\" \"l\" \"m\" \"n\" \"o\" \"p\" \"q\" \"r\") (\"s\" \"t\" \"u\" \"v\" \"w\" \"x\" \"y\" \"z\")] cleave " ++
+            "25 (pop) times " ++
             "5 ([(0 <) (pop 1) (pop 2)] cond) below pop pop " ++
             "1 2 3 (10 +) 2 dip-n pop pop pop " ++
             // A list flattened on entry: the table, the record and the list.
