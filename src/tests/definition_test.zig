@@ -327,13 +327,13 @@ test "see prints the binding form that recreates each kind of binding" {
     defer runtime_inputs.deinit();
     var runtime = try session.Session.init(std.testing.allocator, &.{}, runtime_inputs.inputs(.{ .output = &output.writer }), .default, .evaluate);
     defer runtime.deinit();
-    try expectOk(&runtime, "(1) helper `checked def `checked see " ++
+    try expectOk(&runtime, "(1) `checked def `checked see " ++
         "((1) `shown def (2) `hidden defp (`hidden see) `show-hidden def) `m @defm m.show-hidden " ++
         "`m (shown) import `shown see " ++
         "(`m (shown) importp (`shown see) `show-import def) `n @defm n.show-import " ++
         "`core.uncons see");
     try std.testing.expectEqualStrings(
-        "(1) helper `checked def\n" ++
+        "(1) `checked def\n" ++
             "(2) `hidden defp\n" ++
             "`m (shown) import\n" ++
             "`m (shown) importp\n" ++

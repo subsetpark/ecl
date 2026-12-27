@@ -1067,23 +1067,19 @@ quotation itself, with the tail position and the tail authority that it had
 before the test. As a result, recursion through the last quotation of an `if` or
 a `cond` holds a constant number of frames.
 
-### 7.5 An activation keeps a word's trace entry, call site, and attribution together
+### 7.5 An activation keeps a word's trace entry and call site together
 
-An activation (`machine.Activation`) stores the word that the trace reports, the
-call site (the calling code and the index of the calling form), and the word's
-attribution (`env.Attribution`) as one value, so no code path can move one of
-them without the others. The activation holds the calling code as the caller's
-evaluation held it (`machine.CallerCode`): borrowed while the caller stays
-suspended beneath the callee, and moved from the caller after a tail call. As a
-result, entering a word changes no reference count, and a tail-recursive loop
-holds one call site.
+An activation (`machine.Activation`) stores the word that the trace reports
+and the call site (the calling code and the index of the calling form) as one
+value, so no code path can move one without the other. The activation holds
+the calling code as the caller's evaluation held it (`machine.CallerCode`):
+borrowed while the caller stays suspended beneath the callee, and moved from
+the caller after a tail call. As a result, entering a word changes no
+reference count, and a tail-recursive loop holds one call site.
 
-A failure inside a helper is reported at the helper's call site (SPEC,
-*Errors*), and the attribution `caller` represents this rule. A helper mark
-lives in the source archive (§4.5), so it never affects value equality. An
-activation also records whether its evaluation is the word's own body, because a
-locals binder at the start of that body is the word's arity check, and its
-failure is the word's failure.
+An activation also records whether its evaluation is the word's own body,
+because a locals binder at the start of that body is the word's arity check,
+and its failure is the word's failure.
 
 ### 7.6 An application's three modes differ only in their stack floor
 
@@ -1190,8 +1186,8 @@ A live fiber holds a failure as a compact `machine.EclErr`, and a program
 receives it only as an error dictionary (SPEC, *Errors*). On failure, the
 machine installs one work driver (`failure.FailureDriver`). It first walks the
 explicit frames to collect the trace and call sites, then resolves module-local
-spellings and looks up each call site's span, moving the failure's location out
-through every helper activation, and then builds the error dictionary. Finally
+spellings and looks up each call site's span, and then builds the error
+dictionary. Finally
 it unwinds the evaluation, the frames, the locals, and the operands, one per
 step (`machine.Unwind`), to the boundary that catches the failure or to the
 fiber's entry. An `@attempt` boundary converts the result into an `{ok ...}` or

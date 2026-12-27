@@ -8,10 +8,6 @@
  "Return 1 when `p` returns 1 for at least one element of `list`; otherwise return 0.")
 (each 0 swap (or) fold) `any? def
 
-### def assert
-(bool error -- : "Raise `error` unless `bool` is 1.")
-(swap (pop) (raise) branch) helper `assert def
-
 ### def at-path
 (ds path -- x : "Follow `path` through `ds` via `at`; an empty path returns `ds` unchanged.")
 ((at) fold) `at-path def
@@ -158,10 +154,6 @@
   state 2 at)
  cons
  unfold nip value swap cons) `converges def
-
-### def fail
-(msg -- : "Raise an error with the shape `{kind user msg msg}`.")
-(wrap (kind user msg) swap cat dict.core.from-kvs raise) helper `fail def
 
 ### def iterations
 (value count (q: a -- a) -- list :

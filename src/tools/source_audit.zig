@@ -482,9 +482,8 @@ fn sameSourcePath(actual: []const u8, expected: []const u8) bool {
 }
 
 /// The stages of a prelude definition block, in order: the header, the
-/// annotation, the body quotation, an optional `helper` marker after the body,
-/// the quoted name, and `def`.
-const PreludeStage = enum { header, annotation, body, marker, name, def };
+/// annotation, the body quotation, the quoted name, and `def`.
+const PreludeStage = enum { header, annotation, body, name, def };
 
 fn auditPreludeLayout() bool {
     const source = @embedFile("../prelude.ecl");
@@ -534,12 +533,7 @@ fn auditPreludeLayout() bool {
                     });
                     return true;
                 }
-                stage = if (stage == .annotation) .body else .marker;
-            },
-            .marker => {
-                const end = preludeTokenEnd(source, index);
-                if (std.mem.eql(u8, source[index..end], "helper")) index = end;
-                stage = .name;
+                stage = if (stage == .annotation) .body else .name;
             },
             .name => {
                 if (source[index] != '`') {

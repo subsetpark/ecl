@@ -50,7 +50,6 @@ pub const no_word: u16 = std.math.maxInt(u16);
 /// recorded if the call had been made.
 pub const Inlined = struct {
     word: intern.TraceWord,
-    attribution: env.Attribution,
     /// The code list, as written, that holds the call.
     code: *Header,
     index: u32,
@@ -893,12 +892,11 @@ const Rewrite = struct {
     /// Puts a source word's body in place of a call to it, with the pending
     /// forms as the arguments that the body starts on. Running the body in
     /// place must be indistinguishable from the call, so the call must meet
-    /// four conditions:
+    /// three conditions:
     ///
     /// 1. The body runs in the same execution site as the caller.
-    /// 2. The word is reported as itself.
-    /// 3. The word does not reach itself.
-    /// 4. The word's only binding of locals is its first form, where the guard
+    /// 2. The word does not reach itself.
+    /// 3. The word's only binding of locals is its first form, where the guard
     ///    can replace the word's own check of its arity.
     fn inline_(
         self: *Rewrite,
@@ -911,7 +909,6 @@ const Rewrite = struct {
         source: machine.SummaryTarget.Source,
     ) error{OutOfMemory}!?bool {
         if (source.root) |root| if (root.id != site) return null;
-        if (source.attribution != .own) return null;
         // A qualified word may have to be loaded at the point where it is
         // called.
         if (std.mem.indexOfScalar(u8, intern.get(word.name), '.') != null) return null;
@@ -938,7 +935,6 @@ const Rewrite = struct {
             const after_guard = self.count;
             self.chain[entered] = .{
                 .word = source.trace_word,
-                .attribution = source.attribution,
                 .code = at.code,
                 .index = at.index,
                 .outer = at.word,

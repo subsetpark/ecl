@@ -563,7 +563,7 @@ test "promoted Zig CLI behavior matches the reference snapshot" {
         \\stdout:
         \\<empty>
         \\stderr:
-        \\{kind shape msg "parse-one requires exactly one form" word raise trace (`raise `assert `parse-one) data {source "prelude.ecl" line <^\d+$> col <^\d+$> sites ({source "prelude.ecl" line <^\d+$> col <^\d+$>} {source "prelude.ecl" line <^\d+$> col <^\d+$>} {source "<command>" line 1 col 7})}}
+        \\{kind shape msg "parse-one requires exactly one form" word assert trace (`assert `parse-one) data {source "prelude.ecl" line <^\d+$> col <^\d+$> sites ({source "prelude.ecl" line <^\d+$> col <^\d+$>} {source "<command>" line 1 col 7})}}
         \\=== int ===
         \\source: "42" int "a" first int
         \\exit: 0
@@ -756,7 +756,7 @@ test "promoted Zig CLI behavior matches the reference snapshot" {
         \\stdout:
         \\<empty>
         \\stderr:
-        \\{kind user msg "bad" word raise trace (`raise `fail) data {source "<command>" line 1 col 7 sites ({source "prelude.ecl" line <^\d+$> col <^\d+$>} {source "<command>" line 1 col 7})}}
+        \\{kind user msg "bad" word fail trace (`fail) data {source "<command>" line 1 col 7 sites ({source "<command>" line 1 col 7})}}
         \\=== result.ok? ===
         \\source: (2 3 +) @attempt result.ok?
         \\exit: 0
@@ -881,7 +881,7 @@ test "promoted Zig CLI behavior matches the reference snapshot" {
         \\stdout:
         \\<empty>
         \\stderr:
-        \\{kind type msg "an ok result must carry a list of success values" word raise trace (`raise `assert `result.map) data {source "<stdlib:result>" line 13 col 90 sites ({source "prelude.ecl" line <^\d+$> col <^\d+$>} {source "<stdlib:result>" line 13 col 90} {source "<command>" line 1 col 18})}}
+        \\{kind type msg "an ok result must carry a list of success values" word assert trace (`assert `result.checked `result.map) data {source "<stdlib:result>" line 13 col 90 sites ({source "<stdlib:result>" line 13 col 90} {source "<stdlib:result>" line 60 col 8} {source "<command>" line 1 col 18})}}
         \\=== str upper ===
         \\source: "héllo" str.upper
         \\exit: 0

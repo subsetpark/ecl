@@ -49,7 +49,8 @@ pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
         .{ .name = "char", .primitive = charWord, .effect = "value -- chars", .doc = "Return a char unchanged, or the char with an int's codepoint. A string is returned unchanged, and a list of chars or codepoints becomes the string of those chars. An int or list element outside the Unicode scalar range is `domain`. Unlike `chars`, integers are codepoints, not UTF-8 bytes." },
         .{ .name = "@attempt", .primitive = attempt, .effect = "quotation -- result", .doc = "Run the quotation as a new unit on an empty, isolated stack. It will push a result object, containing either `ok <values>` with the successful stack values as a list, or `{err <error dict>}`." },
         .{ .name = "raise", .primitive = raise, .effect = "error --", .doc = "Raise an error from an error dict." },
-        .{ .name = "helper", .primitive = helper, .effect = "quotation -- quotation", .doc = "Mark a quotation read from source as a helper body and return it. A word defined with a helper body reports a failure inside it at the place that called the word, as an assertion does: ``(body) helper `name def``. Every word still appears in `trace`." },
+        .{ .name = "assert", .primitive = assertWord, .effect = "bool error --", .doc = "Raise `error` unless `bool` is 1." },
+        .{ .name = "fail", .primitive = failWord, .effect = "msg --", .doc = "Raise an error with the shape `{kind user msg msg}`." },
         .{ .name = "args", .primitive = args, .effect = "-- arguments", .doc = "The process arguments following the script or source, as a list of strings." },
         .{ .name = "exit", .primitive = exit, .effect = "status --", .doc = "Called from the root unit, cancel and quiesce all descendants, then terminate the process with the given status." },
         .{ .name = "getenv", .primitive = getenv, .effect = "name -- value", .doc = "Return the value of the variable `name` in the process environment." },
@@ -1036,15 +1037,32 @@ fn attempt(fiber: *Fiber) MachineError!void {
     var body = try fiber.popQuotation();
     try fiber.attemptOwned(body.take().list);
 }
-fn helper(fiber: *Fiber) MachineError!void {
-    try fiber.require(1);
-    const top = fiber.stack.items[fiber.stack.items.len - 1];
-    if (top != .list) return fiber.typeError("a quotation/list");
-    if (!fiber.archive.markHelper(top.list))
-        return fiber.fail(.domain, "helper needs a quotation read from source");
-}
 fn raise(fiber: *Fiber) MachineError!void {
     try startErrorShape(fiber, .raise);
+}
+fn assertWord(fiber: *Fiber) MachineError!void {
+    try fiber.require(2);
+    var err_value = try fiber.popValue();
+    defer err_value.deinit();
+    var cond = try fiber.popValue();
+    defer cond.deinit();
+    if (cond.borrow() != .int or (cond.borrow().int != 0 and cond.borrow().int != 1))
+        return fiber.typeError("a boolean (0 or 1)");
+    if (cond.borrow().int == 1) return;
+    return startErrorShapeValue(fiber, err_value.take(), .raise);
+}
+fn failWord(fiber: *Fiber) MachineError!void {
+    var message = try fiber.popValue();
+    defer message.deinit();
+    if (!message.borrow().isString()) return fiber.typeError("a string message");
+    const kind_key = try intern.intern("kind");
+    const user_sym = try intern.intern("user");
+    const msg_key = try intern.intern("msg");
+    const raised = try dict.fromUniquePairs(fiber.allocator, fiber.releases, &.{
+        .{ .{ .symbol = .{ .name = kind_key } }, .{ .symbol = .{ .name = user_sym } } },
+        .{ .{ .symbol = .{ .name = msg_key } }, message.borrow() },
+    });
+    return fiber.raiseOwned(raised);
 }
 /// Implements `error.core.valid?`, which reports, without raising, whether
 /// `raise` would accept the value as an error dict. The two words share the
@@ -1054,6 +1072,14 @@ pub fn errorValid(fiber: *Fiber) MachineError!void {
 }
 fn startErrorShape(fiber: *Fiber, outcome: ErrorShapeDriver.Outcome) MachineError!void {
     var raised = try fiber.popValue();
+    return startErrorShapeValue(fiber, raised.take(), outcome);
+}
+fn startErrorShapeValue(
+    fiber: *Fiber,
+    value_to_check: Value,
+    outcome: ErrorShapeDriver.Outcome,
+) MachineError!void {
+    var raised = heap.OwnedValue.init(fiber.releases, value_to_check);
     defer raised.deinit();
     if (raised.borrow() != .dict) switch (outcome) {
         .raise => return fiber.typeError("an error dict"),

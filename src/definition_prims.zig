@@ -42,7 +42,7 @@ pub fn install(core: *env.BuildingEnv) error{OutOfMemory}!void {
         .{ .name = "test", .primitive = bind(.test_declaration), .effect = "... body name --", .doc = "Create a test binding of `name` to `body` in the module's namespace. The binding is only visible when run in a test session. A test descriptor for the program will be returned when `tests` is run inside the test session." },
         .{ .name = "doc", .primitive = doc, .effect = "name -- string", .doc = "Return the canonical documentation string of `name`." },
         .{ .name = "effect", .primitive = declaredEffect, .effect = "name -- annotation", .doc = "Return the stack effect of `name`, or `()`." },
-        .{ .name = "see", .primitive = see, .effect = "name --", .doc = "Print source that recreates `name`'s binding: its combined annotation, when present, its body, `helper` when the body is a helper body, and the `def` or `defp` that binds it. A name that an import created prints as that `import` or `importp`. A builtin or native word has no source body, so it prints its annotation followed by a placeholder." },
+        .{ .name = "see", .primitive = see, .effect = "name --", .doc = "Print source that recreates `name`'s binding: its combined annotation, when present, its body, and the `def` or `defp` that binds it. A name that an import created prints as that `import` or `importp`. A builtin or native word has no source body, so it prints its annotation followed by a placeholder." },
     };
     try core.installBuiltins(&definitions);
 }
@@ -377,7 +377,6 @@ const DefineDriver = struct {
                 const visibility: env.Visibility = if (private) .private else .public;
                 const body = env.quotation(self.item.borrow().list) orelse
                     return fiber.fail(.domain, "definition body has an invalid heap representation");
-                const attribution: env.Attribution = if (fiber.archive.isHelper(self.item.borrow().list)) .caller else .own;
                 var owned_source: ?reader_types.SourceSlice = if (publication.source) |*owned| owned.take() else null;
                 defer if (owned_source) |*owned| owned.deinit();
                 const source = owned_source;
@@ -395,7 +394,6 @@ const DefineDriver = struct {
                             .visibility = visibility,
                             .effect = self.annotation.borrow().effect,
                             .doc = self.annotation.borrow().doc_value,
-                            .attribution = attribution,
                         } });
                         return .completed;
                     },
@@ -410,7 +408,6 @@ const DefineDriver = struct {
                         .doc = self.annotation.borrow().doc_value,
                         .source = source,
                         .root = root,
-                        .attribution = attribution,
                     },
                 );
                 const name = publication.binding_name;
@@ -910,7 +907,7 @@ fn appendBindingForm(
     const body = std.mem.trimEnd(u8, formatted, "\n");
     return std.mem.concat(allocator, u8, &.{
         body,
-        if (definition.attribution == .caller) " helper `" else " `",
+        " `",
         intern.get(name),
         switch (definition.visibility) {
             .public => " def\n",
